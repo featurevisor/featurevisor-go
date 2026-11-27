@@ -125,6 +125,67 @@ func (i *Featurevisor) matchPackageConditions(
 	return packageConditionsAreMatched(conditions, &dependencies, options.Readers)
 }
 
+// evaluatePackage evaluates a package's own entry with the module phases a
+// getter runs before evaluating, and gives the body a scope whose conditions
+// answer in one dependency session.
+func (i *Featurevisor) evaluatePackage(
+	request PackageEvaluationRequest,
+	body func(scope PackageEvaluationScope),
+	module *FeaturevisorModule,
+) {
+	kind := EvaluationType(request.Type)
+	identity := EvaluationDependency{Type: kind, Key: request.Key}
+	dependencies := i.getEvaluationDependencies(request.Context, OverrideOptions{})
+	// One session for every condition the package answers in this evaluation.
+	session := &evaluationSession{}
+	dependencies.session = session
+	dependencies.currentEvaluation = identity
+	options := EvaluateOptions{
+		evaluateParams:       evaluateParams{Type: kind, Key: request.Key},
+		evaluateDependencies: dependencies,
+	}
+	report := func(message string, recovered interface{}) {
+		details := logDetails{"type": request.Type}
+		if request.Key != "" {
+			details["key"] = request.Key
+		}
+		i.reportDiagnostic(FeaturevisorDiagnostic{
+			Level:         LogLevelError,
+			Code:          "evaluation_error",
+			Message:       message,
+			OriginalError: fmt.Errorf("%v", recovered),
+			Details:       details,
+			Module:        getModuleName(module),
+		}, module)
+	}
+	evaluated := func() (result EvaluateOptions) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				report("beforeEvaluation failed", recovered)
+				result = options
+			}
+		}()
+		return beforeModules(options, options.modulesManager.GetAll())
+	}()
+	evaluated.currentEvaluation = identity
+	scoped := evaluated.evaluateDependencies
+	body(PackageEvaluationScope{
+		Context: evaluated.Context,
+		match: func(conditions interface{}, readers map[string]ConditionReader) (matched bool) {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					// A condition that fails leaves nothing behind for the next one.
+					*session = evaluationSession{}
+					report("matchConditions failed", recovered)
+					matched = false
+				}
+			}()
+			current := scoped
+			return packageConditionsAreMatched(conditions, &current, readers)
+		},
+	})
+}
+
 // packageConditionsAreMatched walks a package's conditions, such as a schema
 // mutation's. Groups, JSON text and leaves only the package knows, such as
 // "input", are answered here, and every other leaf by the instance's engine,

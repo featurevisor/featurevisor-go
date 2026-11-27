@@ -139,6 +139,53 @@ func TestMatchConditionsFeatureLeavesReachModulesAsDependenciesOfTheEntry(t *tes
 	}
 }
 
+func TestEvaluateRunsTheModulesForTheEntryAsAGetterDoesAndAnswersInOneSession(t *testing.T) {
+	before := []string{}
+	after := []EvaluationDependency{}
+	geo := &FeaturevisorModule{
+		Name: "geo",
+		BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
+			if options.Key != "" {
+				before = append(before, string(options.Type)+" "+options.Key+" "+options.Context["country"].(string))
+			}
+			// A module that adds context, as one reading a request's country would.
+			context := Context{}
+			for key, value := range options.Context {
+				context[key] = value
+			}
+			context["country"] = "nl"
+			options.Context = context
+			return options
+		},
+		AfterEvaluation: func(evaluation Evaluation, options EvaluateOptions) Evaluation {
+			if options.DependencyOf != nil {
+				after = append(after, *options.DependencyOf)
+			}
+			return evaluation
+		},
+	}
+	api, _ := moduleConditionsSetup(t, geo)
+
+	result := map[string]interface{}{}
+	api.Evaluate(PackageEvaluationRequest{Type: "schema", Key: "signUp", Context: Context{"country": "de"}}, func(scope PackageEvaluationScope) {
+		result["country"] = scope.Context["country"]
+		result["dutch"] = scope.MatchConditions("dutch", nil)
+		result["paid"] = scope.MatchConditions([]interface{}{map[string]interface{}{"feature": "paid"}}, nil)
+		result["payingDutch"] = scope.MatchConditions("payingDutch", nil)
+	})
+
+	if !reflect.DeepEqual(result, map[string]interface{}{"country": "nl", "dutch": true, "paid": true, "payingDutch": true}) {
+		t.Fatalf("result %#v", result)
+	}
+	if !reflect.DeepEqual(before, []string{"schema signUp de"}) {
+		t.Fatalf("before %#v", before)
+	}
+	// The feature is read once in the evaluation's session, for the entry.
+	if !reflect.DeepEqual(after, []EvaluationDependency{{Type: "schema", Key: "signUp"}}) {
+		t.Fatalf("after %#v", after)
+	}
+}
+
 func TestMatchConditionsThatCannotBeAnsweredReportEvaluationError(t *testing.T) {
 	api, diagnostics := moduleConditionsSetup(t)
 	readers := MatchConditionsOptions{Readers: map[string]ConditionReader{

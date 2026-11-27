@@ -7,7 +7,7 @@ import (
 )
 
 // TestPackageConditionsConformance runs conformance/sdk-package-conditions.json:
-// MatchConditions with readers, as packages call it.
+// conditions in a package evaluation, as packages answer them.
 func TestPackageConditionsConformance(t *testing.T) {
 	data, err := os.ReadFile("conformance/sdk-package-conditions.json")
 	if err != nil {
@@ -23,7 +23,10 @@ func TestPackageConditionsConformance(t *testing.T) {
 			Conditions interface{}            `json:"conditions"`
 			Context    Context                `json:"context"`
 			Input      map[string]interface{} `json:"input"`
-			Expected   bool                   `json:"expected"`
+			Module     *struct {
+				Context Context `json:"context"`
+			} `json:"module"`
+			Expected bool `json:"expected"`
 		} `json:"cases"`
 	}
 	if err := json.Unmarshal(data, &fixture); err != nil {
@@ -36,24 +39,38 @@ func TestPackageConditionsConformance(t *testing.T) {
 		t.Run(testCase.Name, func(t *testing.T) {
 			level := LogLevelFatal
 			f := CreateFeaturevisor(FeaturevisorOptions{Datafile: string(fixture.Datafile), Context: fixture.Context, LogLevel: &level})
+			if testCase.Module != nil {
+				added := testCase.Module.Context
+				// A module whose BeforeEvaluation merges this context over every evaluation's.
+				f.AddModule(&FeaturevisorModule{Name: "context", BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
+					merged := Context{}
+					for key, value := range options.Context {
+						merged[key] = value
+					}
+					for key, value := range added {
+						merged[key] = value
+					}
+					options.Context = merged
+					return options
+				}})
+			}
 			var api FeaturevisorModuleApi
 			f.AddModule(&FeaturevisorModule{Name: "package", Setup: func(moduleApi FeaturevisorModuleApi) { api = moduleApi }})
-			// Twice, so a cached answer is the answer.
+			readers := map[string]ConditionReader{}
+			if testCase.Input != nil {
+				input := testCase.Input
+				// An absent key reads as nothing, which differs from null.
+				readers["input"] = func(path string) (interface{}, bool) {
+					found, ok := input[path]
+					return found, ok
+				}
+			}
+			// Twice, so a cached answer is the answer, each in a package evaluation as a package makes one.
 			for attempt := 0; attempt < 2; attempt++ {
 				var matched bool
-				if testCase.Input != nil {
-					input := testCase.Input
-					// An absent key reads as nothing, which differs from null.
-					readers := MatchConditionsOptions{Readers: map[string]ConditionReader{
-						"input": func(path string) (interface{}, bool) {
-							found, ok := input[path]
-							return found, ok
-						},
-					}}
-					matched = api.MatchConditions(testCase.Conditions, testCase.Context, readers)
-				} else {
-					matched = api.MatchConditions(testCase.Conditions, testCase.Context)
-				}
+				api.Evaluate(PackageEvaluationRequest{Type: "schema", Key: "subject", Context: testCase.Context}, func(scope PackageEvaluationScope) {
+					matched = scope.MatchConditions(testCase.Conditions, readers)
+				})
 				if matched != testCase.Expected {
 					t.Fatalf("expected %v, got %v", testCase.Expected, matched)
 				}

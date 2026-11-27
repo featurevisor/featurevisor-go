@@ -651,6 +651,9 @@ func (i *Featurevisor) getModuleApi(module *FeaturevisorModule) FeaturevisorModu
 			}
 			return keys
 		},
+		Evaluate: func(request PackageEvaluationRequest, body func(scope PackageEvaluationScope)) {
+			i.evaluatePackage(request, body, module)
+		},
 		MatchConditions: func(conditions interface{}, context Context, options ...MatchConditionsOptions) bool {
 			matchOptions := MatchConditionsOptions{}
 			if len(options) > 0 {

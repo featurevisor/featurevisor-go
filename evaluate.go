@@ -59,6 +59,9 @@ type evaluateParams struct {
 	FeatureKey     FeatureKey
 	VariableKey    *VariableKey
 	GlobalVariable bool
+	// Key names a package's own entry, such as "signUp", when Type is the
+	// package's type, such as "schema", in an evaluation FeaturevisorModuleApi.Evaluate makes.
+	Key string
 }
 
 // evaluateDependencies contains dependencies for evaluation
@@ -92,6 +95,21 @@ type evaluateDependencies struct {
 type EvaluateOptions struct {
 	evaluateParams
 	evaluateDependencies
+}
+
+// beforeModules runs every module's BeforeEvaluation in registration order, as a
+// getter and a package evaluation do, keeping what each module's options would
+// otherwise lose.
+func beforeModules(opts EvaluateOptions, modules []*FeaturevisorModule) EvaluateOptions {
+	options := opts
+	for _, module := range modules {
+		if module.BeforeEvaluation != nil {
+			previous := options
+			options = module.BeforeEvaluation(publicModuleOptions(options))
+			restoreModuleInternals(&options, previous)
+		}
+	}
+	return options
 }
 
 // evaluateWithModules evaluates a feature with modules.
@@ -207,14 +225,7 @@ func evaluateWithModules(opts EvaluateOptions) (evaluation Evaluation) {
 	modulesManager := opts.modulesManager
 	modules := modulesManager.GetAll()
 
-	options := opts
-	for _, module := range modules {
-		if module.BeforeEvaluation != nil {
-			previous := options
-			options = module.BeforeEvaluation(publicModuleOptions(options))
-			restoreModuleInternals(&options, previous)
-		}
-	}
+	options := beforeModules(opts, modules)
 	transformedFrame := frameIdentity(options)
 	if transformedFrame != originalFrame {
 		if rootFrame {

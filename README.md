@@ -836,7 +836,7 @@ removeModule := f.AddModule(myCustomModule)
 removeModule()
 ```
 
-The API `Setup` receives also reads a datafile's sections, the top level keys besides Featurevisor's own whose values are objects, such as `schemas`. `GetEntry(section, key)` returns an entry as stored, so treat it as read only, and `GetEntryKeys(section)` lists a section's keys. `MatchConditions(conditions, context, options)` answers a package's own conditions with the instance's engine, segments and feature leaves included, and `MatchConditionsOptions.Readers` answer leaves only the package knows, such as `input`. Feature and variable leaves reach modules as dependencies, with `DependencyOf` naming the package's entry by `Type` and `Key`. This is how the [schemas](#schemas) module reads its schemas.
+The API `Setup` receives also reads a datafile's sections, the top level keys besides Featurevisor's own whose values are objects, such as `schemas`. `GetEntry(section, key)` returns an entry as stored, so treat it as read only, and `GetEntryKeys(section)` lists a section's keys. `MatchConditions(conditions, context, options)` answers a package's own conditions with the instance's engine, segments and feature leaves included, and `MatchConditionsOptions.Readers` answer leaves only the package knows, such as `input`. `Evaluate(PackageEvaluationRequest{Type, Key, Context}, func(scope PackageEvaluationScope) { ... })` evaluates a package's own entry as a getter evaluates a feature: every module's `BeforeEvaluation` runs first, with `Type` and `Key` naming the entry, and the conditions the body answers with `scope.MatchConditions(conditions, readers)` read the context the modules leave, in one dependency session. Feature and variable leaves reach modules as dependencies, with `DependencyOf` naming the package's entry by `Type` and `Key`. This is how the [schemas](#schemas) module reads its schemas.
 
 ## Child instance
 
@@ -981,7 +981,7 @@ if !result.Valid() {
 
 A value can be maps, slices and primitives as `encoding/json` decodes them, `json.RawMessage`, or anything `encoding/json` can encode, such as a request struct, whose `json` tags and `omitempty` apply. `Parse` returns the value when it passes, and a `*schemas.ValidationError` with the issues when it does not. `Flatten()` on a result or an error groups the messages by field name, such as `displayName` or `items.0.name`, for an error response.
 
-Every call reads the current datafile, so a new datafile takes effect at the next validation. `schemas.ValidateOptions{Context: ...}` merges a context over the instance's, for rules that change by segment.
+Every call reads the current datafile, so a new datafile takes effect at the next validation. `schemas.ValidateOptions{Context: ...}` merges a context over the instance's, for rules that change by segment. Validation runs as the schema's evaluation, so a module's `BeforeEvaluation` sees `Type` `schema` and the schema's `Key`, and context it adds reaches every condition, as it does for flags.
 
 ### Handles
 

@@ -94,6 +94,61 @@ func codes(result Result) []Code {
 	return list
 }
 
+func TestContextAModuleAddsReachesMutationsIssueEntriesAndViewsAsItReachesFlags(t *testing.T) {
+	schemas := `{"signUp":{"hash":"s1","type":"object","properties":{"taxId":{"type":"string"},"name":{"type":"string"}},` +
+		`"mutations":[{"key":"dutch","conditions":[{"attribute":"country","operator":"equals","value":"nl"}],"operations":[{"op":"appendUnique","path":["required"],"value":"taxId"}]}],` +
+		`"issues":[{"key":"noAda","conditions":["dutch",{"input":"name","operator":"equals","value":"Ada"}],"path":"name","message":"Pick another name"}]}}`
+	datafile := `{"schemaVersion":"4","revision":"1","features":{},"variables":{},` +
+		`"segments":{"dutch":{"conditions":[{"attribute":"country","operator":"equals","value":"nl"}]}},"schemas":` + schemas + `}`
+	seen := []string{}
+	var mu sync.Mutex
+	level := featurevisor.LogLevelFatal
+	f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{Datafile: datafile, LogLevel: &level})
+	f.AddModule(&featurevisor.FeaturevisorModule{Name: "geo", BeforeEvaluation: func(options featurevisor.EvaluateOptions) featurevisor.EvaluateOptions {
+		mu.Lock()
+		seen = append(seen, string(options.Type)+" "+options.Key)
+		mu.Unlock()
+		context := featurevisor.Context{}
+		for key, value := range options.Context {
+			context[key] = value
+		}
+		context["country"] = "nl"
+		options.Context = context
+		return options
+	}})
+	s := New(f)
+	at := func(result Result) []string {
+		found := []string{}
+		for _, issue := range result.Issues {
+			parts := []string{}
+			for _, part := range issue.Path {
+				parts = append(parts, partText(part))
+			}
+			found = append(found, string(issue.Code)+" "+strings.Join(parts, "."))
+		}
+		return found
+	}
+
+	if got := at(s.Validate("signUp", map[string]any{"name": "Ada"})); !reflect.DeepEqual(got, []string{"required taxId"}) {
+		t.Fatalf("mutation %v", got)
+	}
+	if got := at(s.Validate("signUp", map[string]any{"name": "Ada", "taxId": "x"})); !reflect.DeepEqual(got, []string{"refine name"}) {
+		t.Fatalf("issue entry %v", got)
+	}
+	if !s.Get("signUp").WithInput(map[string]any{}).At("taxId").Constraints().Required {
+		t.Fatal("view")
+	}
+	// One evaluation per validation and per view, each the schema's own.
+	if len(seen) == 0 {
+		t.Fatal("no evaluation")
+	}
+	for _, evaluation := range seen {
+		if evaluation != "schema signUp" {
+			t.Fatalf("evaluation %q", evaluation)
+		}
+	}
+}
+
 func TestValidatesMapsStructsAndJSON(t *testing.T) {
 	s := New(testInstance(t, nil))
 	if !s.Validate("signUp", valid).Valid() {

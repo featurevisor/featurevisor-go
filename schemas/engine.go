@@ -23,10 +23,15 @@ type run struct {
 	shape int
 	// depth counts the references the walk follows at this point, which only a value nested as deep can need.
 	depth int
+	// match answers conditions in the schema's package evaluation, with the context its modules leave.
+	match matcher
 }
 
+// matcher answers a schema's conditions in its package evaluation, with input leaves reading the value at the node.
+type matcher func(conditions any, input featurevisor.ConditionReader) bool
+
 func (r *run) trialRun() *run {
-	return &run{schema: r.schema, sources: r.sources, translate: r.translate, trial: true, shape: r.shape, depth: r.depth}
+	return &run{schema: r.schema, sources: r.sources, translate: r.translate, trial: true, shape: r.shape, depth: r.depth, match: r.match}
 }
 
 // position is where validation is in a value: its path, its message path and the schema messages around it.
@@ -40,13 +45,12 @@ type validator func(value any, r *run, at position)
 
 func noValidator(any, *run, position) {}
 
-// resolver gives the schemas of the current datafile by key, compiled, and the matcher conditions use.
+// resolver gives the schemas of the current datafile by key, compiled.
 type resolver interface {
 	resolve(key string) (node, validator, bool)
 	// node gives a schema's node without compiling it, for what reads a node: references, annotations and messages.
 	node(key string) node
 	referenceTooDeep(schema string)
-	match(conditions any, context featurevisor.Context, input featurevisor.ConditionReader, schema string) bool
 	unsupportedPattern(pattern string)
 	mutationFailed(schema string, err error)
 }
@@ -697,13 +701,13 @@ func hasMutations(object node) bool {
 }
 
 // matchingMutations gives which of a node's mutations match the value at it, as an id such as "0,2,".
-func matchingMutations(object node, value any, context featurevisor.Context, resolve resolver, schema string) string {
+func matchingMutations(object node, value any, match matcher) string {
 	mutations, _ := asList(object["mutations"])
 	// input reads the value at this node, so a mutation in address reads the address's own fields.
 	input := inputReader(value)
 	var id strings.Builder
 	for index, mutation := range mutations {
-		if resolve.match(asMap(mutation)["conditions"], context, input, schema) {
+		if match(asMap(mutation)["conditions"], input) {
 			id.WriteString(strconv.Itoa(index))
 			id.WriteByte(',')
 		}
@@ -763,7 +767,7 @@ func compileMutations(object node, resolve resolver) validator {
 	var mu sync.Mutex
 	variants := map[string]*variant{}
 	return func(value any, r *run, at position) {
-		id := matchingMutations(object, value, r.sources.info.Context(), resolve, r.schema)
+		id := matchingMutations(object, value, r.match)
 		mu.Lock()
 		current := variants[id]
 		mu.Unlock()
@@ -849,7 +853,7 @@ func compileIssues(object node, rules validator, resolve resolver) validator {
 		input := inputReader(value)
 		for _, item := range entries {
 			entry := asMap(item)
-			if entry == nil || !resolve.match(entry["conditions"], r.sources.info.Context(), input, r.schema) {
+			if entry == nil || !r.match(entry["conditions"], input) {
 				continue
 			}
 			parts := []string{}

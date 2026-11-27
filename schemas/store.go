@@ -60,7 +60,7 @@ func newStore(f *featurevisor.Featurevisor) *store {
 		s.holdsName = false
 		s.removeModule = f.AddModule(&featurevisor.FeaturevisorModule{Setup: setup})
 	}
-	if api == nil || api.GetEntry == nil || api.MatchConditions == nil {
+	if api == nil || api.GetEntry == nil || api.Evaluate == nil {
 		s.close()
 		panic("schemas need a featurevisor-go whose modules can read datafile sections")
 	}
@@ -130,10 +130,14 @@ func (s *store) resolve(key string) (node, validator, bool) {
 	return object, validate, true
 }
 
-func (s *store) match(conditions any, context featurevisor.Context, input featurevisor.ConditionReader, schema string) bool {
-	// Conditions read through the SDK, so a segment means in a schema what it means in a flag.
-	return s.api.MatchConditions(conditions, context, featurevisor.MatchConditionsOptions{
-		Type: "schema", Key: schema, Readers: map[string]featurevisor.ConditionReader{"input": input},
+// evaluate runs the body in the schema's package evaluation, so modules see it as
+// they see a getter, and its conditions read the context they leave. Conditions
+// read through the SDK, so a segment means in a schema what it means in a flag.
+func (s *store) evaluate(schema string, context featurevisor.Context, body func(context featurevisor.Context, match matcher)) {
+	s.api.Evaluate(featurevisor.PackageEvaluationRequest{Type: "schema", Key: schema, Context: context}, func(scope featurevisor.PackageEvaluationScope) {
+		body(scope.Context, func(conditions any, input featurevisor.ConditionReader) bool {
+			return scope.MatchConditions(conditions, map[string]featurevisor.ConditionReader{"input": input})
+		})
 	})
 }
 

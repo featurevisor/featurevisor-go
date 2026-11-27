@@ -3,18 +3,16 @@ package schemas
 import (
 	"encoding/json"
 	"strings"
-
-	featurevisor "github.com/featurevisor/featurevisor-go/v4"
 )
 
-// adjuster applies a node's mutations whose conditions match the value at it and the context.
-func adjuster(resolve resolver, context featurevisor.Context, schema string) adjustFunc {
+// adjuster applies a node's mutations whose conditions match the value at it, in the schema's package evaluation.
+func adjuster(match matcher) adjustFunc {
 	return func(value any, at any) any {
 		object := asMap(value)
 		if object == nil || !hasMutations(object) {
 			return value
 		}
-		rules, err := mutatedRules(object, matchingMutations(object, at, context, resolve, schema))
+		rules, err := mutatedRules(object, matchingMutations(object, at, match))
 		if err != nil {
 			return value
 		}

@@ -46,6 +46,41 @@ type FeaturevisorModuleApi struct {
 	// cannot be answered, such as a dependency cycle, reports evaluation_error and
 	// does not match.
 	MatchConditions func(conditions interface{}, context Context, options ...MatchConditionsOptions) bool
+	// Evaluate evaluates a package's own entry as a getter evaluates a feature:
+	// the request's context is merged over the instance's, and every module's
+	// BeforeEvaluation runs in registration order with options whose Type is the
+	// request's type, such as "schema", and whose Key is its key. The body reads
+	// with the context that results, and every condition it matches answers in
+	// this one dependency session, with the entry as the requester of feature and
+	// variable leaves. A module that panics reports evaluation_error, and the
+	// evaluation goes on with the options before the modules.
+	Evaluate func(request PackageEvaluationRequest, body func(scope PackageEvaluationScope))
+}
+
+// PackageEvaluationRequest is what FeaturevisorModuleApi.Evaluate evaluates: a
+// package's own type, such as "schema", which modules see as the evaluation's
+// Type, the entry's key, and a context merged over the instance's.
+type PackageEvaluationRequest struct {
+	Type    string
+	Key     string
+	Context Context
+}
+
+// PackageEvaluationScope is what a package evaluation's body reads with.
+type PackageEvaluationScope struct {
+	// Context is the context after every module's BeforeEvaluation, as a getter's conditions see it.
+	Context Context
+	match   func(conditions interface{}, readers map[string]ConditionReader) bool
+}
+
+// MatchConditions answers conditions with the scope's context, in the
+// evaluation's one dependency session, as FeaturevisorModuleApi.MatchConditions
+// does otherwise. Readers answer leaves only the package knows, such as "input".
+func (s PackageEvaluationScope) MatchConditions(conditions interface{}, readers map[string]ConditionReader) bool {
+	if s.match == nil {
+		return false
+	}
+	return s.match(conditions, readers)
 }
 
 // ConditionReader returns the value a kind of condition leaf only a package

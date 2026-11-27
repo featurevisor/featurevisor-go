@@ -93,8 +93,14 @@ func (h *Handle) Validate(value any, options ...ValidateOptions) Result {
 func (h *Handle) ValidateContext(ctx context.Context, value any, options ...ValidateOptions) (Result, error) {
 	input := plain(value)
 	given := contextOf(options)
-	r := h.newRun(given)
-	located, found := h.applyRules(input, r)
+	// The rules run in the schema's evaluation, and checks in code after it.
+	var r *run
+	var at located
+	var found bool
+	h.evaluated(given, func(evaluated *run) {
+		r = evaluated
+		at, found = h.applyRules(input, r)
+	})
 	if !found {
 		return Result{Value: value, Issues: r.issues}, nil
 	}
@@ -102,14 +108,17 @@ func (h *Handle) ValidateContext(ctx context.Context, value any, options ...Vali
 	if len(checks) == 0 {
 		return Result{Value: value, Issues: r.issues}, nil
 	}
-	return h.runChecks(ctx, value, input, given, r, located, checks)
+	return h.runChecks(ctx, value, input, given, r, at, checks)
 }
 
 // ValidateRules validates a value with the schema's own rules, without checks in code.
 func (h *Handle) ValidateRules(value any, options ...ValidateOptions) Result {
-	r := h.newRun(contextOf(options))
-	h.applyRules(plain(value), r)
-	return Result{Value: value, Issues: r.issues}
+	var result Result
+	h.evaluated(contextOf(options), func(r *run) {
+		h.applyRules(plain(value), r)
+		result = Result{Value: value, Issues: r.issues}
+	})
+	return result
 }
 
 // IsValid reports whether a value passes.
@@ -129,8 +138,10 @@ func (h *Handle) Parse(value any, options ...ValidateOptions) (any, error) {
 // HasChecks reports whether the handle has checks in code, which can make validation wait for an answer.
 func (h *Handle) HasChecks() bool { return len(h.checks()) > 0 }
 
-func (h *Handle) newRun(given featurevisor.Context) *run {
-	// A view's context, with one given to the call merged over it.
+// evaluated runs the body with a run in the schema's package evaluation, so
+// modules see it and its conditions read the context they leave. A view's
+// context comes first, with one given to the call merged over it.
+func (h *Handle) evaluated(given featurevisor.Context, body func(r *run)) {
 	merged := given
 	if h.view != nil && h.view.context != nil {
 		merged = featurevisor.Context{}
@@ -141,13 +152,15 @@ func (h *Handle) newRun(given featurevisor.Context) *run {
 			merged[key] = item
 		}
 	}
-	f := h.store().f
-	info := &MessageInfo{make: func() featurevisor.Context { return f.GetContext(merged) }}
-	return &run{
-		schema:    h.key,
-		sources:   sources{form: h.formMessages, app: h.schemas.options.Messages, info: info},
-		translate: h.schemas.options.Translate,
-	}
+	h.store().evaluate(h.key, merged, func(context featurevisor.Context, match matcher) {
+		info := &MessageInfo{make: func() featurevisor.Context { return context }}
+		body(&run{
+			schema:    h.key,
+			sources:   sources{form: h.formMessages, app: h.schemas.options.Messages, info: info},
+			translate: h.schemas.options.Translate,
+			match:     match,
+		})
+	})
 }
 
 type located struct {
@@ -190,7 +203,7 @@ func (h *Handle) locate(value any, r *run) (located, bool) {
 	w := &walk{
 		value:  place(h.view.values, h.steps[h.view.from:], value),
 		from:   h.view.from,
-		adjust: adjuster(s, r.sources.info.Context(), h.key),
+		adjust: adjuster(r.match),
 	}
 	field, ok := locate(s, root, h.steps, nil, nil, w)
 	if !ok {
@@ -427,10 +440,13 @@ func (h *Handle) rootRuleIssues(input any, given featurevisor.Context) []Issue {
 	if !found {
 		return nil
 	}
-	r := h.newRun(given)
-	r.translate = nil
-	validate(input, r, position{path: []any{}})
-	return r.issues
+	var issues []Issue
+	h.evaluated(given, func(r *run) {
+		r.translate = nil
+		validate(input, r, position{path: []any{}})
+		issues = r.issues
+	})
+	return issues
 }
 
 func (h *Handle) reportCheck(r *run, at located, code Code, c check, path []any) []Issue {
@@ -453,7 +469,7 @@ func (h *Handle) reportCheck(r *run, at located, code Code, c check, path []any)
 	if code == CodeRefineError {
 		own = ""
 	}
-	reporting := &run{schema: r.schema, sources: r.sources, translate: r.translate}
+	reporting := &run{schema: r.schema, sources: r.sources, translate: r.translate, match: r.match}
 	reportAt(reporting, code, params, path, found, own)
 	return reporting.issues
 }
@@ -506,12 +522,18 @@ func (h *Handle) describe(v *view) (any, bool, bool) {
 		field, ok := locate(s, root, h.steps, nil, nil, nil)
 		return field.node, field.required, ok
 	}
-	adjust := adjuster(s, s.f.GetContext(v.context), h.key)
-	field, ok := locate(s, root, h.steps, nil, nil, &walk{value: v.values, from: v.from, adjust: adjust})
-	if !ok {
-		return nil, false, false
-	}
-	return resolveTree(field.node, field.value, adjust, s, nil), field.required, true
+	// A view's mutations match in the schema's evaluation, with the view's context.
+	var described any
+	var required, ok bool
+	s.evaluate(h.key, v.context, func(_ featurevisor.Context, match matcher) {
+		adjust := adjuster(match)
+		var field location
+		field, ok = locate(s, root, h.steps, nil, nil, &walk{value: v.values, from: v.from, adjust: adjust})
+		if ok {
+			described, required = resolveTree(field.node, field.value, adjust, s, nil), field.required
+		}
+	})
+	return described, required, ok
 }
 
 // derive gives what a member derives from the node, kept until the datafile changes.
@@ -720,7 +742,9 @@ func (h *Handle) sourceInfo(given featurevisor.Context) CheckInfo {
 	if h.view != nil {
 		input = h.view.values
 	}
-	return CheckInfo{Input: input, Context: h.newRun(given).sources.info.Context()}
+	var context featurevisor.Context
+	h.evaluated(given, func(r *run) { context = r.sources.info.Context() })
+	return CheckInfo{Input: input, Context: context}
 }
 
 // Subscribe calls back when the datafile changes this handle's schema, until unsubscribed.
