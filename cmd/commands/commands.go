@@ -179,8 +179,8 @@ func parseCLIOptions(args []string, output io.Writer) (CLIOptions, error) {
 	if invalid != nil {
 		return opts, invalid
 	}
-	if opts.EntityType != "" && !containsString([]string{"feature", "segment", "variable", "scenario"}, opts.EntityType) {
-		return opts, fmt.Errorf("--entity-type must be feature, segment, variable or scenario")
+	if opts.EntityType != "" && !containsString([]string{"feature", "segment", "variable", "scenario", "schema"}, opts.EntityType) {
+		return opts, fmt.Errorf("--entity-type must be feature, segment, variable, scenario or schema")
 	}
 	if _, err := evaluationContext(opts); err != nil {
 		return opts, err

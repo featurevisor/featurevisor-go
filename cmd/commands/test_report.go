@@ -249,8 +249,16 @@ func commandSetArg(set string) []string {
 	return []string{"--set=" + set}
 }
 
+// listsSchemaSpecs is whether the Node.js CLI lists schema specs, which one from before them does not.
+var listsSchemaSpecs = true
+
 func getTestsForReport(featurevisorProjectPath string, opts CLIOptions, set string) ([]map[string]interface{}, error) {
-	args := []string{"list", "--tests", "--execution-protocol", "--apply-matrix", "--execution-metadata", "--json"}
+	// Schema specs come too, validated with the schemas package the CLI was built with.
+	args := []string{"list", "--tests", "--execution-protocol"}
+	if listsSchemaSpecs {
+		args = append(args, "--with-schemas")
+	}
+	args = append(args, "--apply-matrix", "--execution-metadata", "--json")
 	if opts.Case != "" {
 		args = append(args, "--case="+opts.Case)
 	}
@@ -265,6 +273,17 @@ func getTestsForReport(featurevisorProjectPath string, opts CLIOptions, set stri
 	}
 	args = append(args, commandSetArg(set)...)
 	output, err := executeFeaturevisorJSON(featurevisorProjectPath, args...)
+	if err != nil && listsSchemaSpecs && rejectsSchemaSpecs(err) {
+		// A CLI from before schema specs rejects the option, and has none to list.
+		listsSchemaSpecs = false
+		without := []string{}
+		for _, arg := range args {
+			if arg != "--with-schemas" {
+				without = append(without, arg)
+			}
+		}
+		output, err = executeFeaturevisorJSON(featurevisorProjectPath, without...)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -495,17 +514,17 @@ func optionalString(object map[string]interface{}, key string) *string {
 func testTypeAndKey(test map[string]interface{}) (string, string, error) {
 	typeName := ""
 	key := ""
-	for _, candidate := range []string{"feature", "segment", "variable", "scenario"} {
+	for _, candidate := range []string{"feature", "segment", "variable", "scenario", "schema"} {
 		if value, exists := test[candidate]; exists {
 			if typeName != "" {
-				return "", "", fmt.Errorf("test must contain exactly one of feature, segment, variable, or scenario")
+				return "", "", fmt.Errorf("test must contain exactly one of feature, segment, variable, scenario, or schema")
 			}
 			typeName = candidate
 			key, _ = value.(string)
 		}
 	}
 	if typeName == "" {
-		return "", "", fmt.Errorf("test must contain exactly one of feature, segment, variable, or scenario")
+		return "", "", fmt.Errorf("test must contain exactly one of feature, segment, variable, scenario, or schema")
 	}
 	return typeName, key, nil
 }
@@ -1003,6 +1022,8 @@ func executeReportSpec(test map[string]interface{}, segments map[string]interfac
 			result = runSegmentSpec(assertion, entityKey, test, segments, cache, getLoggerLevel(opts))
 		} else if datafile, found := cache[selectedDatafileKey]; !found {
 			result = missingDatafileAssertion(assertion, selectedDatafileKey)
+		} else if typeName == "schema" {
+			result = runSchemaAssertion(assertion, entityKey, datafileContentFromRaw(datafile))
 		} else {
 			if opts.ShowDatafile && !opts.JSON {
 				raw, _ := json.MarshalIndent(datafile, "", "  ")
@@ -1071,7 +1092,7 @@ func newReportCase(assertion map[string]interface{}, id string, matrixValues map
 		ID: id, Description: description, Environment: optionalString(assertion, "environment"),
 		Target: optionalString(assertion, "target"), Context: context, MatrixValues: matrixValues,
 		Passed: len(errors) == 0, Errors: errors,
-		Rerun: reportRerun{Command: "go run cmd/main.go", Args: args},
+		Rerun: reportRerun{Command: rerunCommand, Args: args},
 	}
 }
 
