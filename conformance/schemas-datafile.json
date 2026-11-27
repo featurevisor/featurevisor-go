@@ -1,4 +1,195 @@
 {
+  "kind": "featurevisor.schemas-datafile",
+  "schemaVersion": 1,
+  "datafile": {
+    "schemaVersion": "4",
+    "featurevisorVersion": "4.13.0",
+    "revision": "lKLik9RrAm",
+    "segments": {
+      "netherlands": {
+        "conditions": "{\"attribute\":\"country\",\"operator\":\"equals\",\"value\":\"nl\"}"
+      },
+      "paying": {
+        "conditions": "{\"attribute\":\"plan\",\"operator\":\"equals\",\"value\":\"paid\"}"
+      }
+    },
+    "features": {},
+    "variables": {},
+    "schemas": {
+      "checkout": {
+        "hash": "gSboXrZWcM",
+        "type": "object",
+        "properties": {
+          "billingCountry": {
+            "type": "string"
+          },
+          "shippingCountry": {
+            "type": "string"
+          },
+          "customsDescription": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          },
+          "confirmPassword": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "billingCountry"
+        ],
+        "mutations": [
+          {
+            "key": "shipsAbroad",
+            "conditions": "[{\"input\":\"shippingCountry\",\"operator\":\"notEquals\",\"valueFrom\":{\"input\":\"billingCountry\"}},\"paying\"]",
+            "operations": [
+              {
+                "op": "appendUnique",
+                "path": [
+                  "required"
+                ],
+                "value": "customsDescription"
+              }
+            ]
+          }
+        ]
+      },
+      "register": {
+        "hash": "XlDf9sip1o",
+        "type": "object",
+        "properties": {
+          "password": {
+            "type": "string",
+            "minLength": 8
+          },
+          "confirmPassword": {
+            "type": "string",
+            "annotations": {
+              "title": "Confirmation"
+            }
+          },
+          "shippingCountry": {
+            "type": "string"
+          },
+          "billingCountry": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "password"
+        ],
+        "issues": [
+          {
+            "key": "passwordsDiffer",
+            "conditions": "{\"input\":\"confirmPassword\",\"operator\":\"notEquals\",\"valueFrom\":{\"input\":\"password\"}}",
+            "path": "confirmPassword",
+            "message": "{title} does not match the password"
+          },
+          {
+            "key": "dutchShippingCountry",
+            "conditions": "[\"netherlands\",{\"input\":\"shippingCountry\",\"operator\":\"notEquals\",\"valueFrom\":{\"input\":\"billingCountry\"}}]",
+            "path": "shippingCountry",
+            "message": "We ship Dutch orders to the billing country only"
+          }
+        ]
+      },
+      "signUp": {
+        "hash": "wLXjboTQnZ",
+        "type": "object",
+        "properties": {
+          "accountType": {
+            "type": "string",
+            "enum": [
+              "personal",
+              "business"
+            ],
+            "annotations": {
+              "title": "Account type",
+              "options": {
+                "personal": {
+                  "title": "Personal"
+                },
+                "business": {
+                  "title": "Business"
+                }
+              }
+            }
+          },
+          "displayName": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 40,
+            "annotations": {
+              "title": "Display name",
+              "examples": [
+                "Ada",
+                "Grace Hopper"
+              ]
+            }
+          },
+          "taxId": {
+            "type": "string",
+            "annotations": {
+              "title": "VAT number"
+            }
+          }
+        },
+        "required": [
+          "accountType",
+          "displayName"
+        ],
+        "messages": {
+          "displayName": {
+            "minLength": "Use at least {minLength} characters"
+          }
+        },
+        "annotations": {
+          "title": "Create your account",
+          "order": [
+            "accountType",
+            "displayName",
+            "taxId"
+          ]
+        },
+        "mutations": [
+          {
+            "key": "business",
+            "conditions": "{\"input\":\"accountType\",\"operator\":\"equals\",\"value\":\"business\"}",
+            "operations": [
+              {
+                "op": "appendUnique",
+                "path": [
+                  "required"
+                ],
+                "value": "taxId"
+              },
+              {
+                "op": "set",
+                "path": [
+                  "properties",
+                  "taxId",
+                  "pattern"
+                ],
+                "value": "^[A-Z]{2}[0-9]{9}$"
+              },
+              {
+                "op": "set",
+                "path": [
+                  "properties",
+                  "taxId",
+                  "messages"
+                ],
+                "value": {
+                  "pattern": "Enter your VAT number, such as DE123456789"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
   "cases": [
     {
       "schema": "signUp",

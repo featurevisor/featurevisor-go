@@ -9,22 +9,15 @@ import (
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
 )
 
-// A datafile the CLI built, with conditions as JSON text, against what the
-// JavaScript package answers for it, messages included. Regenerate
-// testdata/built-datafile-expected.json with the JavaScript package when the datafile changes.
-
-func builtInstance(t *testing.T, context featurevisor.Context) *featurevisor.Featurevisor {
-	t.Helper()
-	data, err := os.ReadFile("testdata/built-datafile.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	level := featurevisor.LogLevelFatal
-	return featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{Datafile: string(data), Context: context, LogLevel: &level})
-}
+// ../conformance/schemas-datafile.json: a datafile the CLI built, with
+// conditions as JSON text, against what the JavaScript package answers for it,
+// messages and handle members included.
 
 type builtExpectations struct {
-	Cases []struct {
+	Kind          string          `json:"kind"`
+	SchemaVersion int             `json:"schemaVersion"`
+	Datafile      json.RawMessage `json:"datafile"`
+	Cases         []struct {
 		Schema  string               `json:"schema"`
 		Value   any                  `json:"value"`
 		Context featurevisor.Context `json:"context"`
@@ -35,7 +28,7 @@ type builtExpectations struct {
 
 func readBuiltExpectations(t *testing.T) builtExpectations {
 	t.Helper()
-	data, err := os.ReadFile("testdata/built-datafile-expected.json")
+	data, err := os.ReadFile("../conformance/schemas-datafile.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +36,16 @@ func readBuiltExpectations(t *testing.T) builtExpectations {
 	if err := json.Unmarshal(data, &expected); err != nil {
 		t.Fatal(err)
 	}
+	if expected.Kind != "featurevisor.schemas-datafile" || expected.SchemaVersion != 1 {
+		t.Fatalf("unsupported fixture %s %d", expected.Kind, expected.SchemaVersion)
+	}
 	return expected
+}
+
+func builtInstance(t *testing.T, context featurevisor.Context) *featurevisor.Featurevisor {
+	t.Helper()
+	level := featurevisor.LogLevelFatal
+	return featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{Datafile: string(readBuiltExpectations(t).Datafile), Context: context, LogLevel: &level})
 }
 
 func TestBuiltDatafileValidatesAsJavaScriptDoes(t *testing.T) {

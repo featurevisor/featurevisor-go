@@ -55,10 +55,12 @@ type resolver interface {
 // references itself without reading deeper into the value gets this far, so the walk fails closed there.
 const maxReferenceDepth = 128
 
-// shapeCodes are issues after which an object's issues could not trust the values they compare.
+// shapeCodes are issues after which an object's issues could not trust the values they compare,
+// format among them, since the operators that read timestamps and versions cannot compare a value
+// that is neither.
 var shapeCodes = map[Code]bool{
 	CodeType: true, CodeRequired: true, CodeEnum: true, CodeConst: true,
-	CodeAdditionalProperties: true, CodeOneOf: true, CodeSchemaNotFound: true,
+	CodeAdditionalProperties: true, CodeOneOf: true, CodeSchemaNotFound: true, CodeFormat: true,
 }
 
 func report(r *run, at position, code Code, params map[string]any) {
@@ -439,9 +441,11 @@ func compileObject(object node, resolve resolver) validator {
 	additional, hasAdditional := object["additionalProperties"]
 	openKeys := hasAdditional && additional == true
 	var compiledAdditional validator
-	if hasAdditional && additional != true {
+	if asMap(additional) != nil {
 		compiledAdditional = compileNode(additional, resolve)
 	}
+	// Anything but true or a schema, false included, takes no key beyond properties.
+	closed := hasAdditional && !openKeys && compiledAdditional == nil
 	return func(value any, r *run, at position) {
 		values := value.(map[string]any)
 		if properties != nil {
@@ -465,7 +469,7 @@ func compileObject(object node, resolve resolver) validator {
 				continue
 			} else if compiledAdditional != nil {
 				compiledAdditional(child, r, position{path: appendPath(at.path, key), lookup: lookup{mpath: appendStrings(at.mpath, "*"), scopes: at.scopes}})
-			} else if properties != nil {
+			} else if properties != nil || closed {
 				// An extra key has no field of its own, so the object that rejects it words its issue, without a title.
 				reportAt(r, CodeAdditionalProperties, map[string]any{"key": key}, appendPath(at.path, key), lookup{mpath: at.mpath, scopes: at.scopes}, "")
 			} else if !isPrimitive(child) {

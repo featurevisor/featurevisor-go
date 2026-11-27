@@ -276,9 +276,13 @@ func TestPatternsMeanWhatTheyMeanInJavaScript(t *testing.T) {
 	if !s.IsValid("spaced", "a\u00a0b") || !s.IsValid("spaced", "a\ufeffb") || !s.IsValid("spaced", "a\vb") {
 		t.Fatal("whitespace")
 	}
-	// A brace that starts no quantifier is a brace.
-	if !s.IsValid("braces", "a{") {
+	// A brace that starts no quantifier does not compile with the u flag, so it fails every value, as in JavaScript.
+	if s.IsValid("braces", "a{") {
 		t.Fatal("brace")
+	}
+	// The u flag reads code points, so a dot takes an emoji whole.
+	if !s.IsValid("dots", "a\U0001F600b") {
+		t.Fatal("emoji")
 	}
 	// A dot takes U+0085 and refuses a carriage return, as JavaScript's does.
 	if !s.IsValid("dots", "a\u0085b") || s.IsValid("dots", "a\rb") || s.IsValid("dots", "a\u2028b") {
@@ -289,7 +293,7 @@ func TestPatternsMeanWhatTheyMeanInJavaScript(t *testing.T) {
 		t.Fatal("broken pattern")
 	}
 	s.Validate("broken", "y")
-	if diagnostics.count("schema_pattern_unsupported") != 1 {
+	if diagnostics.count("schema_pattern_unsupported") != 2 {
 		t.Fatalf("diagnostics %v", diagnostics.codes)
 	}
 }

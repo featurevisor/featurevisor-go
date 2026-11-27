@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"sort"
+	"sync"
 	"testing"
 
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
@@ -49,6 +50,8 @@ func TestSchemasValidationConformance(t *testing.T) {
 			Schema   string               `json:"schema"`
 			Value    any                  `json:"value"`
 			Issues   []map[string]any     `json:"issues"`
+			// The error diagnostics the case reports, each once, when it gives them.
+			Diagnostics []string `json:"diagnostics"`
 		} `json:"cases"`
 	}
 	if err := json.Unmarshal(data, &fixture); err != nil {
@@ -67,8 +70,18 @@ func TestSchemasValidationConformance(t *testing.T) {
 				"schemaVersion": "4", "revision": "1", "segments": segments,
 				"features": map[string]any{}, "variables": map[string]any{}, "schemas": testCase.Schemas,
 			})
-			level := featurevisor.LogLevelFatal
-			f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{Datafile: string(datafile), Context: testCase.Context, LogLevel: &level})
+			// Errors reach OnDiagnostic only at their own level or below.
+			level := featurevisor.LogLevelError
+			var mutex sync.Mutex
+			diagnostics := []string{}
+			f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{
+				Datafile: string(datafile), Context: testCase.Context, LogLevel: &level,
+				OnDiagnostic: func(diagnostic featurevisor.FeaturevisorDiagnostic) {
+					mutex.Lock()
+					diagnostics = append(diagnostics, diagnostic.Code)
+					mutex.Unlock()
+				},
+			})
 			s := New(f)
 			expected := []string{}
 			for _, issue := range testCase.Issues {
@@ -89,6 +102,14 @@ func TestSchemasValidationConformance(t *testing.T) {
 				sortedTexts(actual)
 				if canonical(actual) != canonical(expected) {
 					t.Fatalf("issues\nactual:   %v\nexpected: %v", actual, expected)
+				}
+			}
+			if testCase.Diagnostics != nil {
+				mutex.Lock()
+				actual := sortedTexts(append([]string{}, diagnostics...))
+				mutex.Unlock()
+				if canonical(actual) != canonical(sortedTexts(append([]string{}, testCase.Diagnostics...))) {
+					t.Fatalf("diagnostics\nactual:   %v\nexpected: %v", actual, testCase.Diagnostics)
 				}
 			}
 		})
