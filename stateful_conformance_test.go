@@ -106,6 +106,10 @@ func statefulDatafileInput(t *testing.T, raw json.RawMessage) interface{} {
 func normalizeStatefulDetails(details map[string]interface{}) map[string]interface{} {
 	normalized := make(map[string]interface{}, len(details))
 	for key, value := range details {
+		// "sections" in datafile_set is not yet part of the portable fixtures, as in JavaScript.
+		if key == "sections" {
+			continue
+		}
 		if key != "features" && key != "variables" {
 			normalized[key] = value
 			continue

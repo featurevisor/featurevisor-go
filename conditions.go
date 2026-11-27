@@ -43,6 +43,13 @@ func normalizePortableRegex(pattern string) string {
 	return result.String()
 }
 
+// ParsePortableTimestamp reads a portable timestamp, as "before", "after" and a
+// schema's format "date-time" read it, to the millisecond: years 0001 to 9999,
+// offsets up to 14 hours, and fractions up to nine digits.
+func ParsePortableTimestamp(value interface{}) (time.Time, bool) {
+	return parsePortableDate(value)
+}
+
 func parsePortableDate(value interface{}) (time.Time, bool) {
 	var parsed time.Time
 	switch v := value.(type) {

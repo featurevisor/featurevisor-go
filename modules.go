@@ -29,6 +29,37 @@ type FeaturevisorModuleApi struct {
 	GetRevision      func() string
 	OnDiagnostic     func(handler FeaturevisorDiagnosticHandler, options ...FeaturevisorModuleDiagnosticOptions) FeaturevisorUnsubscribe
 	ReportDiagnostic func(diagnostic FeaturevisorModuleReportedDiagnostic)
+	// GetEntry returns an entry of a datafile section, such as
+	// GetEntry("schemas", "signUp"), as stored and never copied, so treat it as
+	// read only. A section is any top level datafile key besides the SDK's own
+	// whose value is an object.
+	GetEntry func(section string, key string) (interface{}, bool)
+	// GetEntryKeys returns the keys of a datafile section's entries, empty for a missing section.
+	GetEntryKeys func(section string) []string
+	// MatchConditions answers conditions as Core writes them in datafiles, for a
+	// package's own entries, with the instance's engine: segments, attributes,
+	// and feature and variable leaves, which read through the getters in one
+	// dependency session, with sticky values and modules. Readers answer leaves
+	// only the package knows, such as "input", and "valueFrom" naming a reader
+	// compares two reads. "value" is always a value, never read. The context is
+	// merged over the instance's. Conditions can be JSON text. A condition that
+	// cannot be answered, such as a dependency cycle, reports evaluation_error and
+	// does not match.
+	MatchConditions func(conditions interface{}, context Context, options ...MatchConditionsOptions) bool
+}
+
+// ConditionReader returns the value a kind of condition leaf only a package
+// knows refers to, such as {"input": "country", ...}, and whether there is one,
+// since an absent value differs from a JSON null.
+type ConditionReader func(path string) (interface{}, bool)
+
+// MatchConditionsOptions names what is asking, such as Type "schema" and Key
+// "signUp", which feature and variable leaves see as their DependencyOf, and
+// readers for leaves only the package knows, such as "input".
+type MatchConditionsOptions struct {
+	Type    string
+	Key     string
+	Readers map[string]ConditionReader
 }
 
 // FeaturevisorModule represents a module that can participate in evaluation lifecycle.

@@ -54,6 +54,29 @@ jobs:
       - name: Verify module boundaries
         run: make verify-packages
 
+  schemas:
+    name: Schemas (Go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.21.x", "1.26.x"]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ matrix.go }}
+          cache-dependency-path: |
+            go.sum
+            schemas/go.mod
+
+      - name: Test schemas
+        run: (cd schemas && GOWORK=off go test -race ./...)
+
   example:
     name: Featurevisor example-1
     runs-on: ubuntu-latest

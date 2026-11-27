@@ -49,6 +49,10 @@ See the [Go example application](https://github.com/featurevisor/featurevisor-ex
 - [Child instance](#child-instance)
 - [Close](#close)
 - [OpenFeature](#openfeature)
+- [Schemas](#schemas)
+  - [Handles](#handles)
+  - [Messages](#messages)
+  - [Checks in code](#checks-in-code)
 - [CLI usage](#cli-usage)
   - [Test](#test)
   - [Benchmark](#benchmark)
@@ -832,6 +836,8 @@ removeModule := f.AddModule(myCustomModule)
 removeModule()
 ```
 
+The API `Setup` receives also reads a datafile's sections, the top level keys besides Featurevisor's own whose values are objects, such as `schemas`. `GetEntry(section, key)` returns an entry as stored, so treat it as read only, and `GetEntryKeys(section)` lists a section's keys. `MatchConditions(conditions, context, options)` answers a package's own conditions with the instance's engine, segments and feature leaves included, and `MatchConditionsOptions.Readers` answer leaves only the package knows, such as `input`. Feature and variable leaves reach modules as dependencies, with `DependencyOf` naming the package's entry by `Type` and `Key`. This is how the [schemas](#schemas) module reads its schemas.
+
 ## Child instance
 
 A child snapshots the parent keys that exist when it is spawned. Child values win for those keys. Parent keys introduced later are still inherited. Calling `Close()` removes both child-owned listeners and subscriptions delegated to the parent.
@@ -945,6 +951,96 @@ The caller owns an instance passed this way. Provider shutdown does not close it
 An invalid initial datafile in an owned instance makes `SetProviderAndWait` return a parse error, independently of the diagnostic log level. Valid updates clear the error and emit readiness. Shutdown removes provider subscriptions and closes only an owned instance.
 
 See the [OpenFeature provider guide](https://featurevisor.com/docs/sdks/openfeature/) for resolution reasons, errors, metadata, tracking, lifecycle, and providers for other languages.
+
+## Schemas
+
+Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/) a datafile carries, such as a sign up form's request, with the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript. They are a separate Go module, which supports Go 1.21 like the core SDK:
+
+```bash
+go get github.com/featurevisor/featurevisor-go/schemas/v4
+```
+
+Create one `Schemas` per Featurevisor instance, and validate by a schema's key:
+
+```go
+import (
+    featurevisor "github.com/featurevisor/featurevisor-go/v4"
+    "github.com/featurevisor/featurevisor-go/schemas/v4"
+)
+
+s := schemas.New(f)
+
+result := s.Validate("signUp", request)
+
+if !result.Valid() {
+    for _, issue := range result.Issues {
+        fmt.Println(issue.Field(), issue.Message)
+    }
+}
+```
+
+A value can be maps, slices and primitives as `encoding/json` decodes them, `json.RawMessage`, or anything `encoding/json` can encode, such as a request struct, whose `json` tags and `omitempty` apply. `Parse` returns the value when it passes, and a `*schemas.ValidationError` with the issues when it does not. `Flatten()` on a result or an error groups the messages by field name, such as `displayName` or `items.0.name`, for an error response.
+
+Every call reads the current datafile, so a new datafile takes effect at the next validation. `schemas.ValidateOptions{Context: ...}` merges a context over the instance's, for rules that change by segment.
+
+### Handles
+
+`s.Get("signUp")` returns a schema's handle, and `At` a field's, such as `address.city` or `items[].name`. A handle describes what its rules imply for rendering a form:
+
+```go
+signUp := s.Get("signUp")
+
+signUp.FieldKeys()                     // [accountType displayName taxId], in the schema's order
+signUp.At("displayName").Constraints() // Required, MinLength and MaxLength
+signUp.At("accountType").Options()     // personal and business, with their titles
+signUp.At("accountType").Kind()        // schemas.KindSelect
+```
+
+`Constraints().Attributes()` gives them as HTML attributes, such as `required` and `maxlength`, for a template. `WithInput(values)` returns the same handle for the values a form has so far, so its members describe the rules every matching mutation sets, such as a VAT number that becomes required for a business account. Fields an `order` annotation leaves out come after it in key order.
+
+### Messages
+
+Issues are worded by the form's messages, then the schema's, then the application's, then a default in English:
+
+```go
+s := schemas.New(f, schemas.Options{
+    Messages: map[schemas.Code]schemas.Message{
+        schemas.CodeRequired: schemas.Template("{title} is required"),
+    },
+    Translate: func(issue schemas.Issue, info *schemas.MessageInfo) string {
+        return translations[string(issue.Code)]
+    },
+})
+```
+
+A `schemas.MessageFunc` words a message in code. A translator returning an empty string keeps the chosen message.
+
+### Checks in code
+
+Refinements check what rules cannot express, and option sources check a value against choices from the application. Both run after the rules, only where the rules found nothing:
+
+```go
+signUp := s.Get("signUp", schemas.HandleOptions{
+    Refinements: []schemas.Refinement{{
+        Key: "usernameFree", Path: "username",
+        Check: func(ctx context.Context, value any, info schemas.CheckInfo) (bool, error) {
+            return users.IsFree(ctx, value.(string))
+        },
+    }},
+    OptionSources: []schemas.OptionSource{{
+        Key: "cities", Path: "city",
+        Lookup: func(ctx context.Context, value any, info schemas.CheckInfo) (any, error) {
+            return cities.Find(ctx, value.(string))
+        },
+    }},
+})
+
+result, err := signUp.ValidateContext(ctx, request)
+```
+
+Checks run concurrently, each in its own goroutine, and get the context, so `ValidateContext` returns the context's error when it ends before they answer. `Validate` waits without a deadline. A lookup that finds nothing reports `enum`, and a check that returns an error reports `refineError`. `Search(ctx, query)` on the field's handle returns the source's suggestions.
+
+Handles are safe to use from many goroutines. `Close()` stops the instance's subscriptions and removes its module from the Featurevisor instance.
 
 ## CLI usage
 

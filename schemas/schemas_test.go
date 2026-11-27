@@ -1,0 +1,412 @@
+package schemas
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	featurevisor "github.com/featurevisor/featurevisor-go/v4"
+)
+
+const testSchemas = `{
+  "signUp": {"hash": "s1", "type": "object",
+    "properties": {
+      "username": {"type": "string", "minLength": 3, "annotations": {"title": "Username"}},
+      "password": {"type": "string", "minLength": 8},
+      "confirm": {"type": "string"},
+      "city": {"type": "string"},
+      "country": {"type": "string", "enum": ["nl", "de"]},
+      "code": {"type": "string", "pattern": "^[A-Z]{2}$"},
+      "tags": {"type": "array", "items": {"type": "string"}}
+    },
+    "required": ["username", "password"]},
+  "spaced": {"hash": "p1", "type": "string", "pattern": "^a\\sb$"},
+  "braces": {"hash": "b1", "type": "string", "pattern": "^a{$"},
+  "dots": {"hash": "d1", "type": "string", "pattern": "^a.b$"},
+  "broken": {"hash": "x1", "type": "string", "pattern": "(?<name>x)\\1"}
+}`
+
+func testDatafile(revision string, schemas string) string {
+	return `{"schemaVersion":"4","revision":"` + revision + `","segments":{},"features":{},"variables":{},"schemas":` + schemas + `}`
+}
+
+type recorder struct {
+	mu    sync.Mutex
+	codes []string
+}
+
+func (r *recorder) add(code string) {
+	r.mu.Lock()
+	r.codes = append(r.codes, code)
+	r.mu.Unlock()
+}
+
+func (r *recorder) count(code string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	count := 0
+	for _, existing := range r.codes {
+		if existing == code {
+			count++
+		}
+	}
+	return count
+}
+
+func testInstance(t *testing.T, diagnostics *recorder) *featurevisor.Featurevisor {
+	t.Helper()
+	return testInstanceOf(t, diagnostics, testSchemas)
+}
+
+func testInstanceOf(t *testing.T, diagnostics *recorder, schemas string) *featurevisor.Featurevisor {
+	t.Helper()
+	level := featurevisor.LogLevelWarn
+	return featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{
+		Datafile: testDatafile("1", schemas),
+		LogLevel: &level,
+		OnDiagnostic: func(diagnostic featurevisor.FeaturevisorDiagnostic) {
+			if diagnostics != nil {
+				diagnostics.add(diagnostic.Code)
+			}
+		},
+	})
+}
+
+var valid = map[string]any{"username": "ada", "password": "long enough", "confirm": "long enough"}
+
+type request struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	City     string `json:"city,omitempty"`
+}
+
+func codes(result Result) []Code {
+	list := []Code{}
+	for _, issue := range result.Issues {
+		list = append(list, issue.Code)
+	}
+	return list
+}
+
+func TestValidatesMapsStructsAndJSON(t *testing.T) {
+	s := New(testInstance(t, nil))
+	if !s.Validate("signUp", valid).Valid() {
+		t.Fatal("valid map")
+	}
+	result := s.Validate("signUp", request{Username: "ad", Password: "short"})
+	if !reflect.DeepEqual(codes(result), []Code{CodeMinLength, CodeMinLength}) {
+		t.Fatalf("struct issues %v", result.Issues)
+	}
+	// omitempty leaves a field out, so it counts as absent.
+	if !s.IsValid("signUp", request{Username: "ada", Password: "long enough"}) {
+		t.Fatal("struct without city")
+	}
+	if !s.IsValid("signUp", json.RawMessage(`{"username":"ada","password":"long enough","tags":["a"]}`)) {
+		t.Fatal("raw JSON")
+	}
+	if received := s.Validate("signUp", map[string]any{"username": 5, "password": "long enough"}).Issues[0].Params["received"]; received != "number" {
+		t.Fatalf("an int is a number, got %v", received)
+	}
+}
+
+func TestParseReturnsAValidationErrorThatFlattens(t *testing.T) {
+	s := New(testInstance(t, nil))
+	value, err := s.Parse("signUp", valid)
+	if err != nil || !reflect.DeepEqual(value, valid) {
+		t.Fatalf("parse %v %v", value, err)
+	}
+	_, err = s.Parse("signUp", map[string]any{"password": "x"})
+	var failure *ValidationError
+	if !errors.As(err, &failure) || failure.Schema != "signUp" {
+		t.Fatalf("parse error %v", err)
+	}
+	if err.Error() != `signUp: 2 issues. Value at "username" is required.` {
+		t.Fatalf("message %q", err.Error())
+	}
+	if messages := failure.Flatten().FieldErrors["username"]; !reflect.DeepEqual(messages, []string{`Value at "username" is required.`}) {
+		t.Fatalf("flattened %v", messages)
+	}
+}
+
+func TestWordsIssuesFromTheFormTheApplicationAndTheTranslator(t *testing.T) {
+	s := New(testInstance(t, nil), Options{Messages: map[Code]Message{
+		CodeRequired: Template("{title} is needed"),
+		CodeMinLength: MessageFunc(func(params map[string]any, info *MessageInfo) string {
+			return "At least " + formatParam(params["minLength"])
+		}),
+	}})
+	messages := func(result Result) []string {
+		list := []string{}
+		for _, issue := range result.Issues {
+			list = append(list, issue.Message)
+		}
+		sort.Strings(list)
+		return list
+	}
+	short := map[string]any{"password": "x"}
+	if got := messages(s.Validate("signUp", short)); !reflect.DeepEqual(got, []string{"At least 8", "Username is needed"}) {
+		t.Fatalf("app messages %v", got)
+	}
+	form := s.Get("signUp", HandleOptions{Messages: map[string]map[Code]Message{"password": {CodeMinLength: Template("Use {minLength} characters or more")}}})
+	if got := messages(form.Validate(short)); !reflect.DeepEqual(got, []string{"Use 8 characters or more", "Username is needed"}) {
+		t.Fatalf("form messages %v", got)
+	}
+	translated := New(testInstance(t, nil), Options{Translate: func(issue Issue, info *MessageInfo) string {
+		if issue.Code == CodeRequired {
+			return "Vereist"
+		}
+		return ""
+	}})
+	if got := translated.Validate("signUp", map[string]any{"password": "long enough"}).Issues[0].Message; got != "Vereist" {
+		t.Fatalf("translated %q", got)
+	}
+}
+
+func TestRefinementsRunAfterTheRulesWhereTheyFoundNothing(t *testing.T) {
+	match := Refinement{Key: "passwordsMatch", Path: "confirm", Reads: []string{"password"}, Message: "Passwords must match",
+		Check: func(ctx context.Context, value any, info CheckInfo) (bool, error) {
+			return value == info.Read("password"), nil
+		}}
+	taken := Refinement{Key: "usernameFree", Path: "username",
+		Check: func(ctx context.Context, value any, info CheckInfo) (bool, error) {
+			time.Sleep(time.Millisecond)
+			return value != "taken", nil
+		}}
+	broken := Refinement{Key: "broken", Path: "city",
+		Check: func(ctx context.Context, value any, info CheckInfo) (bool, error) { return false, errors.New("down") }}
+	signUp := New(testInstance(t, nil)).Get("signUp", HandleOptions{Refinements: []Refinement{match, taken, broken}})
+	if !signUp.HasChecks() || !signUp.Validate(valid).Valid() {
+		t.Fatal("valid with checks")
+	}
+	result := signUp.Validate(map[string]any{"username": "taken", "password": "long enough", "confirm": "other", "city": "Utrecht"})
+	if !reflect.DeepEqual(codes(result), []Code{CodeRefine, CodeRefine, CodeRefineError}) {
+		t.Fatalf("checks %v", result.Issues)
+	}
+	if result.Issues[0].Message != "Passwords must match" || !reflect.DeepEqual(result.Issues[1].Params, map[string]any{"refine": "usernameFree", "title": "Username"}) {
+		t.Fatalf("check issues %v", result.Issues)
+	}
+	if result.Issues[2].Message != `Value at "city" could not be checked.` {
+		t.Fatalf("refine error %q", result.Issues[2].Message)
+	}
+	// A rule's issue at the field, or in a field a check reads, holds the check back.
+	held := signUp.Validate(map[string]any{"username": "ab", "password": "short", "confirm": "other"})
+	if !reflect.DeepEqual(codes(held), []Code{CodeMinLength, CodeMinLength}) {
+		t.Fatalf("held back %v", held.Issues)
+	}
+	if !signUp.ValidateRules(map[string]any{"username": "taken", "password": "long enough"}).Valid() {
+		t.Fatal("rules alone")
+	}
+	// A context that ends before the checks answer ends the validation.
+	slow := New(testInstance(t, nil)).Get("signUp", HandleOptions{Refinements: []Refinement{{Key: "slow", Path: "username",
+		Check: func(ctx context.Context, value any, info CheckInfo) (bool, error) {
+			<-ctx.Done()
+			return false, ctx.Err()
+		}}}})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancel()
+	if _, err := slow.ValidateContext(ctx, valid); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline %v", err)
+	}
+}
+
+func TestOptionSourcesLookUpValuesAndSuggestChoices(t *testing.T) {
+	cities := map[string]string{"utrecht": "Utrecht", "rotterdam": "Rotterdam", "amsterdam": "Amsterdam"}
+	source := OptionSource{Key: "cities", Path: "city",
+		Search: func(ctx context.Context, query string, info CheckInfo) ([]any, error) {
+			found := []any{}
+			for value, title := range cities {
+				if strings.HasPrefix(strings.ToLower(title), strings.ToLower(query)) {
+					found = append(found, map[string]any{"value": value, "title": title})
+				}
+			}
+			return found, nil
+		},
+		Lookup: func(ctx context.Context, value any, info CheckInfo) (any, error) {
+			if title, found := cities[value.(string)]; found {
+				return map[string]any{"title": title}, nil
+			}
+			return nil, nil
+		},
+	}
+	signUp := New(testInstance(t, nil)).Get("signUp", HandleOptions{OptionSources: []OptionSource{source}})
+	city := signUp.At("city")
+	if !city.CanSearch() || signUp.At("username").CanSearch() {
+		t.Fatal("which fields search")
+	}
+	suggestions, err := city.Search(context.Background(), "ut")
+	if err != nil || len(suggestions) != 1 || suggestions[0].Value != "utrecht" || suggestions[0].Title() != "Utrecht" {
+		t.Fatalf("search %v %v", suggestions, err)
+	}
+	if option, found, _ := city.Lookup(context.Background(), "rotterdam"); !found || option.Title() != "Rotterdam" {
+		t.Fatalf("lookup %v", option)
+	}
+	if _, found, _ := city.Lookup(context.Background(), "amstelveen"); found {
+		t.Fatal("amstelveen is no city")
+	}
+	// The schema's own choices come first.
+	if option, found, _ := signUp.At("country").Lookup(context.Background(), "nl"); !found || option.Value != "nl" {
+		t.Fatalf("own choice %v", option)
+	}
+	result := signUp.Validate(map[string]any{"username": "ada", "password": "long enough", "city": "amstelveen"})
+	if !reflect.DeepEqual(codes(result), []Code{CodeEnum}) || !reflect.DeepEqual(result.Issues[0].Params, map[string]any{"optionSource": "cities"}) {
+		t.Fatalf("lookup issue %v", result.Issues)
+	}
+	if result.Issues[0].Message != `Value at "city" is not one of its choices.` {
+		t.Fatalf("lookup message %q", result.Issues[0].Message)
+	}
+}
+
+func TestPatternsMeanWhatTheyMeanInJavaScript(t *testing.T) {
+	diagnostics := &recorder{}
+	s := New(testInstance(t, diagnostics))
+	code := func(text string) map[string]any {
+		return map[string]any{"username": "ada", "password": "long enough", "code": text}
+	}
+	// A dollar sign is the end of the value, never a final line break.
+	if !s.IsValid("signUp", code("DE")) || s.IsValid("signUp", code("DE\n")) {
+		t.Fatal("anchors")
+	}
+	// A whitespace class takes JavaScript's whitespace, such as a no break space and the BOM.
+	if !s.IsValid("spaced", "a\u00a0b") || !s.IsValid("spaced", "a\ufeffb") || !s.IsValid("spaced", "a\vb") {
+		t.Fatal("whitespace")
+	}
+	// A brace that starts no quantifier is a brace.
+	if !s.IsValid("braces", "a{") {
+		t.Fatal("brace")
+	}
+	// A dot takes U+0085 and refuses a carriage return, as JavaScript's does.
+	if !s.IsValid("dots", "a\u0085b") || s.IsValid("dots", "a\rb") || s.IsValid("dots", "a\u2028b") {
+		t.Fatal("dot")
+	}
+	// A pattern RE2 cannot compile fails every value, and says so once.
+	if !reflect.DeepEqual(codes(s.Validate("broken", "xx")), []Code{CodePattern}) {
+		t.Fatal("broken pattern")
+	}
+	s.Validate("broken", "y")
+	if diagnostics.count("schema_pattern_unsupported") != 1 {
+		t.Fatalf("diagnostics %v", diagnostics.codes)
+	}
+}
+
+func TestAMissingSchemaOrFieldIsAnIssueReportedOnce(t *testing.T) {
+	diagnostics := &recorder{}
+	s := New(testInstance(t, diagnostics))
+	missing := s.Validate("nothing", map[string]any{})
+	if !reflect.DeepEqual(codes(missing), []Code{CodeSchemaNotFound}) || missing.Issues[0].Message != `Schema "nothing" was not found.` {
+		t.Fatalf("missing %v", missing.Issues)
+	}
+	s.Validate("nothing", map[string]any{})
+	if diagnostics.count("schema_not_found") != 1 {
+		t.Fatalf("diagnostics %v", diagnostics.codes)
+	}
+	params := s.Get("signUp").At("address.city").Validate("x").Issues[0].Params
+	if !reflect.DeepEqual(params, map[string]any{"schema": "signUp", "field": "address.city"}) {
+		t.Fatalf("field params %v", params)
+	}
+	if !reflect.DeepEqual(s.Keys(), []string{"braces", "broken", "dots", "signUp", "spaced"}) || !s.Has("signUp") || s.Has("nothing") {
+		t.Fatalf("keys %v", s.Keys())
+	}
+}
+
+func TestHandlesReadTheCurrentDatafileAndTellWhenTheirSchemaChanges(t *testing.T) {
+	f := testInstance(t, nil)
+	s := New(f)
+	signUp := s.Get("signUp")
+	if signUp != s.Get("signUp") || signUp.At("username") != signUp.At("username") {
+		t.Fatal("handles are kept")
+	}
+	changes := 0
+	stop := signUp.Subscribe(func() { changes++ })
+	if *signUp.At("username").Constraints().MinLength != 3 {
+		t.Fatal("constraints")
+	}
+	// A datafile that leaves the schema alone changes nothing.
+	f.SetDatafile(testDatafile("2", "{}"))
+	if changes != 0 {
+		t.Fatalf("changes %d", changes)
+	}
+	f.SetDatafile(testDatafile("3", `{"signUp":{"hash":"s2","type":"object","properties":{"username":{"type":"string","minLength":5}}}}`))
+	if changes != 1 || *signUp.At("username").Constraints().MinLength != 5 {
+		t.Fatalf("changes %d", changes)
+	}
+	if !reflect.DeepEqual(codes(signUp.Validate(map[string]any{"username": "ada"})), []Code{CodeMinLength}) {
+		t.Fatal("new rules")
+	}
+	stop()
+	f.SetDatafile(testDatafile("4", `{"signUp":{"hash":"s3","type":"object"}}`))
+	if changes != 1 {
+		t.Fatalf("changes after stopping %d", changes)
+	}
+}
+
+func TestASchemaThatReferencesItselfFollowsTheValueAndFailsALoopClosed(t *testing.T) {
+	diagnostics := &recorder{}
+	s := New(testInstanceOf(t, diagnostics, `{
+		"list": {"hash": "l1", "type": "array", "items": {"oneOf": [{"schema": "list"}, {"type": "string"}]}},
+		"tree": {"hash": "t1", "oneOf": [{"schema": "tree"}, {"type": "string"}]}}`))
+	if !s.IsValid("list", []any{"a", []any{"b", []any{"c"}}}) {
+		t.Fatal("nested lists of strings are a list")
+	}
+	if got := codes(s.Validate("list", []any{1})); !reflect.DeepEqual(got, []Code{CodeOneOf}) {
+		t.Fatalf("list codes %v", got)
+	}
+	if !s.IsValid("tree", "a") {
+		t.Fatal("a string is a tree")
+	}
+	if got := codes(s.Validate("tree", 1)); !reflect.DeepEqual(got, []Code{CodeOneOf}) {
+		t.Fatalf("tree codes %v", got)
+	}
+	if diagnostics.count("schema_reference_depth") != 1 {
+		t.Fatalf("diagnostics %v", diagnostics.codes)
+	}
+}
+
+func TestInstancesShareAFeaturevisorInstanceAndCloseCleanly(t *testing.T) {
+	diagnostics := &recorder{}
+	f := testInstance(t, diagnostics)
+	first, second := New(f), New(f)
+	if !first.IsValid("signUp", valid) || !second.IsValid("signUp", valid) {
+		t.Fatal("both validate")
+	}
+	first.Close()
+	if !second.IsValid("signUp", valid) {
+		t.Fatal("second after first closes")
+	}
+	third := New(f)
+	if !third.IsValid("signUp", valid) {
+		t.Fatal("third")
+	}
+	third.Close()
+	if diagnostics.count("duplicate_module") != 0 {
+		t.Fatalf("diagnostics %v", diagnostics.codes)
+	}
+}
+
+func TestValidatesFromManyGoroutinesAtOnce(t *testing.T) {
+	signUp := New(testInstance(t, nil)).Get("signUp")
+	var group sync.WaitGroup
+	failures := make(chan int, 400)
+	for index := 0; index < 400; index++ {
+		group.Add(1)
+		go func(index int) {
+			defer group.Done()
+			if index%2 == 0 && !signUp.IsValid(valid) {
+				failures <- index
+			}
+			if index%2 == 1 && signUp.IsValid(map[string]any{"username": "a", "password": "b"}) {
+				failures <- index
+			}
+		}(index)
+	}
+	group.Wait()
+	close(failures)
+	for index := range failures {
+		t.Fatalf("validation %d", index)
+	}
+}

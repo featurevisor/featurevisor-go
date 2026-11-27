@@ -293,6 +293,7 @@ func (i *Featurevisor) SetDatafile(datafile interface{}, replace ...bool) bool {
 		"revisionChanged":  i.datafile.Revision != storedDatafile.Revision,
 		"features":         features,
 		"variables":        variables,
+		"sections":         changedSections(i.datafile, storedDatafile),
 		"replaced":         replaceValue,
 	}
 
@@ -633,6 +634,29 @@ func (i *Featurevisor) getModuleApi(module *FeaturevisorModule) FeaturevisorModu
 				diagnostic.Module = module.Name
 			}
 			i.reportDiagnostic(diagnostic, module)
+		},
+		GetEntry: func(section string, key string) (interface{}, bool) {
+			i.stateMu.RLock()
+			defer i.stateMu.RUnlock()
+			entry, found := i.datafile.Section(section)[key]
+			return entry, found
+		},
+		GetEntryKeys: func(section string) []string {
+			i.stateMu.RLock()
+			defer i.stateMu.RUnlock()
+			entries := i.datafile.Section(section)
+			keys := make([]string, 0, len(entries))
+			for key := range entries {
+				keys = append(keys, key)
+			}
+			return keys
+		},
+		MatchConditions: func(conditions interface{}, context Context, options ...MatchConditionsOptions) bool {
+			matchOptions := MatchConditionsOptions{}
+			if len(options) > 0 {
+				matchOptions = options[0]
+			}
+			return i.matchPackageConditions(conditions, context, matchOptions, module)
 		},
 	}
 }
@@ -1251,6 +1275,7 @@ func mergeStoredDatafile(existing DatafileContent, incoming DatafileContent) Dat
 		Segments:            mergedSegments,
 		Features:            mergedFeatures,
 		Variables:           mergedVariables,
+		Sections:            mergeSections(existing.Sections, incoming.Sections),
 	}
 }
 

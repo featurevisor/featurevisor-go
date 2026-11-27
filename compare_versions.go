@@ -151,3 +151,9 @@ func compareVersions(v1, v2 string) (int, error) {
 
 	return 0, nil
 }
+
+// IsValidVersion reports whether the version operators can compare a value, as a schema's format "semver" asks.
+func IsValidVersion(version string) bool {
+	_, err := compareVersions(version, version)
+	return err == nil
+}
