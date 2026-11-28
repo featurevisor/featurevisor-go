@@ -286,13 +286,14 @@ func (i *Featurevisor) SetDatafile(datafile interface{}, replace ...bool) bool {
 		}
 		old.entityMu.Unlock()
 	}
-	features, variables := updateAffectedDatafileEntities(i.instanceEvaluationDataProvider, newInstanceEvaluationDataProvider, datafileContent, replaceValue, &i.dependencyIndex)
+	features, variables, segments := updateAffectedDatafileEntities(i.instanceEvaluationDataProvider, newInstanceEvaluationDataProvider, datafileContent, replaceValue, &i.dependencyIndex)
 	details := logDetails{
 		"revision":         storedDatafile.Revision,
 		"previousRevision": i.datafile.Revision,
 		"revisionChanged":  i.datafile.Revision != storedDatafile.Revision,
 		"features":         features,
 		"variables":        variables,
+		"segments":         segments,
 		"sections":         changedSections(i.datafile, storedDatafile),
 		"replaced":         replaceValue,
 	}
@@ -519,6 +520,20 @@ func (i *Featurevisor) Close() {
 	i.emitter.ClearAll()
 }
 
+// receivesDiagnostic reports whether a diagnostic of the level reaches anyone:
+// a module's handler, onDiagnostic or the default handler.
+func (i *Featurevisor) receivesDiagnostic(level LogLevel) bool {
+	if shouldLogDiagnostic(i.logLevel, level) {
+		return true
+	}
+	for _, subscription := range i.moduleDiagnosticSubscriptions {
+		if shouldLogDiagnostic(subscription.logLevel, level) {
+			return true
+		}
+	}
+	return false
+}
+
 func (i *Featurevisor) reportDiagnostic(
 	diagnostic FeaturevisorDiagnostic,
 	sourceModule *FeaturevisorModule,
@@ -687,10 +702,20 @@ func (i *Featurevisor) SetContext(context Context, replace ...bool) {
 		replaceValue = replace[0]
 	}
 
+	// Only a listener or a debug diagnostic receiver reads the changed keys, so
+	// only then are they worked out.
+	var keys []string
+	wantsKeys := i.emitter.HasListeners(EventNameContextSet) || i.receivesDiagnostic(LogLevelDebug)
 	if replaceValue {
-		i.context = copyContext(context)
+		next := copyContext(context)
+		if wantsKeys {
+			keys = changedContextKeys(i.context, next, false)
+		}
+		i.context = next
 	} else {
-		// Merge context
+		if wantsKeys {
+			keys = changedContextKeys(i.context, context, true)
+		}
 		for key, value := range context {
 			i.context[key] = value
 		}
@@ -699,10 +724,14 @@ func (i *Featurevisor) SetContext(context Context, replace ...bool) {
 	updatedContext := copyContext(i.context)
 	i.stateMu.Unlock()
 
-	i.emitter.Trigger("context_set", map[string]interface{}{
+	details := map[string]interface{}{
 		"context":  updatedContext,
 		"replaced": replaceValue,
-	})
+	}
+	if wantsKeys {
+		details["keys"] = keys
+	}
+	i.emitter.Trigger(EventNameContextSet, details)
 
 	message := "Context updated"
 	if replaceValue {
@@ -713,10 +742,7 @@ func (i *Featurevisor) SetContext(context Context, replace ...bool) {
 		Level:   LogLevelDebug,
 		Code:    "context_set",
 		Message: message,
-		Details: logDetails{
-			"context":  updatedContext,
-			"replaced": replaceValue,
-		},
+		Details: logDetails(details),
 	}, nil)
 }
 

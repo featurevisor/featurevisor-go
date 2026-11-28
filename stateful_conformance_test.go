@@ -106,8 +106,9 @@ func statefulDatafileInput(t *testing.T, raw json.RawMessage) interface{} {
 func normalizeStatefulDetails(details map[string]interface{}) map[string]interface{} {
 	normalized := make(map[string]interface{}, len(details))
 	for key, value := range details {
-		// "sections" in datafile_set is not yet part of the portable fixtures, as in JavaScript.
-		if key == "sections" {
+		// The historical stateful cases predate "segments" and "sections" in
+		// datafile_set, which sdk-events.json and sdk-sections.json pin instead.
+		if key == "sections" || key == "segments" {
 			continue
 		}
 		if key != "features" && key != "variables" {

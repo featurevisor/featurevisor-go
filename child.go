@@ -143,10 +143,19 @@ func (c *FeaturevisorChild) SetContext(context Context, replace ...bool) {
 		replaceValue = replace[0]
 	}
 
+	// Only a listener reads the changed keys, so only then are they worked out.
+	var keys []string
+	wantsKeys := c.emitter.HasListeners(EventNameContextSet)
 	if replaceValue {
-		c.context = copyContext(context)
+		next := copyContext(context)
+		if wantsKeys {
+			keys = changedContextKeys(c.context, next, false)
+		}
+		c.context = next
 	} else {
-		// Merge context
+		if wantsKeys {
+			keys = changedContextKeys(c.context, context, true)
+		}
 		for key, value := range context {
 			c.context[key] = value
 		}
@@ -155,10 +164,14 @@ func (c *FeaturevisorChild) SetContext(context Context, replace ...bool) {
 	updatedContext := copyContext(c.context)
 	c.stateMu.Unlock()
 
-	c.emitter.Trigger(EventNameContextSet, EventDetails{
+	details := EventDetails{
 		"context":  updatedContext,
 		"replaced": replaceValue,
-	})
+	}
+	if wantsKeys {
+		details["keys"] = keys
+	}
+	c.emitter.Trigger(EventNameContextSet, details)
 }
 
 // GetContext returns the context

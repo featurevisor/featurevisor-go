@@ -341,7 +341,7 @@ func TestDependencyIndexingSelectsProgramAndPropagatesMixedGraphs(t *testing.T) 
 	diagnostics := newDiagnosticReporter(diagnosticReporterOptions{})
 	oldProvider := newInstanceEvaluationDataProvider(instanceEvaluationDataProviderOptions{Datafile: oldDatafile, diagnosticReporter: diagnostics})
 	newProvider := newInstanceEvaluationDataProvider(instanceEvaluationDataProviderOptions{Datafile: newDatafile, diagnosticReporter: diagnostics})
-	features, variables := affectedDatafileEntities(oldProvider, newProvider)
+	features, variables, _ := affectedDatafileEntities(oldProvider, newProvider)
 	featureSet, variableSet := map[string]bool{}, map[string]bool{}
 	for _, key := range features {
 		featureSet[key] = true

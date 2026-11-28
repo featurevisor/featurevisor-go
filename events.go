@@ -212,12 +212,15 @@ func (index *datafileDependencyIndex) propagate(features, variables, segments ma
 	}
 }
 
-func affectedDatafileEntities(previous, next *instanceEvaluationDataProvider) ([]string, []string) {
+func affectedDatafileEntities(previous, next *instanceEvaluationDataProvider) ([]string, []string, []string) {
 	var index *datafileDependencyIndex
 	return updateAffectedDatafileEntities(previous, next, providerDatafile(next), true, &index)
 }
 
-func updateAffectedDatafileEntities(previous, next *instanceEvaluationDataProvider, incoming DatafileContent, replace bool, cached **datafileDependencyIndex) ([]string, []string) {
+// updateAffectedDatafileEntities returns the features and global variables a
+// datafile changed, directly or through their dependencies, and the segments
+// whose definitions it added, changed or, on replace, removed.
+func updateAffectedDatafileEntities(previous, next *instanceEvaluationDataProvider, incoming DatafileContent, replace bool, cached **datafileDependencyIndex) ([]string, []string, []string) {
 	before, after := providerDatafile(previous), providerDatafile(next)
 	features := changedEntityKeys(before.Features, after.Features, func(value Feature) string { return stringValue(value.Hash) })
 	variables := changedEntityKeys(before.Variables, after.Variables, func(value GlobalVariable) string { return stringValue(value.Hash) })
@@ -270,14 +273,18 @@ func updateAffectedDatafileEntities(previous, next *instanceEvaluationDataProvid
 		// Construction announces every incoming definition without indexing.
 		*cached = nil
 	}
-	featureKeys, variableKeys := []string{}, []string{}
+	featureKeys, variableKeys, segmentKeys := []string{}, []string{}, make([]string, 0, len(segments))
 	for key := range features {
 		featureKeys = append(featureKeys, key)
 	}
 	for key := range variables {
 		variableKeys = append(variableKeys, key)
 	}
-	return featureKeys, variableKeys
+	// Propagation adds features and variables only, so these are the changed definitions.
+	for key := range segments {
+		segmentKeys = append(segmentKeys, key)
+	}
+	return featureKeys, variableKeys, segmentKeys
 }
 
 // getParamsForDatafileSetEvent gets parameters for datafile set event
@@ -296,7 +303,7 @@ func getParamsForDatafileSetEvent(
 		newRevision = newInstanceEvaluationDataProvider.GetRevision()
 	}
 
-	allAffectedFeatures, allAffectedVariables := affectedDatafileEntities(previousInstanceEvaluationDataProvider, newInstanceEvaluationDataProvider)
+	allAffectedFeatures, allAffectedVariables, changedSegments := affectedDatafileEntities(previousInstanceEvaluationDataProvider, newInstanceEvaluationDataProvider)
 
 	return logDetails{
 		"revision":         newRevision,
@@ -304,6 +311,7 @@ func getParamsForDatafileSetEvent(
 		"revisionChanged":  previousRevision != newRevision,
 		"features":         allAffectedFeatures,
 		"variables":        allAffectedVariables,
+		"segments":         changedSegments,
 		"replaced":         replace,
 	}
 }
