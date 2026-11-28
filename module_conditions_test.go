@@ -198,3 +198,30 @@ func TestMatchConditionsThatCannotBeAnsweredReportEvaluationError(t *testing.T) 
 		t.Fatalf("diagnostics %v", *diagnostics)
 	}
 }
+
+func TestMatchConditionsReportsJSONTextThatDoesNotParseOnEveryCall(t *testing.T) {
+	api, diagnostics := moduleConditionsSetup(t)
+	for i := 0; i < 2; i++ {
+		if api.MatchConditions(`{"attribute":`, nil) {
+			t.Fatal("text that does not parse matched")
+		}
+	}
+	if !reflect.DeepEqual(*diagnostics, []string{"conditions_parse_error", "conditions_parse_error"}) {
+		t.Fatalf("diagnostics %v", *diagnostics)
+	}
+}
+
+func TestModulesListedForEvaluationsStayAsTheyWereAfterChanges(t *testing.T) {
+	manager := newModulesManager(modulesManagerOptions{})
+	first := &FeaturevisorModule{Name: "first"}
+	manager.Add(first)
+	listed := manager.GetAll()
+	manager.Add(&FeaturevisorModule{Name: "second"})
+	manager.Remove("first")
+	if len(listed) != 1 || listed[0] != first {
+		t.Fatalf("an earlier list changed: %v", listed)
+	}
+	if all := manager.GetAll(); len(all) != 1 || all[0].Name != "second" {
+		t.Fatalf("modules now %v", all)
+	}
+}

@@ -214,7 +214,10 @@ func (mm *modulesManager) Add(module *FeaturevisorModule) FeaturevisorUnsubscrib
 			}
 		}
 	}
-	mm.modules = append(mm.modules, module)
+	// A new slice on every change, so a list GetAll returned stays as it was.
+	next := make([]*FeaturevisorModule, len(mm.modules), len(mm.modules)+1)
+	copy(next, mm.modules)
+	mm.modules = append(next, module)
 	mm.mu.Unlock()
 
 	return func() {
@@ -288,11 +291,12 @@ func (mm *modulesManager) Remove(name string) {
 	}
 }
 
-// GetAll returns all modules.
+// GetAll returns all modules, as a list nothing changes later, since every
+// change makes a new one. Callers only read it, so evaluations copy nothing.
 func (mm *modulesManager) GetAll() []*FeaturevisorModule {
 	mm.mu.RLock()
 	defer mm.mu.RUnlock()
-	return append([]*FeaturevisorModule{}, mm.modules...)
+	return mm.modules
 }
 
 // CloseAll closes and removes all modules.

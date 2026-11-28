@@ -196,13 +196,26 @@ func packageConditionsAreMatched(value interface{}, dependencies *evaluateDepend
 		if v == "*" {
 			return true
 		}
-		// Conditions written as JSON text, as Core writes them by default. A bare segment key stays a key.
+		// Conditions written as JSON text, as Core writes them by default, parsed once
+		// per text for the datafile. A bare segment key stays a key.
 		trimmed := strings.TrimSpace(v)
 		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "\"") {
+			provider := dependencies.instanceEvaluationDataProvider
 			var parsed interface{}
-			if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
-				return packageConditionsAreMatched(parsed, dependencies, readers)
+			var err error
+			if provider != nil {
+				parsed, err = provider.parseExpression(trimmed)
+			} else {
+				err = json.Unmarshal([]byte(trimmed), &parsed)
 			}
+			if err != nil {
+				// Reported on every call, as JavaScript does, and never kept.
+				if provider != nil {
+					provider.diagnostics.Error("Error parsing conditions", logDetails{"error": err, "conditions": v})
+				}
+				return false
+			}
+			return packageConditionsAreMatched(parsed, dependencies, readers)
 		}
 		return conditionsAreMatched(v, *dependencies)
 	case []interface{}:
