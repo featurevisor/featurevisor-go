@@ -286,16 +286,25 @@ func (i *Featurevisor) SetDatafile(datafile interface{}, replace ...bool) bool {
 		}
 		old.entityMu.Unlock()
 	}
-	features, variables, segments := updateAffectedDatafileEntities(i.instanceEvaluationDataProvider, newInstanceEvaluationDataProvider, datafileContent, replaceValue, &i.dependencyIndex)
-	details := logDetails{
-		"revision":         storedDatafile.Revision,
-		"previousRevision": i.datafile.Revision,
-		"revisionChanged":  i.datafile.Revision != storedDatafile.Revision,
-		"features":         features,
-		"variables":        variables,
-		"segments":         segments,
-		"sections":         changedSections(i.datafile, storedDatafile),
-		"replaced":         replaceValue,
+	// Only a datafile_set listener or an info diagnostic receiver reads the
+	// details, so only then are they and the dependency closure worked out.
+	// Without them the index is dropped, and the next update that is read
+	// builds it again from the datafile it has.
+	var details logDetails
+	if i.emitter.HasListeners(EventNameDatafileSet) || i.receivesDiagnostic(LogLevelInfo) {
+		features, variables, segments := updateAffectedDatafileEntities(i.instanceEvaluationDataProvider, newInstanceEvaluationDataProvider, datafileContent, replaceValue, &i.dependencyIndex)
+		details = logDetails{
+			"revision":         storedDatafile.Revision,
+			"previousRevision": i.datafile.Revision,
+			"revisionChanged":  i.datafile.Revision != storedDatafile.Revision,
+			"features":         features,
+			"variables":        variables,
+			"segments":         segments,
+			"sections":         changedSections(i.datafile, storedDatafile),
+			"replaced":         replaceValue,
+		}
+	} else {
+		i.dependencyIndex = nil
 	}
 
 	i.datafile = storedDatafile
@@ -306,13 +315,15 @@ func (i *Featurevisor) SetDatafile(datafile interface{}, replace ...bool) bool {
 	for _, diagnostic := range normalizationErrors {
 		i.reportDiagnostic(diagnostic, nil)
 	}
-	i.reportDiagnostic(FeaturevisorDiagnostic{
-		Level:   LogLevelInfo,
-		Code:    "datafile_set",
-		Message: "Datafile set",
-		Details: details,
-	}, nil)
-	i.emitter.Trigger(EventNameDatafileSet, EventDetails(details))
+	if details != nil {
+		i.reportDiagnostic(FeaturevisorDiagnostic{
+			Level:   LogLevelInfo,
+			Code:    "datafile_set",
+			Message: "Datafile set",
+			Details: details,
+		}, nil)
+		i.emitter.Trigger(EventNameDatafileSet, EventDetails(details))
+	}
 	return true
 }
 
