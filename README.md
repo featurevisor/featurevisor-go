@@ -777,20 +777,20 @@ signUp := s.Get("signUp")
 
 A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the application.
 
-| Member                                         | What it is                                                                       |
-| ---------------------------------------------- | -------------------------------------------------------------------------------- |
-| `Validate`, `IsValid`, `Parse`                 | As on `s`, without the key                                                       |
-| `ValidateContext`                              | Validation with your [checks in code](#check-in-code), under a `context.Context` |
-| `At(path)`                                     | The handle of one field, such as `At("displayName")`                             |
-| `Fields()`, `FieldKeys()`                      | An object's fields' handles and names, in [order](#read-annotations)             |
-| `Constraints()`, `FieldConstraints()`          | HTML validation attributes, [below](#read-constraints-and-choices)               |
-| `Options()`, `FieldOptions()`, `Option(value)` | Its choices, and one of them by value                                            |
-| `Kind()`                                       | What its rules make the field, such as `schemas.KindSelect`                      |
-| `Annotations()`                                | Its [annotations](#read-annotations)                                             |
-| `WithInput(input)`                             | The same handle with an [input](#follow-the-values-typed-so-far)                 |
-| `Reads()`                                      | The fields its rules' conditions read                                            |
-| `Subscribe(listener)`                          | A call when a [new datafile](#listen-for-changes) changes the schema             |
-| `Key()`, `Path()`, `Name()`                    | The schema's key, and the field's path and own name                              |
+| Member                                         | What it is                                                                         |
+| ---------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `Validate`, `IsValid`, `Parse`                 | As on `s`, without the key                                                         |
+| `ValidateContext`                              | Validation with your [checks in code](#check-in-code), under a `context.Context`   |
+| `At(path)`                                     | The handle of one field, such as `At("displayName")`                               |
+| `Fields()`                                     | An object's fields' handles, in [order](#read-annotations), each with its `Name()` |
+| `Constraints()`, `FieldConstraints()`          | HTML validation attributes, [below](#read-constraints-and-choices)                 |
+| `Options()`, `FieldOptions()`, `Option(value)` | Its choices, and one of them by value                                              |
+| `Kind()`                                       | What its rules make the field, such as `schemas.KindSelect`                        |
+| `Annotations()`                                | Its [annotations](#read-annotations)                                               |
+| `WithInput(input)`                             | The same handle with an [input](#follow-the-values-typed-so-far)                   |
+| `Reads()`                                      | The fields its rules' conditions read                                              |
+| `Subscribe(listener)`                          | A call when a [new datafile](#listen-for-changes) changes the schema               |
+| `Key()`, `Path()`, `Name()`                    | The schema's key, and the field's path and own name                                |
 
 `At` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
 

@@ -125,7 +125,7 @@ func TestBuiltDatafileDescribesFieldsAsJavaScriptDoes(t *testing.T) {
 		for _, key := range wanted["fieldKeys"].([]any) {
 			keys = append(keys, key.(string))
 		}
-		actualKeys := handle.FieldKeys()
+		actualKeys := handle.fieldKeys()
 		// Go's maps keep no key order, so only an order annotation orders fields.
 		if _, ordered := handle.Annotations()["order"]; !ordered {
 			sort.Strings(keys)

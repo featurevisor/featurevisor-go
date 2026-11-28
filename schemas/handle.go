@@ -111,8 +111,8 @@ func (h *Handle) ValidateContext(ctx context.Context, value any, options ...Vali
 	return h.runChecks(ctx, value, input, given, r, at, checks)
 }
 
-// ValidateRules validates a value with the schema's own rules, without checks in code.
-func (h *Handle) ValidateRules(value any, options ...ValidateOptions) Result {
+// validateRules validates a value with the schema's own rules, without checks in code.
+func (h *Handle) validateRules(value any, options ...ValidateOptions) Result {
 	var result Result
 	h.evaluated(contextOf(options), func(r *run) {
 		h.applyRules(plain(value), r)
@@ -135,8 +135,8 @@ func (h *Handle) Parse(value any, options ...ValidateOptions) (any, error) {
 	return value, nil
 }
 
-// HasChecks reports whether the handle has checks in code, which can make validation wait for an answer.
-func (h *Handle) HasChecks() bool { return len(h.checks()) > 0 }
+// hasChecks reports whether the handle has checks in code, which can make validation wait for an answer.
+func (h *Handle) hasChecks() bool { return len(h.checks()) > 0 }
 
 // evaluated runs the body with a run in the schema's package evaluation, so
 // modules see it and its conditions read the context they leave. A view's
@@ -479,10 +479,10 @@ func (h *Handle) At(path string) *Handle {
 	return h.handle(path, func() []step { return parsePath(path) })
 }
 
-// Child gives the handle for one of an object's fields by its key, the same
+// child gives the handle for one of an object's fields by its key, the same
 // handle At gives when the key reads as itself, and its own for a key such as
 // "a.b", "*" or "2024", which a path would read otherwise.
-func (h *Handle) Child(key string) *Handle {
+func (h *Handle) child(key string) *Handle {
 	if key != "" && !strings.ContainsAny(key, ".[]") && key[0] != '*' && (key[0] < '0' || key[0] > '9') {
 		return h.At(key)
 	}
@@ -591,8 +591,8 @@ func (h *Handle) Annotations() map[string]any {
 	return annotations
 }
 
-// FieldKeys gives the keys of an object's fields, in its order.
-func (h *Handle) FieldKeys() []string {
+// fieldKeys gives the keys of an object's fields, in its order.
+func (h *Handle) fieldKeys() []string {
 	keys, _ := h.derive("fieldKeys", func(node any, _ bool) any { return fieldKeysOf(node, h.store()) }).([]string)
 	if keys == nil {
 		return []string{}
@@ -603,8 +603,8 @@ func (h *Handle) FieldKeys() []string {
 // Fields gives an object's fields' handles, in its order, or none for any other value.
 func (h *Handle) Fields() []*Handle {
 	fields := []*Handle{}
-	for _, key := range h.FieldKeys() {
-		fields = append(fields, h.Child(key))
+	for _, key := range h.fieldKeys() {
+		fields = append(fields, h.child(key))
 	}
 	return fields
 }
