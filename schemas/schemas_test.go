@@ -236,7 +236,7 @@ func TestRefinementsRunAfterTheRulesWhereTheyFoundNothing(t *testing.T) {
 	broken := Refinement{Key: "broken", Path: "city",
 		Check: func(ctx context.Context, value any, info CheckInfo) (bool, error) { return false, errors.New("down") }}
 	signUp := New(testInstance(t, nil)).Get("signUp", HandleOptions{Refinements: []Refinement{match, taken, broken}})
-	if !signUp.hasChecks() || !signUp.Validate(valid).Valid() {
+	if !signUp.Validate(valid).Valid() {
 		t.Fatal("valid with checks")
 	}
 	result := signUp.Validate(map[string]any{"username": "taken", "password": "long enough", "confirm": "other", "city": "Utrecht"})
@@ -253,9 +253,6 @@ func TestRefinementsRunAfterTheRulesWhereTheyFoundNothing(t *testing.T) {
 	held := signUp.Validate(map[string]any{"username": "ab", "password": "short", "confirm": "other"})
 	if !reflect.DeepEqual(codes(held), []Code{CodeMinLength, CodeMinLength}) {
 		t.Fatalf("held back %v", held.Issues)
-	}
-	if !signUp.validateRules(map[string]any{"username": "taken", "password": "long enough"}).Valid() {
-		t.Fatal("rules alone")
 	}
 	// A context that ends before the checks answer ends the validation.
 	slow := New(testInstance(t, nil)).Get("signUp", HandleOptions{Refinements: []Refinement{{Key: "slow", Path: "username",

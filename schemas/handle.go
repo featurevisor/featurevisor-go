@@ -111,16 +111,6 @@ func (h *Handle) ValidateContext(ctx context.Context, value any, options ...Vali
 	return h.runChecks(ctx, value, input, given, r, at, checks)
 }
 
-// validateRules validates a value with the schema's own rules, without checks in code.
-func (h *Handle) validateRules(value any, options ...ValidateOptions) Result {
-	var result Result
-	h.evaluated(contextOf(options), func(r *run) {
-		h.applyRules(plain(value), r)
-		result = Result{Value: value, Issues: r.issues}
-	})
-	return result
-}
-
 // IsValid reports whether a value passes.
 func (h *Handle) IsValid(value any, options ...ValidateOptions) bool {
 	return h.Validate(value, options...).Valid()
@@ -134,9 +124,6 @@ func (h *Handle) Parse(value any, options ...ValidateOptions) (any, error) {
 	}
 	return value, nil
 }
-
-// hasChecks reports whether the handle has checks in code, which can make validation wait for an answer.
-func (h *Handle) hasChecks() bool { return len(h.checks()) > 0 }
 
 // evaluated runs the body with a run in the schema's package evaluation, so
 // modules see it and its conditions read the context they leave. A view's
