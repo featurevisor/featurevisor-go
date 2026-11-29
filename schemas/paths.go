@@ -37,12 +37,21 @@ func (s step) part() string {
 
 var indexPattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,8})$`)
 
-func indexStep(text string) (step, bool) {
-	if !indexPattern.MatchString(text) {
-		return step{}, false
+// readsAsKey reports whether parsePath reads a key as that one key, so 2fa does and 2, * and a.b do not.
+func readsAsKey(key string) bool {
+	return key != "" && key != "*" && !indexPattern.MatchString(key) && !strings.ContainsAny(key, ".[]")
+}
+
+// stepOf reads a step's text as *, an index or a key, named name, which differs from the text when a bracket's quotes go.
+func stepOf(text string, name string) step {
+	if text == "*" {
+		return step{kind: stepValues}
 	}
-	index, _ := strconv.Atoi(text)
-	return step{kind: stepIndex, index: index}, true
+	if indexPattern.MatchString(text) {
+		index, _ := strconv.Atoi(text)
+		return step{kind: stepIndex, index: index}
+	}
+	return step{kind: stepKey, key: name}
 }
 
 // parsePath reads a field path as form libraries write it: address.city,
@@ -57,13 +66,7 @@ func parsePath(path string) []step {
 		}
 		text := key.String()
 		key.Reset()
-		if text == "*" {
-			steps = append(steps, step{kind: stepValues})
-		} else if index, ok := indexStep(text); ok {
-			steps = append(steps, index)
-		} else {
-			steps = append(steps, step{kind: stepKey, key: text})
-		}
+		steps = append(steps, stepOf(text, text))
 	}
 	for index := 0; index < len(path); {
 		character := path[index]
@@ -84,12 +87,9 @@ func parsePath(path string) []step {
 			}
 			if inside == "" {
 				steps = append(steps, step{kind: stepItems})
-			} else if inside == "*" {
-				steps = append(steps, step{kind: stepValues})
-			} else if parsed, ok := indexStep(inside); ok {
-				steps = append(steps, parsed)
 			} else {
-				steps = append(steps, step{kind: stepKey, key: strings.Trim(inside, `"'`)})
+				// The step is read before the quotes go, so ["0"] is the key 0.
+				steps = append(steps, stepOf(inside, strings.Trim(inside, `"'`)))
 			}
 		default:
 			key.WriteByte(character)
@@ -126,6 +126,15 @@ func messagePath(field string) []string {
 }
 
 func partText(part any) string { return fmt.Sprint(part) }
+
+// formatPath writes a concrete path with dots, such as items.0.name.
+func formatPath(path []any) string {
+	parts := make([]string, len(path))
+	for index, part := range path {
+		parts[index] = partText(part)
+	}
+	return strings.Join(parts, ".")
+}
 
 // isAtOrInside reports whether inner is outer or a path inside it.
 func isAtOrInside(inner []any, outer []any) bool {

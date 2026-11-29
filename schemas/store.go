@@ -26,23 +26,44 @@ type store struct {
 	api          featurevisor.FeaturevisorModuleApi
 	removeModule featurevisor.FeaturevisorUnsubscribe
 	holdsName    bool
+	// forget drops what a datafile's nodes cost once a new datafile replaces it.
+	forget featurevisor.Unsubscribe
 
-	mu       sync.Mutex
-	compiled map[string]compiledSchema
-	reported map[string]bool
+	mu sync.Mutex
+	// compiled holds each node's validator, for every handle of the instance, by the node's identity.
+	// The node is kept beside it, so the address it is found by stays its own, and a new datafile drops
+	// them after two datafiles, since Go has no weak maps to let go of the nodes of a datafile nobody holds.
+	compiled map[uintptr]compiledNode
+	// mutated holds a node's rules under the mutations an id names, so a view's nodes are the same maps
+	// from one call to the next, and their validators are found again.
+	mutated map[mutationKey]mutatedNode
+	// previousCompiled and previousMutated are the generation before the last datafile. A hit there moves
+	// to the current maps, so what a datafile leaves alone survives it, and what two datafiles leave unused goes.
+	previousCompiled map[uintptr]compiledNode
+	previousMutated  map[mutationKey]mutatedNode
+	reported         map[string]bool
 }
 
-type compiledSchema struct {
-	// entry is kept so the map it is compared by identity with stays alive.
-	entry    node
+type compiledNode struct {
+	node     node
 	validate validator
+}
+
+type mutatedNode struct {
+	source node
+	rules  node
+}
+
+type mutationKey struct {
+	node uintptr
+	id   string
 }
 
 func newStore(f *featurevisor.Featurevisor) *store {
 	if f == nil {
 		panic("schemas need a Featurevisor instance")
 	}
-	s := &store{f: f, compiled: map[string]compiledSchema{}, reported: map[string]bool{}}
+	s := &store{f: f, compiled: map[uintptr]compiledNode{}, mutated: map[mutationKey]mutatedNode{}, reported: map[string]bool{}}
 	address := reflect.ValueOf(f).Pointer()
 	_, taken := named.LoadOrStore(address, true)
 	name := ""
@@ -65,10 +86,20 @@ func newStore(f *featurevisor.Featurevisor) *store {
 		panic("schemas need a featurevisor-go whose modules can read datafile sections")
 	}
 	s.api = *api
+	s.forget = f.On(featurevisor.EventNameDatafileSet, func(featurevisor.EventDetails) {
+		s.mu.Lock()
+		s.previousCompiled, s.previousMutated = s.compiled, s.mutated
+		s.compiled = map[uintptr]compiledNode{}
+		s.mutated = map[mutationKey]mutatedNode{}
+		s.mu.Unlock()
+	})
 	return s
 }
 
 func (s *store) close() {
+	if s.forget != nil {
+		s.forget()
+	}
 	if s.removeModule != nil {
 		s.removeModule()
 	}
@@ -101,13 +132,68 @@ func (s *store) version(key string) any {
 	return reflect.ValueOf(object).Pointer()
 }
 
+func identity(object node) uintptr {
+	return reflect.ValueOf(object).Pointer()
+}
+
 func sameMap(first map[string]any, second map[string]any) bool {
-	return reflect.ValueOf(first).Pointer() == reflect.ValueOf(second).Pointer()
+	return identity(first) == identity(second)
 }
 
 // node gives a schema's node, without compiling it.
 func (s *store) node(key string) node {
 	return s.entry(key)
+}
+
+// compile gives a node's validator, compiled once per node object for every handle. A datafile that
+// changes a schema holds a new object for it, which compiles again, and a view's nodes are the same
+// objects for the same mutations, so they compile once. References resolve when a value is validated.
+func (s *store) compile(value any) validator {
+	object := asMap(value)
+	if object == nil {
+		return noValidator
+	}
+	address := identity(object)
+	s.mu.Lock()
+	cached, found := s.compiled[address]
+	if !found {
+		if cached, found = s.previousCompiled[address]; found {
+			s.compiled[address] = cached
+		}
+	}
+	s.mu.Unlock()
+	if found {
+		return cached.validate
+	}
+	validate := compileNode(object, s)
+	s.mu.Lock()
+	s.compiled[address] = compiledNode{node: object, validate: validate}
+	s.mu.Unlock()
+	return validate
+}
+
+// rules gives a node's rules with the mutations an id names applied, the same map for the same node and id.
+func (s *store) rules(object node, id string) (node, error) {
+	key := mutationKey{node: identity(object), id: id}
+	s.mu.Lock()
+	cached, found := s.mutated[key]
+	if !found {
+		if cached, found = s.previousMutated[key]; found {
+			s.mutated[key] = cached
+		}
+	}
+	s.mu.Unlock()
+	if found {
+		return cached.rules, nil
+	}
+	rules, err := mutatedRules(object, id)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.mutated[key] = mutatedNode{source: object, rules: rules}
+	s.mu.Unlock()
+	return rules, nil
 }
 
 // resolve gives the schema's node and validator, compiled once per entry. Compiling reads only the
@@ -117,17 +203,7 @@ func (s *store) resolve(key string) (node, validator, bool) {
 	if object == nil {
 		return nil, nil, false
 	}
-	s.mu.Lock()
-	cached, found := s.compiled[key]
-	s.mu.Unlock()
-	if found && sameMap(cached.entry, object) {
-		return object, cached.validate, true
-	}
-	validate := compileNode(object, s)
-	s.mu.Lock()
-	s.compiled[key] = compiledSchema{entry: object, validate: validate}
-	s.mu.Unlock()
-	return object, validate, true
+	return object, s.compile(object), true
 }
 
 // evaluate runs the body in the schema's package evaluation, so modules see it as
@@ -203,6 +279,9 @@ func (s *store) reportMissing(key string) {
 	})
 }
 
+// stringItems are the items of an array without items, which are strings, as one node, so its validator is kept.
+var stringItems = node{"type": "string"}
+
 // location is a field inside a schema: its node, and the message path and messages around it.
 type location struct {
 	node   any
@@ -239,10 +318,12 @@ func locate(resolve resolver, root any, steps []step, mpathStart []string, scope
 	scopes := append([]scope{}, scopesStart...)
 
 	for index, s := range steps {
+		inView := w != nil && index >= w.from
 		var adjust adjustFunc
-		if w != nil && index >= w.from {
+		if inView {
 			adjust = w.adjust
 		}
+		required = false
 		// The node's messages, then those of each schema it references, at the same depth.
 		seen := map[string]bool{}
 		resolved := current
@@ -275,12 +356,10 @@ func locate(resolve resolver, root any, steps []step, mpathStart []string, scope
 		if _, isList := asList(object["oneOf"]); isList {
 			return location{}, false
 		}
-		inView := w != nil && index >= w.from
 
 		switch s.kind {
 		case stepKey:
 			properties := asMap(object["properties"])
-			required = false
 			if property, found := properties[s.key]; found {
 				current = property
 				mpath = append(mpath, s.key)
@@ -301,7 +380,6 @@ func locate(resolve resolver, root any, steps []step, mpathStart []string, scope
 				value = asMap(value)[s.key]
 			}
 		case stepValues:
-			required = false
 			additional := asMap(object["additionalProperties"])
 			if additional == nil {
 				return location{}, false
@@ -314,14 +392,13 @@ func locate(resolve resolver, root any, steps []step, mpathStart []string, scope
 			}
 		default:
 			// An index or []: every item of an array is described alike.
-			required = false
 			if object["type"] != "array" {
 				return location{}, false
 			}
 			if items, found := object["items"]; found {
 				current = items
 			} else {
-				current = map[string]any{"type": "string"}
+				current = stringItems
 			}
 			mpath = append(mpath, "[]")
 			if inView {

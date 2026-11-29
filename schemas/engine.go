@@ -68,13 +68,14 @@ var shapeCodes = map[Code]bool{
 }
 
 func report(r *run, at position, code Code, params map[string]any) {
-	reportAt(r, code, params, at.path, at.lookup, "")
+	reportOwn(r, at, code, params, "")
 }
 
-func reportAt(r *run, code Code, params map[string]any, path []any, at lookup, ownMessage string) {
+// reportOwn reports an issue at a position, worded by a check in code's own message when it has one.
+func reportOwn(r *run, at position, code Code, params map[string]any, ownMessage string) {
 	r.failed = true
 	if shapeCodes[code] {
-		r.shapes = append(r.shapes, path)
+		r.shapes = append(r.shapes, at.path)
 	}
 	if r.trial {
 		return
@@ -88,8 +89,8 @@ func reportAt(r *run, code Code, params map[string]any, path []any, at lookup, o
 		withTitle["title"] = at.title
 		params = withTitle
 	}
-	message := chooseMessage(code, params, path, at, r.sources, ownMessage)
-	issue := Issue{Message: message, Path: append([]any{}, path...), Code: code, Params: params, Schema: r.schema}
+	message := chooseMessage(code, params, at, r.sources, ownMessage)
+	issue := Issue{Message: message, Path: append([]any{}, at.path...), Code: code, Params: params, Schema: r.schema}
 	if r.translate != nil {
 		if translated := r.translate(issue, r.sources.info); translated != "" {
 			issue.Message = translated
@@ -183,7 +184,8 @@ func ownScopes(value any, base int, resolve resolver, scopes []scope, seen map[s
 
 // resolveNode gives the node a reference resolves to, through any chain of references.
 func resolveNode(value any, resolve resolver) node {
-	seen := map[string]bool{}
+	// The set of references followed, made only for a node that is one.
+	var seen map[string]bool
 	current := value
 	for {
 		object := asMap(current)
@@ -194,7 +196,9 @@ func resolveNode(value any, resolve resolver) node {
 		if !isReference {
 			return object
 		}
-		if seen[schema] {
+		if seen == nil {
+			seen = map[string]bool{}
+		} else if seen[schema] {
 			return nil
 		}
 		seen[schema] = true
@@ -270,6 +274,13 @@ func compileConstList(object node, resolve resolver) validator {
 	}
 }
 
+// oneOfKinds is what a oneOf's branches resolve to now, and the branch that takes each kind of value when no two take the same.
+type oneOfKinds struct {
+	nodes    []node
+	selected map[string]int
+	disjoint bool
+}
+
 func compileOneOf(object node, resolve resolver) validator {
 	if isConstList(object, resolve) {
 		return compileConstList(object, resolve)
@@ -279,40 +290,53 @@ func compileOneOf(object node, resolve resolver) validator {
 	for index, branch := range branchNodes {
 		branches[index] = compileNode(branch, resolve)
 	}
-	return func(value any, r *run, at position) {
-		// The kinds each branch takes, read each time, since a branch's reference can resolve to another schema.
-		kinds := make([]map[string]bool, len(branchNodes))
-		disjoint := true
+	// The kinds each branch takes are read when a branch's reference resolves to another schema, since it can after a datafile change.
+	var mu sync.Mutex
+	var cached *oneOfKinds
+	kindsNow := func() *oneOfKinds {
+		nodes := make([]node, len(branchNodes))
 		for index, branch := range branchNodes {
-			if resolved := resolveNode(branch, resolve); resolved != nil {
-				kinds[index] = branchKinds(resolved)
+			nodes[index] = resolveNode(branch, resolve)
+		}
+		mu.Lock()
+		current := cached
+		mu.Unlock()
+		if current != nil {
+			unchanged := true
+			for index, resolved := range nodes {
+				unchanged = unchanged && sameMap(current.nodes[index], resolved)
 			}
-			if kinds[index] == nil {
-				disjoint = false
+			if unchanged {
+				return current
 			}
 		}
-		for index := 0; disjoint && index < len(kinds); index++ {
-			for other := range kinds {
-				if other == index {
-					continue
+		// Disjoint when every branch can say what it takes and no kind repeats across them.
+		current = &oneOfKinds{nodes: nodes, selected: map[string]int{}, disjoint: true}
+		for index := 0; current.disjoint && index < len(nodes); index++ {
+			kinds := branchKinds(nodes[index])
+			if kinds == nil {
+				current.disjoint = false
+			}
+			for kind := range kinds {
+				if _, taken := current.selected[kind]; taken {
+					current.disjoint = false
 				}
-				for kind := range kinds[index] {
-					if kinds[other][kind] {
-						disjoint = false
-					}
-				}
+				current.selected[kind] = index
 			}
 		}
-		if disjoint {
+		mu.Lock()
+		cached = current
+		mu.Unlock()
+		return current
+	}
+	return func(value any, r *run, at position) {
+		if now := kindsNow(); now.disjoint {
 			// The value's type selects a branch, whose own issues are the ones reported.
-			kind := kindOf(value)
-			for index, set := range kinds {
-				if set[kind] {
-					branches[index](value, r, at)
-					return
-				}
+			if selected, found := now.selected[kindOf(value)]; found {
+				branches[selected](value, r, at)
+			} else {
+				report(r, at, CodeOneOf, map[string]any{"matches": 0})
 			}
-			report(r, at, CodeOneOf, map[string]any{"matches": 0})
 			return
 		}
 		matches := 0
@@ -428,6 +452,11 @@ func compileArray(object node, resolve resolver) validator {
 	}
 }
 
+// untitled is where a key an object has no field for sits, worded by the object's messages, without a title of its own.
+func untitled(at position, key string) position {
+	return position{path: appendPath(at.path, key), lookup: lookup{mpath: at.mpath, scopes: at.scopes}}
+}
+
 func compileObject(object node, resolve resolver) validator {
 	properties := asMap(object["properties"])
 	compiled := make(map[string]validator, len(properties))
@@ -448,8 +477,6 @@ func compileObject(object node, resolve resolver) validator {
 	if asMap(additional) != nil {
 		compiledAdditional = compileNode(additional, resolve)
 	}
-	// Anything but true or a schema, false included, takes no key beyond properties.
-	closed := hasAdditional && !openKeys && compiledAdditional == nil
 	return func(value any, r *run, at position) {
 		values := value.(map[string]any)
 		if properties != nil {
@@ -460,8 +487,8 @@ func compileObject(object node, resolve resolver) validator {
 				// A missing key's issue is at the key, worded by the messages for that field, with its title.
 				mpath := appendStrings(at.mpath, key)
 				scopes := ownScopes(properties[key], len(mpath), resolve, append([]scope{}, at.scopes...), nil)
-				reportAt(r, CodeRequired, map[string]any{"key": key}, appendPath(at.path, key),
-					lookup{mpath: mpath, scopes: scopes, title: titleOf(properties[key], resolve)}, "")
+				missing := position{path: appendPath(at.path, key), lookup: lookup{mpath: mpath, scopes: scopes, title: titleOf(properties[key], resolve)}}
+				report(r, missing, CodeRequired, map[string]any{"key": key})
 			}
 		}
 		// Keys in a stable order, since Go's maps have none.
@@ -473,12 +500,13 @@ func compileObject(object node, resolve resolver) validator {
 				continue
 			} else if compiledAdditional != nil {
 				compiledAdditional(child, r, position{path: appendPath(at.path, key), lookup: lookup{mpath: appendStrings(at.mpath, "*"), scopes: at.scopes}})
-			} else if properties != nil || closed {
+			} else if properties != nil || hasAdditional {
+				// Anything but true or a schema, false included, takes no key beyond properties.
 				// An extra key has no field of its own, so the object that rejects it words its issue, without a title.
-				reportAt(r, CodeAdditionalProperties, map[string]any{"key": key}, appendPath(at.path, key), lookup{mpath: at.mpath, scopes: at.scopes}, "")
+				report(r, untitled(at, key), CodeAdditionalProperties, map[string]any{"key": key})
 			} else if !isPrimitive(child) {
 				// Without properties or additionalProperties, an object is flat.
-				reportAt(r, CodeType, map[string]any{"type": "primitive", "received": kindOf(child)}, appendPath(at.path, key), lookup{mpath: at.mpath, scopes: at.scopes}, "")
+				report(r, untitled(at, key), CodeType, map[string]any{"type": "primitive", "received": kindOf(child)})
 			}
 		}
 	}
@@ -700,6 +728,17 @@ func hasMutations(object node) bool {
 	return len(mutations) > 0
 }
 
+// matchedOf gives the indexes of the mutations an id such as "0,2," names, in order.
+func matchedOf(id string) []int {
+	matched := []int{}
+	for _, part := range strings.Split(id, ",") {
+		if index, err := strconv.Atoi(part); err == nil {
+			matched = append(matched, index)
+		}
+	}
+	return matched
+}
+
 // matchingMutations gives which of a node's mutations match the value at it, as an id such as "0,2,".
 func matchingMutations(object node, value any, match matcher) string {
 	mutations, _ := asList(object["mutations"])
@@ -725,11 +764,7 @@ func mutatedRules(object node, id string) (node, error) {
 		}
 	}
 	var current featurevisor.VariableValue = rules
-	for _, part := range strings.Split(id, ",") {
-		if part == "" {
-			continue
-		}
-		index, _ := strconv.Atoi(part)
+	for _, index := range matchedOf(id) {
 		data, err := json.Marshal(asMap(mutations[index])["operations"])
 		if err != nil {
 			return nil, err
@@ -772,12 +807,7 @@ func compileMutations(object node, resolve resolver) validator {
 		current := variants[id]
 		mu.Unlock()
 		if current == nil {
-			current = &variant{}
-			for _, part := range strings.Split(id, ",") {
-				if index, err := strconv.Atoi(part); err == nil {
-					current.matched = append(current.matched, index)
-				}
-			}
+			current = &variant{matched: matchedOf(id)}
 			current.rules, current.err = mutatedRules(object, id)
 			if current.err == nil {
 				current.validate = compileNode(current.rules, resolve)
@@ -803,8 +833,12 @@ func compileMutations(object node, resolve resolver) validator {
 			if issue.Mutation != "" {
 				continue
 			}
-			relative := issue.Path[min(len(at.path), len(issue.Path)):]
-			rule, whole := ruleOf(current.rules, relative, issue.Code)
+			// An issue entry's issue sits at its own path, so it has no rule to find.
+			var rule []any
+			var whole bool
+			if issue.Code != CodeRefine {
+				rule, whole = ruleOf(current.rules, issue.Path[min(len(at.path), len(issue.Path)):], issue.Code)
+			}
 			for matched := len(current.matched) - 1; matched >= 0; matched-- {
 				mutation := asMap(mutations[current.matched[matched]])
 				if setsRule(mutation, issue, rule, whole) {
@@ -867,11 +901,7 @@ func compileIssues(object node, rules validator, resolve resolver) validator {
 			own = [][]string{strings.Split(path, ".")}
 		}
 		if entry != nil {
-			inputsOf(entry["conditions"], func(path any) {
-				if text, isText := path.(string); isText {
-					own = append(own, strings.Split(text, "."))
-				}
-			})
+			inputsOf(entry["conditions"], func(path string) { own = append(own, strings.Split(path, ".")) })
 		}
 		waits[index] = own
 	}
@@ -891,15 +921,13 @@ func compileIssues(object node, rules validator, resolve resolver) validator {
 			if entry == nil || waitsFor(found, waits[index]) || !r.match(entry["conditions"], input) {
 				continue
 			}
-			parts := []string{}
-			if path, _ := entry["path"].(string); path != "" {
-				parts = strings.Split(path, ".")
-			}
+			// The entry's own path, read once with the fields it waits for.
+			parts := waits[index][0]
 			scopes := append([]scope{}, at.scopes...)
 			var field any = object
-			for index, part := range parts {
+			for depth, part := range parts {
 				field = asMap(resolveNode(field, resolve)["properties"])[part]
-				scopes = ownScopes(field, len(at.mpath)+index+1, resolve, scopes, nil)
+				scopes = ownScopes(field, len(at.mpath)+depth+1, resolve, scopes, nil)
 			}
 			title := at.title
 			if len(parts) > 0 {
@@ -910,8 +938,8 @@ func compileIssues(object node, rules validator, resolve resolver) validator {
 				path = append(path, part)
 			}
 			own, _ := entry["message"].(string)
-			reportAt(r, CodeRefine, map[string]any{"refine": entry["key"]}, path,
-				lookup{mpath: appendStrings(at.mpath, parts...), scopes: scopes, title: title, own: own}, "")
+			report(r, position{path: path, lookup: lookup{mpath: appendStrings(at.mpath, parts...), scopes: scopes, title: title, own: own}},
+				CodeRefine, map[string]any{"refine": entry["key"]})
 		}
 	}
 }

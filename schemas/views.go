@@ -6,13 +6,13 @@ import (
 )
 
 // adjuster applies a node's mutations whose conditions match the value at it, in the schema's package evaluation.
-func adjuster(match matcher) adjustFunc {
+func (s *store) adjuster(match matcher) adjustFunc {
 	return func(value any, at any) any {
 		object := asMap(value)
 		if object == nil || !hasMutations(object) {
 			return value
 		}
-		rules, err := mutatedRules(object, matchingMutations(object, at, match))
+		rules, err := s.rules(object, matchingMutations(object, at, match))
 		if err != nil {
 			return value
 		}
@@ -128,7 +128,7 @@ func place(values any, steps []step, value any) any {
 }
 
 // inputsOf calls back with the input paths conditions read, in input and valueFrom, through every group.
-func inputsOf(conditions any, found func(path any)) {
+func inputsOf(conditions any, found func(path string)) {
 	// Datafiles can carry conditions as JSON text, as features' are.
 	if text, isText := conditions.(string); isText {
 		trimmed := strings.TrimSpace(text)
@@ -151,9 +151,13 @@ func inputsOf(conditions any, found func(path any)) {
 	if object == nil {
 		return
 	}
-	found(object["input"])
+	if input, isText := object["input"].(string); isText {
+		found(input)
+	}
 	if from := asMap(object["valueFrom"]); from != nil {
-		found(from["input"])
+		if input, isText := from["input"].(string); isText {
+			found(input)
+		}
 	}
 	for _, group := range []string{"and", "or", "not"} {
 		inputsOf(object[group], found)
@@ -180,12 +184,8 @@ func readsOf(value any, resolve resolver) []string {
 		for _, list := range []string{"mutations", "issues"} {
 			entries, _ := asList(object[list])
 			for _, entry := range entries {
-				inputsOf(asMap(entry)["conditions"], func(path any) {
-					text, isText := path.(string)
-					if !isText {
-						return
-					}
-					joined := join(at, text)
+				inputsOf(asMap(entry)["conditions"], func(path string) {
+					joined := join(at, path)
 					for _, read := range reads {
 						if read == joined {
 							return

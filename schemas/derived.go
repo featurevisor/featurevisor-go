@@ -139,9 +139,9 @@ func constraintsOf(value any, required bool, resolve resolver) Constraints {
 	return constraints
 }
 
-// fieldConstraintsOf gives an object's fields' constraints by dot path, nested objects included and lists left to their rows' handles.
-func fieldConstraintsOf(value any, resolve resolver) map[string]Constraints {
-	result := map[string]Constraints{}
+// byPath gives what read finds for each field of an object by dot path, nested objects included and lists left to their rows' handles.
+func byPath[T any](value any, resolve resolver, read func(property any, required bool) (T, bool)) map[string]T {
+	result := map[string]T{}
 	var collect func(object node, prefix string, depth int)
 	collect = func(object node, prefix string, depth int) {
 		properties := asMap(object["properties"])
@@ -155,7 +155,9 @@ func fieldConstraintsOf(value any, resolve resolver) map[string]Constraints {
 			for _, name := range required {
 				isRequired = isRequired || name == key
 			}
-			result[path] = constraintsOf(property, isRequired, resolve)
+			if found, ok := read(property, isRequired); ok {
+				result[path] = found
+			}
 			if child := resolveNode(property, resolve); isObjectNode(child) {
 				collect(child, path+".", depth+1)
 			}
@@ -165,6 +167,13 @@ func fieldConstraintsOf(value any, resolve resolver) map[string]Constraints {
 		collect(resolved, "", 0)
 	}
 	return result
+}
+
+// fieldConstraintsOf gives an object's fields' constraints by dot path.
+func fieldConstraintsOf(value any, resolve resolver) map[string]Constraints {
+	return byPath(value, resolve, func(property any, required bool) (Constraints, bool) {
+		return constraintsOf(property, required, resolve), true
+	})
 }
 
 // choicesOf gives a node's choices in the order its rules list them, each as its value with what the schema says about it.
@@ -233,27 +242,9 @@ func optionsOf(value any, resolve resolver) []Option {
 
 // fieldOptionsOf gives an object's fields' choices by dot path, only for fields that list some.
 func fieldOptionsOf(value any, resolve resolver) map[string][]Option {
-	result := map[string][]Option{}
-	var collect func(object node, prefix string, depth int)
-	collect = func(object node, prefix string, depth int) {
-		properties := asMap(object["properties"])
-		if properties == nil || depth > 64 {
-			return
-		}
-		for key, property := range properties {
-			path := prefix + key
-			if choices, listed := choicesOf(property, resolve, false, 0); listed {
-				result[path] = choices
-			}
-			if child := resolveNode(property, resolve); isObjectNode(child) {
-				collect(child, path+".", depth+1)
-			}
-		}
-	}
-	if resolved := resolveNode(value, resolve); isObjectNode(resolved) {
-		collect(resolved, "", 0)
-	}
-	return result
+	return byPath(value, resolve, func(property any, _ bool) ([]Option, bool) {
+		return choicesOf(property, resolve, false, 0)
+	})
 }
 
 // fieldKeysOf gives the keys of an object's fields, the ones its order lists

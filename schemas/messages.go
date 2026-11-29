@@ -135,11 +135,7 @@ func subject(path []any) string {
 	if len(path) == 0 {
 		return "Value"
 	}
-	parts := make([]string, len(path))
-	for index, part := range path {
-		parts[index] = partText(part)
-	}
-	return "Value at " + quote(strings.Join(parts, "."))
+	return "Value at " + quote(formatPath(path))
 }
 
 func items(count any) string {
@@ -228,6 +224,15 @@ func defaultMessage(code Code, params map[string]any, path []any) string {
 
 var listPlaceholder = regexp.MustCompile(`\{(options|titles)\}`)
 
+// usable reports whether a message can word an issue: a template, or a function that is there.
+// A nil one is passed over, whether a form or the application brings it.
+func usable(message Message) bool {
+	if function, isFunction := message.(MessageFunc); isFunction {
+		return function != nil
+	}
+	return message != nil
+}
+
 func fits(message Message, listless bool) bool {
 	template, isTemplate := message.(Template)
 	return !listless || !isTemplate || !listPlaceholder.MatchString(string(template))
@@ -237,7 +242,7 @@ func fits(message Message, listless bool) bool {
 // message, the form's for the field, the schema's from the outside in, an issue
 // entry's own, the application's for the code, and the default. A message is
 // for the field it names, never for fields inside it.
-func chooseMessage(code Code, params map[string]any, path []any, at lookup, from sources, ownMessage string) string {
+func chooseMessage(code Code, params map[string]any, at position, from sources, ownMessage string) string {
 	if ownMessage != "" {
 		return fillTemplate(ownMessage, params)
 	}
@@ -246,7 +251,7 @@ func chooseMessage(code Code, params map[string]any, path []any, at lookup, from
 	_, hasTitles := params["titles"]
 	listless := code == CodeEnum && !hasOptions && !hasTitles
 
-	if form := from.form[strings.Join(at.mpath, messageSeparator)][code]; form != nil && fits(form, listless) {
+	if form := from.form[strings.Join(at.mpath, messageSeparator)][code]; usable(form) && fits(form, listless) {
 		return applyMessage(form, params, from.info)
 	}
 	for _, s := range at.scopes {
@@ -261,8 +266,8 @@ func chooseMessage(code Code, params map[string]any, path []any, at lookup, from
 	if at.own != "" && fits(Template(at.own), listless) {
 		return fillTemplate(at.own, params)
 	}
-	if app := from.app[code]; app != nil && fits(app, listless) {
+	if app := from.app[code]; usable(app) && fits(app, listless) {
 		return applyMessage(app, params, from.info)
 	}
-	return defaultMessage(code, params, path)
+	return defaultMessage(code, params, at.path)
 }

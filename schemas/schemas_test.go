@@ -467,3 +467,99 @@ func TestValidatesFromManyGoroutinesAtOnce(t *testing.T) {
 		t.Fatalf("validation %d", index)
 	}
 }
+
+func TestAnApplicationMessageThatIsNotThereIsPassedOverAsAFormsIs(t *testing.T) {
+	var nothing MessageFunc
+	s := New(testInstance(t, nil), Options{Messages: map[Code]Message{CodeRequired: nothing, CodeMinLength: nil}})
+	result := s.Validate("signUp", map[string]any{"password": "x"})
+	got := []string{}
+	for _, issue := range result.Issues {
+		got = append(got, issue.Message)
+	}
+	sort.Strings(got)
+	want := []string{`Value at "password" must be at least 8 characters long (got 1).`, `Value at "username" is required.`}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("messages %v", got)
+	}
+	form := s.Get("signUp", HandleOptions{Messages: map[string]map[Code]Message{"": {CodeRequired: nothing}}})
+	if issues := form.Validate(map[string]any{"password": "long enough"}).Issues; len(issues) != 1 || issues[0].Message != `Value at "username" is required.` {
+		t.Fatalf("form %v", issues)
+	}
+}
+
+func TestAKeyThatStartsWithADigitButIsNotAnIndexGivesTheHandleAtGives(t *testing.T) {
+	f := testInstanceOf(t, nil, `{"account":{"hash":"a1","type":"object","properties":{"2fa":{"type":"boolean"},"2":{"type":"string"},"name":{"type":"string"}}}}`)
+	account := New(f).Get("account")
+	if account.child("2fa") != account.At("2fa") || account.child("name") != account.At("name") {
+		t.Fatal("a key that reads as itself is the handle At gives")
+	}
+	if account.child("2") == account.At("2") {
+		t.Fatal("an index is not a key")
+	}
+	same := false
+	for _, field := range account.Fields() {
+		same = same || field == account.At("2fa")
+	}
+	if !same {
+		t.Fatal("Fields gives the handle At gives")
+	}
+}
+
+func TestFlatteningKeepsAFieldNamedLikeABuiltInMember(t *testing.T) {
+	f := testInstanceOf(t, nil, `{"closed":{"hash":"c1","type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}}`)
+	result := New(f).Validate("closed", map[string]any{"constructor": 1, "__proto__": 2, "toString": 3})
+	flattened := result.Flatten()
+	for _, field := range []string{"constructor", "__proto__", "toString"} {
+		if len(flattened.FieldErrors[field]) != 1 {
+			t.Fatalf("%s: %v", field, flattened.FieldErrors)
+		}
+	}
+}
+
+func TestACompiledNodeIsKeptForEveryHandleUntilTheDatafileChanges(t *testing.T) {
+	schemas := `{"signUp":{"hash":"s1","type":"object","properties":{"name":{"type":"string"},"labels":{"type":"array"}},` +
+		`"mutations":[{"key":"long","conditions":[{"input":"name","operator":"equals","value":"Ada"}],"operations":[{"op":"set","path":["properties","name","minLength"],"value":5}]}]}}`
+	f := testInstanceOf(t, nil, schemas)
+	s := New(f)
+	compiled := func() int {
+		s.store.mu.Lock()
+		defer s.store.mu.Unlock()
+		return len(s.store.compiled)
+	}
+	validate := func(name string) {
+		view := s.Get("signUp").WithInput(map[string]any{"name": name})
+		view.At("name").Validate(name)
+		view.At("labels[]").Validate("x")
+		view.At("labels.0").Validate("x")
+		view.Validate(map[string]any{"name": name})
+	}
+	validate("Ada")
+	validate("Bob")
+	settled := compiled()
+	for round := 0; round < 5; round++ {
+		validate("Ada")
+		validate("Bob")
+	}
+	if compiled() != settled {
+		t.Fatalf("views compiled again: %d then %d", settled, compiled())
+	}
+	if issues := s.Get("signUp").WithInput(map[string]any{"name": "Ada"}).At("name").Validate("Ada").Issues; len(issues) != 1 || issues[0].Code != CodeMinLength {
+		t.Fatalf("view %v", issues)
+	}
+	// A datafile that leaves the schemas section out keeps the entries, so nothing compiles again.
+	before := compiled()
+	if !f.SetDatafile(`{"schemaVersion":"4","revision":"2","segments":{},"features":{},"variables":{}}`) {
+		t.Fatal("datafile")
+	}
+	validate("Ada")
+	validate("Bob")
+	if compiled() != before {
+		t.Fatalf("compiled again: %d then %d", before, compiled())
+	}
+	// What two datafiles leave unused is gone.
+	f.SetDatafile(`{"schemaVersion":"4","revision":"3","segments":{},"features":{},"variables":{}}`)
+	f.SetDatafile(`{"schemaVersion":"4","revision":"4","segments":{},"features":{},"variables":{}}`)
+	if compiled() != 0 {
+		t.Fatalf("an unused node stays: %d", compiled())
+	}
+}

@@ -3,7 +3,6 @@ package schemas
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
@@ -51,13 +50,7 @@ type Issue struct {
 }
 
 // Field gives the path as a field name with dots, such as "items.0.name".
-func (issue Issue) Field() string {
-	parts := make([]string, len(issue.Path))
-	for index, part := range issue.Path {
-		parts[index] = fmt.Sprint(part)
-	}
-	return strings.Join(parts, ".")
-}
+func (issue Issue) Field() string { return formatPath(issue.Path) }
 
 func (issue Issue) String() string {
 	if len(issue.Path) == 0 {

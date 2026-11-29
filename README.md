@@ -44,10 +44,10 @@ See the [Go example application](https://github.com/featurevisor/featurevisor-ex
   - [Get a handle](#get-a-handle)
   - [Read constraints and choices](#read-constraints-and-choices)
   - [Read annotations](#read-annotations)
+  - [Follow the values typed so far](#follow-the-values-typed-so-far)
   - [Choose the messages](#choose-the-messages)
   - [Check in code](#check-in-code)
   - [Options from your application](#options-from-your-application)
-  - [Follow the values typed so far](#follow-the-values-typed-so-far)
   - [Validate on the server](#validate-on-the-server)
   - [Listen for changes](#listen-for-changes)
   - [Patterns](#patterns)
@@ -722,13 +722,13 @@ It holds no copy of the schemas. Every call reads the datafile `f` has now, so a
 ### Validate a value
 
 ```go
-signUp := map[string]any{
+value := map[string]any{
     "email":       "user-1@example.com",
     "displayName": "A",
     "country":     "nl",
 }
 
-result := s.Validate("signUp", signUp)
+result := s.Validate("signUp", value)
 
 if !result.Valid() {
     // show result.Issues beside the form's fields
@@ -771,7 +771,7 @@ Each code is a constant too, such as `schemas.CodeRequired`. `result.Flatten()` 
 
 ### Get a handle
 
-`s.Get(key)` gives the schema's handle:
+A handle is one schema as a value your code holds: it validates, and describes the schema's fields, constraints, choices and annotations for a form. `s.Get(key)` gives one:
 
 ```go
 signUp := s.Get("signUp")
@@ -779,20 +779,20 @@ signUp := s.Get("signUp")
 
 A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the application.
 
-| Member                                         | What it is                                                                         |
-| ---------------------------------------------- | ---------------------------------------------------------------------------------- |
-| `Validate`, `IsValid`, `Parse`                 | As on `s`, without the key                                                         |
-| `ValidateContext`                              | Validation with your [checks in code](#check-in-code), under a `context.Context`   |
-| `At(path)`                                     | The handle of one field, such as `At("displayName")`                               |
-| `Fields()`                                     | An object's fields' handles, in [order](#read-annotations), each with its `Name()` |
-| `Constraints()`, `FieldConstraints()`          | HTML validation attributes, [below](#read-constraints-and-choices)                 |
-| `Options()`, `FieldOptions()`, `Option(value)` | Its choices, and one of them by value                                              |
-| `Kind()`                                       | What its rules make the field, such as `schemas.KindSelect`                        |
-| `Annotations()`                                | Its [annotations](#read-annotations)                                               |
-| `WithInput(input)`                             | The same handle with an [input](#follow-the-values-typed-so-far)                   |
-| `Reads()`                                      | The fields its rules' conditions read                                              |
-| `Subscribe(listener)`                          | A call when a [new datafile](#listen-for-changes) changes the schema               |
-| `Key()`, `Path()`, `Name()`                    | The schema's key, and the field's path and own name                                |
+| Member                                         | What it is                                                                                             |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `Validate`, `IsValid`, `Parse`                 | As on `s`, without the key                                                                             |
+| `ValidateContext`                              | Validation with your [checks in code](#check-in-code), under a `context.Context`                       |
+| `At(path)`                                     | The handle of one field, such as `At("displayName")`                                                   |
+| `Fields()`                                     | An object's fields' handles, in [order](#read-annotations), each with its `Name()`                     |
+| `Constraints()`, `FieldConstraints()`          | HTML validation attributes, `FieldConstraints()` by field path, [below](#read-constraints-and-choices) |
+| `Options()`, `FieldOptions()`, `Option(value)` | Its choices, `FieldOptions()` by field path, and one choice by value                                   |
+| `Kind()`                                       | What its rules make the field, such as `schemas.KindSelect`                                            |
+| `Annotations()`                                | Its [annotations](#read-annotations)                                                                   |
+| `WithInput(input)`                             | The same handle with an [input](#follow-the-values-typed-so-far)                                       |
+| `Reads()`                                      | The fields its rules' conditions read                                                                  |
+| `Subscribe(listener)`                          | A call when a [new datafile](#listen-for-changes) changes the schema                                   |
+| `Key()`, `Path()`, `Name()`                    | The schema's key, and the field's path and own name                                                    |
 
 `At` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
 
@@ -841,6 +841,22 @@ for _, field := range signUp.Fields() {
 
 `default` is the value a form starts a field with, and a handle from `WithInput` has the one a [mutation sets](https://featurevisor.com/docs/schemas/#start-a-field-with-a-value). Fields an `order` annotation leaves out come after it, in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations. [Annotations](https://featurevisor.com/docs/schemas/#annotations) on Schemas writes them.
 
+### Follow the values typed so far
+
+A handle's constraints and choices describe the schema's own rules, which no condition changes. `WithInput(input)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
+
+```go
+values := map[string]any{
+    "accountType": "business",
+    "country":     "nl",
+}
+
+signUp.At("taxId").Constraints().Required                 // false
+signUp.WithInput(values).At("taxId").Constraints().Required // true
+```
+
+Every member follows the input, at every depth. `Reads()` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
+
 ### Choose the messages
 
 `Messages` on `schemas.Options` words every schema's issues, per code, as a template or a function:
@@ -860,11 +876,11 @@ s := schemas.New(f, schemas.Options{
 3. The application's, from `Messages` on `schemas.Options`.
 4. The default, in English.
 
-`Translate` on `schemas.Options` gets each issue, with the message chosen, and returns what the issue says, or an empty string to keep it. Keep the text in your translation system, and let schemas and `Messages` hold keys, such as `errors.required`, which `Translate` turns into text. A `schemas.MessageFunc` words a message in code.
+`Translate` on `schemas.Options` gets each issue, with the message chosen, and returns what the issue says, or an empty string to keep it. With translations, `Messages` holds keys, such as `errors.required`, and `Translate` turns each into text. A `schemas.MessageFunc` words a message in code.
 
 ### Check in code
 
-Some checks need your application, such as whether a display name is taken. Give them to a handle in `Refinements`, each with a `Key`, a `Path`, a `Check` and a `Message`:
+Some checks need your application, such as whether a display name is taken. Give them to a handle in `Refinements`, each with a `Key` and a `Check`, and the `Path` it checks, a `Message` and `Reads` as it needs them:
 
 ```go
 signUp := s.Get("signUp", schemas.HandleOptions{
@@ -883,6 +899,7 @@ result, err := signUp.ValidateContext(ctx, value)
 
 - `Check` gets the value at its path, and `CheckInfo` with the whole `Input` and the `Context`. It returns `true` when the value passes.
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
+- Without a `Path`, the check gets the whole value, and runs only when the value has no issue at all. `Reads` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
 - Its issue has code `refine` and `Params["refine"]` `"nameAvailable"`, with the field's title. A check that returns an error gives `refineError`, and validation fails closed.
 - Checks run concurrently, each in its own goroutine, and `ValidateContext` returns the context's error when it ends before they answer. `Validate` waits without a deadline.
 
@@ -914,22 +931,6 @@ suggestions, err := city.Search(ctx, "am")
 - `Search` returns choices shaped like `Options()`, or values alone. A handle's `Search` passes it the values given to `WithInput`, so the cities follow the country. `CanSearch()` says whether a field has one.
 - `Lookup` returns the choice for a value, `true` when it carries nothing more, or `nil` when there is none. A handle's `Lookup` returns the schema's own choice first, then the source's.
 - Validation runs `Lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `Reads` names has an issue. A value it cannot find has code `enum`, worded by `Message`.
-
-### Follow the values typed so far
-
-A handle's constraints and choices describe the schema's own rules, which no condition changes. `WithInput(input)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
-
-```go
-values := map[string]any{
-    "accountType": "business",
-    "country":     "nl",
-}
-
-signUp.At("taxId").Constraints().Required                 // false
-signUp.WithInput(values).At("taxId").Constraints().Required // true
-```
-
-Every member follows the input, at every depth. `Reads()` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
 
 ### Validate on the server
 

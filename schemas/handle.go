@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"strings"
 	"sync"
 
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
@@ -181,7 +180,7 @@ func (h *Handle) locate(value any, r *run) (located, bool) {
 		if !ok {
 			return located{}, false
 		}
-		compiled := &compiledField{version: version, validate: compileNode(field.node, s), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes}}
+		compiled := &compiledField{version: version, validate: s.compile(field.node), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes}}
 		h.mu.Lock()
 		h.compiled = compiled
 		h.mu.Unlock()
@@ -190,13 +189,13 @@ func (h *Handle) locate(value any, r *run) (located, bool) {
 	w := &walk{
 		value:  place(h.view.values, h.steps[h.view.from:], value),
 		from:   h.view.from,
-		adjust: adjuster(r.match),
+		adjust: s.adjuster(r.match),
 	}
 	field, ok := locate(s, root, h.steps, nil, nil, w)
 	if !ok {
 		return located{}, false
 	}
-	return located{validate: compileNode(field.node, s), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes}}, true
+	return located{validate: s.compile(field.node), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes}}, true
 }
 
 func (h *Handle) applyRules(value any, r *run) (located, bool) {
@@ -356,8 +355,12 @@ func (h *Handle) runChecks(ctx context.Context, original any, value any, given f
 	}
 	jobs := []job{}
 	for _, c := range checks {
+		// An issue in a field the check reads holds back every target, so it is looked for once.
+		if readsBlocked(c, readIssues) {
+			continue
+		}
 		for _, t := range expand(value, c.steps, []any{}, nil) {
-			if blocked(t, c, ruleIssues, readIssues) {
+			if ruleBlocked(t, ruleIssues) {
 				continue
 			}
 			jobs = append(jobs, job{check: c, target: t})
@@ -405,12 +408,18 @@ func (h *Handle) runChecks(ctx context.Context, original any, value any, given f
 	return Result{Value: original, Issues: issues}, nil
 }
 
-func blocked(t target, c check, ruleIssues []Issue, readIssues []Issue) bool {
+// ruleBlocked reports whether an issue of the rules sits at or inside a target.
+func ruleBlocked(t target, ruleIssues []Issue) bool {
 	for _, issue := range ruleIssues {
 		if isAtOrInside(issue.Path, t.path) {
 			return true
 		}
 	}
+	return false
+}
+
+// readsBlocked reports whether an issue sits at or inside a field the check reads.
+func readsBlocked(c check, readIssues []Issue) bool {
 	for _, read := range c.reads {
 		for _, issue := range readIssues {
 			if matchesSteps(issue.Path, read) {
@@ -457,7 +466,7 @@ func (h *Handle) reportCheck(r *run, at located, code Code, c check, path []any)
 		own = ""
 	}
 	reporting := &run{schema: r.schema, sources: r.sources, translate: r.translate, match: r.match}
-	reportAt(reporting, code, params, path, found, own)
+	reportOwn(reporting, position{path: path, lookup: found}, code, params, own)
 	return reporting.issues
 }
 
@@ -470,7 +479,7 @@ func (h *Handle) At(path string) *Handle {
 // handle At gives when the key reads as itself, and its own for a key such as
 // "a.b", "*" or "2024", which a path would read otherwise.
 func (h *Handle) child(key string) *Handle {
-	if key != "" && !strings.ContainsAny(key, ".[]") && key[0] != '*' && (key[0] < '0' || key[0] > '9') {
+	if readsAsKey(key) {
 		return h.At(key)
 	}
 	return h.handle("\x00"+key, func() []step { return []step{{kind: stepKey, key: key}} })
@@ -513,7 +522,7 @@ func (h *Handle) describe(v *view) (any, bool, bool) {
 	var described any
 	var required, ok bool
 	s.evaluate(h.key, v.context, func(_ featurevisor.Context, match matcher) {
-		adjust := adjuster(match)
+		adjust := s.adjuster(match)
 		var field location
 		field, ok = locate(s, root, h.steps, nil, nil, &walk{value: v.values, from: v.from, adjust: adjust})
 		if ok {
