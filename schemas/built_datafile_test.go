@@ -114,6 +114,7 @@ func TestBuiltDatafileDescribesFieldsAsJavaScriptDoes(t *testing.T) {
 	handles := map[string]*Handle{
 		"signUp": signUp, "accountType": signUp.At("accountType"), "displayName": signUp.At("displayName"),
 		"taxId": signUp.At("taxId"), "businessTaxId": business.At("taxId"), "business": business,
+		"newsletter": signUp.At("newsletter"), "businessNewsletter": business.At("newsletter"),
 		"checkout": s.Get("checkout"), "register": s.Get("register"),
 	}
 	for name, handle := range handles {
