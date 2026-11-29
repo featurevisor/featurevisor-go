@@ -19,8 +19,8 @@ type run struct {
 	// trial counts oneOf branches, only noting whether a branch failed, without wording anything.
 	trial  bool
 	failed bool
-	// shape counts issues of shape, which hold back the issues of every object around them.
-	shape int
+	// shapes are the paths of the issues of shape found so far, which hold back the issues entries that read them.
+	shapes [][]any
 	// depth counts the references the walk follows at this point, which only a value nested as deep can need.
 	depth int
 	// match answers conditions in the schema's package evaluation, with the context its modules leave.
@@ -31,7 +31,7 @@ type run struct {
 type matcher func(conditions any, input featurevisor.ConditionReader) bool
 
 func (r *run) trialRun() *run {
-	return &run{schema: r.schema, sources: r.sources, translate: r.translate, trial: true, shape: r.shape, depth: r.depth, match: r.match}
+	return &run{schema: r.schema, sources: r.sources, translate: r.translate, trial: true, depth: r.depth, match: r.match}
 }
 
 // position is where validation is in a value: its path, its message path and the schema messages around it.
@@ -74,7 +74,7 @@ func report(r *run, at position, code Code, params map[string]any) {
 func reportAt(r *run, code Code, params map[string]any, path []any, at lookup, ownMessage string) {
 	r.failed = true
 	if shapeCodes[code] {
-		r.shape++
+		r.shapes = append(r.shapes, path)
 	}
 	if r.trial {
 		return
@@ -839,21 +839,56 @@ func setsRule(mutation map[string]any, issue Issue, rule []any, whole bool) bool
 	return false
 }
 
-// compileIssues compiles an object's issues: after its own rules, unless an
-// issue of shape sits anywhere inside it, each entry whose conditions match
-// reports its issue at its path, with that field's title and the messages around it.
+// atOrInside reports whether inner, a path relative to an object, is outer or a path inside it.
+func atOrInside(inner []any, outer []string) bool {
+	if len(inner) < len(outer) {
+		return false
+	}
+	for index, part := range outer {
+		if fmt.Sprint(inner[index]) != part {
+			return false
+		}
+	}
+	return true
+}
+
+// compileIssues compiles an object's issues: after its own rules, each entry
+// whose conditions match reports its issue at its path, with that field's title
+// and the messages around it. An entry waits while an issue of shape sits at or
+// inside its path, or anywhere in the object for an entry without one, as a
+// check in code does, or at or inside a field its conditions read.
 func compileIssues(object node, rules validator, resolve resolver) validator {
 	entries, _ := asList(object["issues"])
+	waits := make([][][]string, len(entries))
+	for index, item := range entries {
+		entry := asMap(item)
+		own := [][]string{{}}
+		if path, _ := entry["path"].(string); path != "" {
+			own = [][]string{strings.Split(path, ".")}
+		}
+		if entry != nil {
+			inputsOf(entry["conditions"], func(path any) {
+				if text, isText := path.(string); isText {
+					own = append(own, strings.Split(text, "."))
+				}
+			})
+		}
+		waits[index] = own
+	}
 	return func(value any, r *run, at position) {
-		shape := r.shape
+		before := len(r.shapes)
 		rules(value, r, at)
-		if _, isObject := value.(map[string]any); r.shape != shape || !isObject {
+		if _, isObject := value.(map[string]any); !isObject {
 			return
 		}
+		found := make([][]any, 0, len(r.shapes)-before)
+		for _, path := range r.shapes[before:] {
+			found = append(found, path[len(at.path):])
+		}
 		input := inputReader(value)
-		for _, item := range entries {
+		for index, item := range entries {
 			entry := asMap(item)
-			if entry == nil || !r.match(entry["conditions"], input) {
+			if entry == nil || waitsFor(found, waits[index]) || !r.match(entry["conditions"], input) {
 				continue
 			}
 			parts := []string{}
@@ -879,6 +914,18 @@ func compileIssues(object node, rules validator, resolve resolver) validator {
 				lookup{mpath: appendStrings(at.mpath, parts...), scopes: scopes, title: title, own: own}, "")
 		}
 	}
+}
+
+// waitsFor reports whether an issue of shape sits at or inside one of the paths an entry waits on.
+func waitsFor(found [][]any, waits [][]string) bool {
+	for _, path := range found {
+		for _, wait := range waits {
+			if atOrInside(path, wait) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // compileNode compiles a schema node into a validator, with its messages and title in scope.

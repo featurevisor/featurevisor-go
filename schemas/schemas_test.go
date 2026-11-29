@@ -129,7 +129,8 @@ func TestContextAModuleAddsReachesMutationsIssueEntriesAndViewsAsItReachesFlags(
 		return found
 	}
 
-	if got := at(s.Validate("signUp", map[string]any{"name": "Ada"})); !reflect.DeepEqual(got, []string{"required taxId"}) {
+	// The entry about the name reads no field, so a missing VAT number does not hold it back.
+	if got := at(s.Validate("signUp", map[string]any{"name": "Ada"})); !reflect.DeepEqual(got, []string{"required taxId", "refine name"}) {
 		t.Fatalf("mutation %v", got)
 	}
 	if got := at(s.Validate("signUp", map[string]any{"name": "Ada", "taxId": "x"})); !reflect.DeepEqual(got, []string{"refine name"}) {

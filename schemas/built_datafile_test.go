@@ -115,7 +115,7 @@ func TestBuiltDatafileDescribesFieldsAsJavaScriptDoes(t *testing.T) {
 		"signUp": signUp, "accountType": signUp.At("accountType"), "displayName": signUp.At("displayName"),
 		"taxId": signUp.At("taxId"), "businessTaxId": business.At("taxId"), "business": business,
 		"newsletter": signUp.At("newsletter"), "businessNewsletter": business.At("newsletter"),
-		"checkout": s.Get("checkout"), "register": s.Get("register"),
+		"checkout": s.Get("checkout"), "register": s.Get("register"), "profile": s.Get("profile"),
 	}
 	for name, handle := range handles {
 		wanted := members[name]
@@ -126,13 +126,8 @@ func TestBuiltDatafileDescribesFieldsAsJavaScriptDoes(t *testing.T) {
 		for _, key := range wanted["fieldKeys"].([]any) {
 			keys = append(keys, key.(string))
 		}
+		// Fields an order leaves out come in name order by code point, in every SDK.
 		actualKeys := handle.fieldKeys()
-		// Go's maps keep no key order, so only an order annotation orders fields.
-		if _, ordered := handle.Annotations()["order"]; !ordered {
-			sort.Strings(keys)
-			actualKeys = append([]string{}, actualKeys...)
-			sort.Strings(actualKeys)
-		}
 		if canonical(actualKeys) != canonical(keys) {
 			t.Fatalf("%s field keys %v, expected %v", name, actualKeys, keys)
 		}
