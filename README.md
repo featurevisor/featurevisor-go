@@ -656,6 +656,8 @@ auditModule := &featurevisor.FeaturevisorModule{
 
 `BeforeEvaluation` and `AfterEvaluation` run for flags, variations and both kinds of variable, every module in registration order. A variable evaluation without a `FeatureKey` is a global one.
 
+`BeforeEvaluation` also runs when a [schema](#schemas) validates, with `Type` `schema` and the schema's `Key` instead of a `FeatureKey`, so context it adds reaches the schema's conditions too. `AfterEvaluation` does not run then, since a validation's result is not an evaluation. Check `Type` before reading the keys.
+
 The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
 
 If `Setup` panics, the module is not registered. The SDK removes the diagnostic subscriptions it made, reports `module_setup_error`, and calls its `Close` if it has one.
