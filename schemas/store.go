@@ -1,6 +1,7 @@
 package schemas
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"sort"
@@ -41,7 +42,14 @@ type store struct {
 	// to the current maps, so what a datafile leaves alone survives it, and what two datafiles leave unused goes.
 	previousCompiled map[uintptr]compiledNode
 	previousMutated  map[mutationKey]mutatedNode
-	reported         map[string]bool
+	// reported and revision hold what was said for the datafile of revision, dropped for a new one.
+	reported map[string]bool
+	revision string
+	// contextChanges counts the instance's context and sticky changes, which a view's conditions read.
+	// It counts from the first view on, which is when the store starts listening.
+	contextChanges uint64
+	watching       bool
+	watchStops     []featurevisor.Unsubscribe
 }
 
 type compiledNode struct {
@@ -97,6 +105,13 @@ func newStore(f *featurevisor.Featurevisor) *store {
 }
 
 func (s *store) close() {
+	s.mu.Lock()
+	stops := s.watchStops
+	s.watchStops = nil
+	s.mu.Unlock()
+	for _, stop := range stops {
+		stop()
+	}
 	if s.forget != nil {
 		s.forget()
 	}
@@ -217,9 +232,40 @@ func (s *store) evaluate(schema string, context featurevisor.Context, body func(
 	})
 }
 
+// contextVersion gives a number that changes when the instance's context or sticky values do, which a
+// view's conditions read. It listens from the first call on, so an instance without a view never makes
+// the SDK work out what changed.
+func (s *store) contextVersion() uint64 {
+	s.mu.Lock()
+	if !s.watching {
+		s.watching = true
+		s.mu.Unlock()
+		bump := func(featurevisor.EventDetails) {
+			s.mu.Lock()
+			s.contextChanges++
+			s.mu.Unlock()
+		}
+		stops := []featurevisor.Unsubscribe{
+			s.f.On(featurevisor.EventNameContextSet, bump),
+			s.f.On(featurevisor.EventNameStickyFeaturesSet, bump),
+			s.f.On(featurevisor.EventNameStickyVariablesSet, bump),
+		}
+		s.mu.Lock()
+		s.watchStops = append(s.watchStops, stops...)
+	}
+	defer s.mu.Unlock()
+	return s.contextChanges
+}
+
+// once reports whether an id is new for the datafile that is current, forgetting the ids of an earlier one.
 func (s *store) once(id string) bool {
+	revision := s.api.GetRevision()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.revision != revision {
+		s.revision = revision
+		s.reported = map[string]bool{}
+	}
 	if s.reported[id] {
 		return false
 	}
@@ -252,21 +298,36 @@ func (s *store) mutationFailed(schema string, err error) {
 	})
 }
 
-// referenceTooDeep reports, once, a schema that follows references deeper than any value can need.
+// referenceTooDeep reports, once per datafile, a value nested more references deep than the limit.
 func (s *store) referenceTooDeep(schema string) {
 	if !s.once("depth " + schema) {
 		return
 	}
 	s.api.ReportDiagnostic(featurevisor.FeaturevisorDiagnostic{
-		Level: featurevisor.LogLevelError,
-		Code:  "schema_reference_depth",
-		Message: fmt.Sprintf("Schema %s follows references more than %d deep, so it fails the value. "+
-			"A schema that references itself must read deeper into the value each time.", quote(schema), maxReferenceDepth),
+		Level:   featurevisor.LogLevelError,
+		Code:    "schema_reference_depth",
+		Message: fmt.Sprintf("Schema %s fails the value closed, since the value is nested more than %d references deep.", quote(schema), maxReferenceDepth),
 		Details: map[string]interface{}{"schemaKey": schema},
 	})
 }
 
-// reportMissing reports schema_not_found once per key.
+// checkFailed reports, once per schema and check key and datafile, a check in code or an option
+// source's lookup that panicked or returned an error, which fails the value it checks closed.
+func (s *store) checkFailed(schema string, check string, path string, err error) {
+	id, _ := json.Marshal([]string{"check", schema, check})
+	if !s.once(string(id)) {
+		return
+	}
+	s.api.ReportDiagnostic(featurevisor.FeaturevisorDiagnostic{
+		Level:         featurevisor.LogLevelError,
+		Code:          "schema_check_error",
+		Message:       fmt.Sprintf("Check %s of schema %s threw or rejected, so the value it checks fails closed.", quote(check), quote(schema)),
+		OriginalError: err,
+		Details:       map[string]interface{}{"schemaKey": schema, "check": check, "path": path},
+	})
+}
+
+// reportMissing reports schema_not_found once per key and datafile.
 func (s *store) reportMissing(key string) {
 	if !s.once("missing " + key) {
 		return
@@ -360,16 +421,17 @@ func locate(resolve resolver, root any, steps []step, mpathStart []string, scope
 		switch s.kind {
 		case stepKey:
 			properties := asMap(object["properties"])
+			// A key required lists is required whatever properties holds.
+			if list, ok := asList(object["required"]); ok {
+				for _, key := range list {
+					if key == s.key {
+						required = true
+					}
+				}
+			}
 			if property, found := properties[s.key]; found {
 				current = property
 				mpath = append(mpath, s.key)
-				if list, ok := asList(object["required"]); ok {
-					for _, key := range list {
-						if key == s.key {
-							required = true
-						}
-					}
-				}
 			} else if additional := asMap(object["additionalProperties"]); additional != nil {
 				current = additional
 				mpath = append(mpath, "*")

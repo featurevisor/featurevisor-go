@@ -746,7 +746,9 @@ if !result.Valid() {
 
 A value can be maps, slices and primitives as `encoding/json` decodes them, `json.RawMessage`, or anything `encoding/json` encodes, such as a request struct, whose `json` tags and `omitempty` apply.
 
-A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `warn`, once per key.
+A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `warn`, once per key and datafile revision. A field the schema lacks gives the same issue, with its `field`, but no diagnostic, since the schema is there. `Get` keeps no handle for a key the datafile lacks.
+
+A field's handle validated with no value, `nil`, reads the field as absent. It passes unless the object around it requires it, and then reports `required` with the field's title and messages. `required` holds for every key it lists, whether or not `properties` lists it, so an object with `additionalProperties` only, or none at all, still reports a missing key. A `type` the package does not know fails every value with a `type` issue.
 
 ### Read the issues
 
@@ -903,7 +905,9 @@ result, err := signUp.ValidateContext(ctx, value)
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
 - Without a `Path`, the check gets the whole value, and runs only when the value has no issue at all. `Reads` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
 - Its issue has code `refine` and `Params["refine"]` `"nameAvailable"`, with the field's title. A check that returns an error gives `refineError`, and validation fails closed.
-- Checks run concurrently, each in its own goroutine, and `ValidateContext` returns the context's error when it ends before they answer. `Validate` waits without a deadline.
+- Checks run concurrently, each in its own goroutine, and get `ctx`, so they must return when it is done. `ValidateContext` waits for every check, then returns the context's error if it ended. `Validate` waits without a deadline.
+- In a field's handle, a check's input is the field's value, not the whole value, unless the handle is a view from the schema's root.
+- A check that panics or returns an error fails closed with `refineError` and reports one `schema_check_error` [diagnostic](#diagnostics) at `error`, once per schema and check key and datafile revision, with `Details` `schemaKey`, `check` and `path`, and the error as `OriginalError`. A validation whose context was cancelled reports none.
 
 ### Options from your application
 
@@ -930,8 +934,8 @@ city := signUp.WithInput(map[string]any{"country": "nl"}).At("city")
 suggestions, err := city.Search(ctx, "am")
 ```
 
-- `Search` returns choices shaped like `Options()`, or values alone. A handle's `Search` passes it the values given to `WithInput`, so the cities follow the country. `CanSearch()` says whether a field has one.
-- `Lookup` returns the choice for a value, `true` when it carries nothing more, or `nil` when there is none. A handle's `Lookup` returns the schema's own choice first, then the source's.
+- `Search` returns values alone, maps with a `value` and what to show, or `schemas.Option` values, such as `Options()` gives. A handle's `Search` passes it the values given to `WithInput`, so the cities follow the country. `CanSearch()` says whether a field has one.
+- `Lookup` returns the choice for a value, as a map or a `schemas.Option` for what it says about it, `true` when it carries nothing more, or `nil` when there is none. A handle's `Lookup` returns the schema's own choice first, then the source's.
 - Validation runs `Lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `Reads` names has an issue. A value it cannot find has code `enum`, worded by `Message`.
 
 ### Validate on the server
@@ -974,7 +978,7 @@ A datafile whose schema is unchanged calls nothing. `s.Close()` stops every list
 
 ### Patterns
 
-Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a schema that follows references more than 128 deep without reading deeper into the value, with `schema_reference_depth`.
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a value nested more than 128 references deep, with `schema_reference_depth`. A tree whose nodes each reference the tree's schema can be 128 levels deep, and the node at the 129th fails closed. A loop of references at one value, which lint rejects, reaches the limit too. These diagnostics are told once per datafile revision, and a new datafile tells them again.
 
 ## Close
 
@@ -1049,7 +1053,7 @@ GOWORK=off go build -o ../featurevisor ./cmd/featurevisor
 
 `go build -o featurevisor ./cmd` at the root builds the same CLI without the schemas module, where each schema spec case fails asking for it.
 
-The native test runner requires `@featurevisor/cli` 4.0.0 or later and Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
+The native test runner requires Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
 
 ```bash
 npm install --save-dev @featurevisor/cli@^4.0.0
@@ -1142,7 +1146,7 @@ Run `go test -run TestReadmeInitialization .` to compile and run the README's "C
 
 - Tag the core SDK as `v4.x.y`.
 - Tag the provider module separately as `openfeature/v4.x.y`, and the schemas module as `schemas/v4.x.y`.
-- Release the core SDK before the modules that depend on it.
+- Release the core SDK before the modules that depend on it. Tag core first, then make `schemas/go.mod` require that tag and drop its `replace` (the provider module's too), and only then tag `schemas/v4.x.y`.
 - Run `make verify-packages` before creating a release.
 - Create the matching releases on [GitHub](https://github.com/featurevisor/featurevisor-go/releases).
 

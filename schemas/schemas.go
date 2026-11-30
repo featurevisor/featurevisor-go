@@ -49,7 +49,10 @@ func (s *Schemas) Get(key string, options ...HandleOptions) *Handle {
 		return handle
 	}
 	handle := newHandle(s, key, nil, nil, nil)
-	s.handles[key] = handle
+	// Only for a key the datafile has, so asking for keys it lacks keeps nothing.
+	if s.store.entry(key) != nil {
+		s.handles[key] = handle
+	}
 	return handle
 }
 

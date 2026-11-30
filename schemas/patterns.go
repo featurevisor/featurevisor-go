@@ -23,14 +23,22 @@ const (
 	notWord   = `\x{0}-\x{2F}\x{3A}-\x{40}\x{5B}-\x{5E}\x{60}\x{7B}-\x{10FFFF}`
 )
 
-var patternCache sync.Map
+// patternCacheLimit is how many patterns are kept, failures included. A pattern past it compiles each
+// time it is used, so a datafile with endless patterns cannot grow the cache without end.
+const patternCacheLimit = 4096
 
-type compiledPattern struct{ regex *regexp.Regexp }
+var (
+	patternCacheMu sync.Mutex
+	patternCache   = map[string]*regexp.Regexp{}
+)
 
 // compilePattern compiles a pattern, or gives nil when RE2 cannot compile it.
 func compilePattern(source string) *regexp.Regexp {
-	if cached, found := patternCache.Load(source); found {
-		return cached.(compiledPattern).regex
+	patternCacheMu.Lock()
+	cached, found := patternCache[source]
+	patternCacheMu.Unlock()
+	if found {
+		return cached
 	}
 	var regex *regexp.Regexp
 	if translated, ok := translatePattern(source); ok {
@@ -38,7 +46,11 @@ func compilePattern(source string) *regexp.Regexp {
 			regex = compiled
 		}
 	}
-	patternCache.Store(source, compiledPattern{regex})
+	patternCacheMu.Lock()
+	if len(patternCache) < patternCacheLimit {
+		patternCache[source] = regex
+	}
+	patternCacheMu.Unlock()
 	return regex
 }
 

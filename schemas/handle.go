@@ -40,12 +40,15 @@ type compiledField struct {
 	validate validator
 	node     any
 	lookup   lookup
+	required bool
 }
 
 type memo struct {
 	version  any
 	revision string
-	made     map[string]any
+	// context is, in a view, the count of context and sticky changes the memo was made at.
+	context uint64
+	made    map[string]any
 }
 
 func newHandle(schemas *Schemas, key string, options *HandleOptions, steps []step, v *view) *Handle {
@@ -153,6 +156,8 @@ type located struct {
 	validate validator
 	node     any
 	lookup   lookup
+	// required is whether the object the field sits in requires it.
+	required bool
 }
 
 // locate finds where this handle's field sits in its schema, or false when the
@@ -174,17 +179,17 @@ func (h *Handle) locate(value any, r *run) (located, bool) {
 		cached := h.compiled
 		h.mu.Unlock()
 		if cached != nil && cached.version == version {
-			return located{validate: cached.validate, node: cached.node, lookup: cached.lookup}, true
+			return located{validate: cached.validate, node: cached.node, lookup: cached.lookup, required: cached.required}, true
 		}
 		field, ok := locate(s, root, h.steps, nil, nil, nil)
 		if !ok {
 			return located{}, false
 		}
-		compiled := &compiledField{version: version, validate: s.compile(field.node), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes}}
+		compiled := &compiledField{version: version, validate: s.compile(field.node), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes}, required: field.required}
 		h.mu.Lock()
 		h.compiled = compiled
 		h.mu.Unlock()
-		return located{validate: compiled.validate, node: compiled.node, lookup: compiled.lookup}, true
+		return located{validate: compiled.validate, node: compiled.node, lookup: compiled.lookup, required: compiled.required}, true
 	}
 	w := &walk{
 		value:  place(h.view.values, h.steps[h.view.from:], value),
@@ -195,22 +200,32 @@ func (h *Handle) locate(value any, r *run) (located, bool) {
 	if !ok {
 		return located{}, false
 	}
-	return located{validate: s.compile(field.node), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes}}, true
+	return located{validate: s.compile(field.node), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes}, required: field.required}, true
 }
 
 func (h *Handle) applyRules(value any, r *run) (located, bool) {
 	found, ok := h.locate(value, r)
 	if !ok {
-		h.store().reportMissing(h.key)
+		// A field the schema lacks is not a schema the datafile lacks.
+		if h.store().entry(h.key) == nil {
+			h.store().reportMissing(h.key)
+		}
 		params := map[string]any{"schema": h.key}
 		if len(h.steps) > 0 {
 			params["field"] = h.path
 		}
 		report(r, position{path: []any{}}, CodeSchemaNotFound, params)
-		return located{}, false
+	} else if value == nil && len(h.steps) > 0 {
+		// A field validated alone, as form libraries' field validators do, is absent, and fails only if required.
+		if found.required {
+			report(r, missingField([]any{}, found.lookup.mpath, found.lookup.scopes, found.node, h.store()), CodeRequired, map[string]any{"key": h.Name()})
+		}
+	} else {
+		found.validate(value, r, position{path: []any{}, lookup: found.lookup})
 	}
-	found.validate(value, r, position{path: []any{}, lookup: found.lookup})
-	return found, true
+	// Last, once mutations have named their issues.
+	translateIssues(r, 0)
+	return found, ok
 }
 
 type checkKind int
@@ -223,6 +238,7 @@ const (
 // check is a check in code, with its path read once, relative to the handle that runs it.
 type check struct {
 	key        string
+	path       string
 	message    string
 	kind       checkKind
 	steps      []step
@@ -286,12 +302,12 @@ func (h *Handle) checks() []check {
 	for index := range h.options.OptionSources {
 		source := &h.options.OptionSources[index]
 		if source.Lookup != nil {
-			add(check{key: source.Key, message: source.Message, kind: checkLookup, reads: parseReads(source.Reads), source: source}, source.Path)
+			add(check{key: source.Key, path: source.Path, message: source.Message, kind: checkLookup, reads: parseReads(source.Reads), source: source}, source.Path)
 		}
 	}
 	for index := range h.options.Refinements {
 		refinement := &h.options.Refinements[index]
-		add(check{key: refinement.Key, message: refinement.Message, kind: checkRefine, reads: parseReads(refinement.Reads), refinement: refinement}, refinement.Path)
+		add(check{key: refinement.Key, path: refinement.Path, message: refinement.Message, kind: checkRefine, reads: parseReads(refinement.Reads), refinement: refinement}, refinement.Path)
 	}
 	return checks
 }
@@ -368,20 +384,28 @@ func (h *Handle) runChecks(ctx context.Context, original any, value any, given f
 	}
 	// Each check's issues keep their place, whatever order answers arrive in.
 	outcomes := make([]Code, len(jobs))
+	// The error a check panicked with or returned, which fails closed and is told once.
+	failures := make([]error, len(jobs))
 	var group sync.WaitGroup
 	for index, current := range jobs {
 		group.Add(1)
 		go func(index int, current job) {
 			defer group.Done()
 			defer func() {
-				if recover() != nil {
+				if panicked := recover(); panicked != nil {
 					outcomes[index] = CodeRefineError
+					if err, isError := panicked.(error); isError {
+						failures[index] = err
+					} else {
+						failures[index] = fmt.Errorf("%v", panicked)
+					}
 				}
 			}()
 			if current.check.kind == checkRefine {
 				passed, err := current.check.refinement.Check(ctx, current.target.value, info)
 				if err != nil {
 					outcomes[index] = CodeRefineError
+					failures[index] = err
 				} else if !passed {
 					outcomes[index] = CodeRefine
 				}
@@ -390,6 +414,7 @@ func (h *Handle) runChecks(ctx context.Context, original any, value any, given f
 			answer, err := current.check.source.Lookup(ctx, current.target.value, info)
 			if err != nil {
 				outcomes[index] = CodeRefineError
+				failures[index] = err
 			} else if !foundChoice(answer) {
 				outcomes[index] = CodeEnum
 			}
@@ -402,6 +427,9 @@ func (h *Handle) runChecks(ctx context.Context, original any, value any, given f
 	issues := ruleIssues
 	for index, outcome := range outcomes {
 		if outcome != "" {
+			if failures[index] != nil {
+				h.store().checkFailed(h.key, jobs[index].check.key, jobs[index].check.path, failures[index])
+			}
 			issues = append(issues, h.reportCheck(r, at, outcome, jobs[index].check, jobs[index].target.path)...)
 		}
 	}
@@ -467,6 +495,7 @@ func (h *Handle) reportCheck(r *run, at located, code Code, c check, path []any)
 	}
 	reporting := &run{schema: r.schema, sources: r.sources, translate: r.translate, match: r.match}
 	reportOwn(reporting, position{path: path, lookup: found}, code, params, own)
+	translateIssues(reporting, 0)
 	return reporting.issues
 }
 
@@ -540,9 +569,14 @@ func (h *Handle) derive(kind string, make func(node any, required bool) any) any
 	}
 	version := s.version(h.key)
 	revision := s.api.GetRevision()
+	// A view's mutations read the context and sticky values, so its members are made again when they change.
+	var changes uint64
+	if h.view != nil {
+		changes = s.contextVersion()
+	}
 	h.mu.Lock()
 	current := h.memo
-	if current != nil && reflect.DeepEqual(current.version, version) && current.revision == revision {
+	if current != nil && reflect.DeepEqual(current.version, version) && current.revision == revision && current.context == changes {
 		if made, found := current.made[kind]; found {
 			h.mu.Unlock()
 			return made
@@ -552,8 +586,8 @@ func (h *Handle) derive(kind string, make func(node any, required bool) any) any
 	node, required, _ := h.describe(h.view)
 	made := make(node, required)
 	h.mu.Lock()
-	if h.memo == nil || !reflect.DeepEqual(h.memo.version, version) || h.memo.revision != revision {
-		h.memo = &memo{version: version, revision: revision, made: map[string]any{}}
+	if h.memo == nil || !reflect.DeepEqual(h.memo.version, version) || h.memo.revision != revision || h.memo.context != changes {
+		h.memo = &memo{version: version, revision: revision, context: changes, made: map[string]any{}}
 	}
 	h.memo.made[kind] = made
 	h.mu.Unlock()
@@ -651,7 +685,7 @@ func (h *Handle) Option(value any) (Option, bool) {
 
 // Kind gives what the rules make the field, for choosing an input, or empty for a oneOf of shapes.
 func (h *Handle) Kind() Kind {
-	kind, _ := h.derive("kind", func(node any, _ bool) any { return kindOfField(node, h.store(), 0) }).(Kind)
+	kind, _ := h.derive("kind", func(node any, _ bool) any { return kindOfField(node, h.store(), nil) }).(Kind)
 	return kind
 }
 
@@ -685,6 +719,19 @@ func (h *Handle) source(search bool) *OptionSource {
 // CanSearch reports whether an option source suggests choices for this field.
 func (h *Handle) CanSearch() bool { return h.source(true) != nil }
 
+// optionOf reads an Option, or a pointer to one, that a source gives as a choice, since its fields have no JSON names to decode.
+func optionOf(item any) (Option, bool) {
+	switch given := item.(type) {
+	case Option:
+		return given, true
+	case *Option:
+		if given != nil {
+			return *given, true
+		}
+	}
+	return Option{}, false
+}
+
 // ErrInvalidSuggestion is returned by Search when a source suggests a map without a "value".
 var ErrInvalidSuggestion = errors.New("option sources must suggest values, or maps with a value")
 
@@ -700,6 +747,10 @@ func (h *Handle) Search(ctx context.Context, query string, options ...ValidateOp
 	}
 	suggestions := make([]Option, 0, len(answer))
 	for _, item := range answer {
+		if given, isOption := optionOf(item); isOption {
+			suggestions = append(suggestions, newOption(plain(given.Value), asMap(plain(given.Fields))))
+			continue
+		}
 		item = plain(item)
 		object := asMap(item)
 		if object == nil {
@@ -729,6 +780,9 @@ func (h *Handle) Lookup(ctx context.Context, value any, options ...ValidateOptio
 	answer, err := source.Lookup(ctx, value, h.sourceInfo(contextOf(options)))
 	if err != nil || !foundChoice(answer) {
 		return Option{}, false, err
+	}
+	if given, isOption := optionOf(answer); isOption {
+		return newOption(value, asMap(plain(given.Fields))), true, nil
 	}
 	return newOption(value, asMap(plain(answer))), true, nil
 }

@@ -55,8 +55,10 @@ type resolver interface {
 	mutationFailed(schema string, err error)
 }
 
-// maxReferenceDepth is how many references a walk follows inside one another. Only a schema that
-// references itself without reading deeper into the value gets this far, so the walk fails closed there.
+// maxReferenceDepth is the most references a validation follows inside one another, which limits how
+// deep a value can nest through them: a tree whose nodes each reference the tree's schema can be 128
+// levels deep. A loop of references at one value, which lint rejects, reaches the limit too. Past it,
+// the walk fails closed.
 const maxReferenceDepth = 128
 
 // shapeCodes are issues after which an object's issues could not trust the values they compare,
@@ -90,13 +92,20 @@ func reportOwn(r *run, at position, code Code, params map[string]any, ownMessage
 		params = withTitle
 	}
 	message := chooseMessage(code, params, at, r.sources, ownMessage)
-	issue := Issue{Message: message, Path: append([]any{}, at.path...), Code: code, Params: params, Schema: r.schema}
-	if r.translate != nil {
-		if translated := r.translate(issue, r.sources.info); translated != "" {
-			issue.Message = translated
+	r.issues = append(r.issues, Issue{Message: message, Path: append([]any{}, at.path...), Code: code, Params: params, Schema: r.schema})
+}
+
+// translateIssues hands each issue from an index on to the application's Translate, the last step of
+// its wording, once mutations have named theirs, so a translator sees Mutation too.
+func translateIssues(r *run, from int) {
+	if r.translate == nil {
+		return
+	}
+	for index := from; index < len(r.issues); index++ {
+		if translated := r.translate(r.issues[index], r.sources.info); translated != "" {
+			r.issues[index].Message = translated
 		}
 	}
-	r.issues = append(r.issues, issue)
 }
 
 // annotationsOf gives a node's annotations, over those of the schema it references, so the reference's own win.
@@ -452,6 +461,11 @@ func compileArray(object node, resolve resolver) validator {
 	}
 }
 
+// missingField is where a missing field's issue sits: at the field, worded by the messages for that field, with its title.
+func missingField(path []any, mpath []string, scopes []scope, field any, resolve resolver) position {
+	return position{path: path, lookup: lookup{mpath: mpath, scopes: ownScopes(field, len(mpath), resolve, append([]scope{}, scopes...), nil), title: titleOf(field, resolve)}}
+}
+
 // untitled is where a key an object has no field for sits, worded by the object's messages, without a title of its own.
 func untitled(at position, key string) position {
 	return position{path: appendPath(at.path, key), lookup: lookup{mpath: at.mpath, scopes: at.scopes}}
@@ -479,17 +493,12 @@ func compileObject(object node, resolve resolver) validator {
 	}
 	return func(value any, r *run, at position) {
 		values := value.(map[string]any)
-		if properties != nil {
-			for _, key := range required {
-				if _, found := values[key]; found {
-					continue
-				}
-				// A missing key's issue is at the key, worded by the messages for that field, with its title.
-				mpath := appendStrings(at.mpath, key)
-				scopes := ownScopes(properties[key], len(mpath), resolve, append([]scope{}, at.scopes...), nil)
-				missing := position{path: appendPath(at.path, key), lookup: lookup{mpath: mpath, scopes: scopes, title: titleOf(properties[key], resolve)}}
-				report(r, missing, CodeRequired, map[string]any{"key": key})
+		// Each key required lists must be there, whatever properties holds.
+		for _, key := range required {
+			if _, found := values[key]; found {
+				continue
 			}
+			report(r, missingField(appendPath(at.path, key), appendStrings(at.mpath, key), at.scopes, properties[key], resolve), CodeRequired, map[string]any{"key": key})
 		}
 		// Keys in a stable order, since Go's maps have none.
 		for _, key := range sortedKeys(values) {
@@ -593,8 +602,10 @@ func compileRules(object node, resolve resolver) validator {
 
 // compileTyped compiles a node's rules by its type: the type itself, then the keywords that type takes.
 func compileTyped(object node, resolve resolver) validator {
-	kind, _ := asString(object["type"])
+	declared, hasType := object["type"]
+	kind, _ := asString(declared)
 	known := kind == "string" || kind == "integer" || kind == "number" || kind == "boolean" || kind == "array" || kind == "object"
+	// A type it does not know, such as "null" or one that is not text, fails every value.
 	// With a type, only its own keywords can apply, so only they are compiled.
 	var text, numeric, list, keyed validator
 	if kind == "" || kind == "string" {
@@ -610,8 +621,8 @@ func compileTyped(object node, resolve resolver) validator {
 		keyed = compileObject(object, resolve)
 	}
 	return func(value any, r *run, at position) {
-		if known && !typeMatches(kind, value) {
-			report(r, at, CodeType, map[string]any{"type": kind, "received": kindOf(value)})
+		if hasType && (!known || !typeMatches(kind, value)) {
+			report(r, at, CodeType, map[string]any{"type": declared, "received": kindOf(value)})
 			return
 		}
 		switch value.(type) {

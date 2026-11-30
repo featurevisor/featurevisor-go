@@ -139,15 +139,33 @@ func constraintsOf(value any, required bool, resolve resolver) Constraints {
 	return constraints
 }
 
+// along gives the nodes on the way with one more, so a walk stops only at a node that comes back to
+// itself, while a schema used by two fields, such as an address, is walked for each.
+func along(chain []uintptr, object node) []uintptr {
+	return append(append(make([]uintptr, 0, len(chain)+1), chain...), identity(object))
+}
+
+// onWay reports whether a node is one of the nodes on the way.
+func onWay(chain []uintptr, object node) bool {
+	address := identity(object)
+	for _, earlier := range chain {
+		if earlier == address {
+			return true
+		}
+	}
+	return false
+}
+
 // byPath gives what read finds for each field of an object by dot path, nested objects included and lists left to their rows' handles.
 func byPath[T any](value any, resolve resolver, read func(property any, required bool) (T, bool)) map[string]T {
 	result := map[string]T{}
-	var collect func(object node, prefix string, depth int)
-	collect = func(object node, prefix string, depth int) {
+	var collect func(object node, prefix string, chain []uintptr)
+	collect = func(object node, prefix string, chain []uintptr) {
 		properties := asMap(object["properties"])
-		if properties == nil || depth > 64 {
+		if properties == nil {
 			return
 		}
+		chain = along(chain, object)
 		required, _ := asList(object["required"])
 		for key, property := range properties {
 			path := prefix + key
@@ -158,13 +176,13 @@ func byPath[T any](value any, resolve resolver, read func(property any, required
 			if found, ok := read(property, isRequired); ok {
 				result[path] = found
 			}
-			if child := resolveNode(property, resolve); isObjectNode(child) {
-				collect(child, path+".", depth+1)
+			if child := resolveNode(property, resolve); isObjectNode(child) && !onWay(chain, child) {
+				collect(child, path+".", chain)
 			}
 		}
 	}
 	if resolved := resolveNode(value, resolve); isObjectNode(resolved) {
-		collect(resolved, "", 0)
+		collect(resolved, "", nil)
 	}
 	return result
 }
@@ -177,11 +195,13 @@ func fieldConstraintsOf(value any, resolve resolver) map[string]Constraints {
 }
 
 // choicesOf gives a node's choices in the order its rules list them, each as its value with what the schema says about it.
-func choicesOf(value any, resolve resolver, branch bool, depth int) ([]Option, bool) {
+// chain holds the nodes on the way, so a loop stops while two branches naming one schema both count.
+func choicesOf(value any, resolve resolver, branch bool, chain []uintptr) ([]Option, bool) {
 	resolved := resolveNode(value, resolve)
-	if resolved == nil || depth > 64 {
+	if resolved == nil || onWay(chain, resolved) {
 		return nil, false
 	}
+	chain = along(chain, resolved)
 	if options, ok := asList(resolved["enum"]); ok {
 		choices := make([]Option, len(options))
 		for index, option := range options {
@@ -201,7 +221,7 @@ func choicesOf(value any, resolve resolver, branch bool, depth int) ([]Option, b
 		list := isConstList(resolved, resolve)
 		choices := []Option{}
 		for _, each := range branches {
-			found, ok := choicesOf(each, resolve, list, depth+1)
+			found, ok := choicesOf(each, resolve, list, chain)
 			if !ok {
 				return nil, false
 			}
@@ -218,13 +238,13 @@ func choicesOf(value any, resolve resolver, branch bool, depth int) ([]Option, b
 		return choices, true
 	}
 	if items, found := resolved["items"]; found && resolved["type"] == "array" {
-		return choicesOf(items, resolve, false, depth+1)
+		return choicesOf(items, resolve, false, chain)
 	}
 	return nil, false
 }
 
 func valuesOf(value any, resolve resolver) ([]any, bool) {
-	choices, listed := choicesOf(value, resolve, false, 0)
+	choices, listed := choicesOf(value, resolve, false, nil)
 	values := make([]any, len(choices))
 	for index, choice := range choices {
 		values[index] = choice.Value
@@ -233,7 +253,7 @@ func valuesOf(value any, resolve resolver) ([]any, bool) {
 }
 
 func optionsOf(value any, resolve resolver) []Option {
-	choices, _ := choicesOf(value, resolve, false, 0)
+	choices, _ := choicesOf(value, resolve, false, nil)
 	if choices == nil {
 		return []Option{}
 	}
@@ -243,7 +263,7 @@ func optionsOf(value any, resolve resolver) []Option {
 // fieldOptionsOf gives an object's fields' choices by dot path, only for fields that list some.
 func fieldOptionsOf(value any, resolve resolver) map[string][]Option {
 	return byPath(value, resolve, func(property any, _ bool) ([]Option, bool) {
-		return choicesOf(property, resolve, false, 0)
+		return choicesOf(property, resolve, false, nil)
 	})
 }
 
@@ -281,11 +301,13 @@ func fieldKeysOf(value any, resolve resolver) []string {
 }
 
 // kindOfField gives what a node's rules make a field, or empty for a oneOf of shapes.
-func kindOfField(value any, resolve resolver, depth int) Kind {
+// chain holds the nodes on the way, so a schema that comes back to itself, such as a list of such lists, stops.
+func kindOfField(value any, resolve resolver, chain []uintptr) Kind {
 	resolved := resolveNode(value, resolve)
-	if resolved == nil || depth > 64 {
+	if resolved == nil || onWay(chain, resolved) {
 		return ""
 	}
+	chain = along(chain, resolved)
 	_, isEnum := asList(resolved["enum"])
 	_, isConst := resolved["const"]
 	if isEnum || isConst || isConstList(resolved, resolve) {
@@ -297,7 +319,7 @@ func kindOfField(value any, resolve resolver, depth int) Kind {
 	if _, isOneOf := asList(resolved["oneOf"]); isOneOf {
 		// A nullable field is what its other branch is.
 		if rules := nonNullBranch(resolved, resolve); rules != nil {
-			return kindOfField(rules, resolve, depth+1)
+			return kindOfField(rules, resolve, chain)
 		}
 		return ""
 	}
@@ -311,7 +333,7 @@ func kindOfField(value any, resolve resolver, depth int) Kind {
 		}
 		return KindText
 	case "array":
-		if kindOfField(resolved["items"], resolve, depth+1) == KindSelect {
+		if kindOfField(resolved["items"], resolve, chain) == KindSelect {
 			return KindMultiselect
 		}
 		return KindList
