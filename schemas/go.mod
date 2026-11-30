@@ -4,4 +4,4 @@ go 1.21.3
 
 require github.com/featurevisor/featurevisor-go/v4 v4.1.0
 
-replace github.com/featurevisor/featurevisor-go/v4 => ..
+replace github.com/featurevisor/featurevisor-go/v4 => ../
