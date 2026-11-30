@@ -10,9 +10,21 @@ import (
 
 var portableTimestamp = regexp.MustCompile(`^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$`)
 
-func normalizePortableRegex(pattern string) string {
-	inside := map[byte]string{'d': "0-9", 'D': `\x{0}-\x{2F}\x{3A}-\x{10FFFF}`, 'w': "A-Za-z0-9_", 'W': `\x{0}-\x{2F}\x{3A}-\x{40}\x{5B}-\x{5E}\x{60}\x{7B}-\x{10FFFF}`}
-	outside := map[byte]string{'d': "[0-9]", 'D': "[^0-9]", 'w': "(?-i:[A-Za-z0-9_])", 'W': "(?-i:[^A-Za-z0-9_])"}
+// portableSpaces are JavaScript's whitespace and line terminators, for \s.
+const portableSpaces = `\t\n\x{0B}\f\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}`
+
+// portableNotSpaces is everything else, for \S inside a class.
+const portableNotSpaces = `\x{0}-\x{8}\x{E}-\x{1F}\x{21}-\x{9F}\x{A1}-\x{167F}\x{1681}-\x{1FFF}\x{200B}-\x{2027}\x{202A}-\x{202E}\x{2030}-\x{205E}\x{2060}-\x{2FFF}\x{3001}-\x{FEFE}\x{FF00}-\x{10FFFF}`
+
+// normalizePortableRegex writes a portable pattern in RE2's syntax, meaning
+// what it means in JavaScript with the same flags: \d and \w are ASCII, \s is
+// JavaScript's whitespace, and without s a dot refuses only JavaScript's line
+// terminators, where RE2's takes \r, U+2028 and U+2029. RE2 already ends $ at
+// the end of the text.
+func normalizePortableRegex(pattern string, flags string) string {
+	dotAll := strings.ContainsRune(flags, 's')
+	inside := map[byte]string{'d': "0-9", 'D': `\x{0}-\x{2F}\x{3A}-\x{10FFFF}`, 'w': "A-Za-z0-9_", 'W': `\x{0}-\x{2F}\x{3A}-\x{40}\x{5B}-\x{5E}\x{60}\x{7B}-\x{10FFFF}`, 's': portableSpaces, 'S': portableNotSpaces}
+	outside := map[byte]string{'d': "[0-9]", 'D': "[^0-9]", 'w': "(?-i:[A-Za-z0-9_])", 'W': "(?-i:[^A-Za-z0-9_])", 's': "[" + portableSpaces + "]", 'S': "[^" + portableSpaces + "]"}
 	var result strings.Builder
 	result.Grow(len(pattern))
 	inClass := false
@@ -37,10 +49,20 @@ func normalizePortableRegex(pattern string) string {
 			inClass = true
 		} else if char == ']' && inClass {
 			inClass = false
+		} else if char == '.' && !inClass && !dotAll {
+			result.WriteString(`[^\n\r\x{2028}\x{2029}]`)
+			continue
 		}
 		result.WriteByte(char)
 	}
 	return result.String()
+}
+
+// ParsePortableTimestamp reads a portable timestamp, as "before", "after" and a
+// schema's format "date-time" read it, to the millisecond: years 0001 to 9999,
+// offsets up to 14 hours, and fractions up to nine digits.
+func ParsePortableTimestamp(value interface{}) (time.Time, bool) {
+	return parsePortableDate(value)
 }
 
 func parsePortableDate(value interface{}) (time.Time, bool) {

@@ -29,6 +29,72 @@ type FeaturevisorModuleApi struct {
 	GetRevision      func() string
 	OnDiagnostic     func(handler FeaturevisorDiagnosticHandler, options ...FeaturevisorModuleDiagnosticOptions) FeaturevisorUnsubscribe
 	ReportDiagnostic func(diagnostic FeaturevisorModuleReportedDiagnostic)
+	// GetEntry returns an entry of a datafile section, such as
+	// GetEntry("schemas", "signUp"), as stored and never copied, so treat it as
+	// read only. A section is any top level datafile key besides the SDK's own
+	// whose value is an object.
+	GetEntry func(section string, key string) (interface{}, bool)
+	// GetEntryKeys returns the keys of a datafile section's entries, empty for a missing section.
+	GetEntryKeys func(section string) []string
+	// MatchConditions answers conditions as Core writes them in datafiles, for a
+	// package's own entries, with the instance's engine: segments, attributes,
+	// and feature and variable leaves, which read through the getters in one
+	// dependency session, with sticky values and modules. Readers answer leaves
+	// only the package knows, such as "input", and "valueFrom" naming a reader
+	// compares two reads. "value" is always a value, never read. The context is
+	// merged over the instance's. Conditions can be JSON text. A condition that
+	// cannot be answered, such as a dependency cycle, reports evaluation_error and
+	// does not match.
+	MatchConditions func(conditions interface{}, context Context, options ...MatchConditionsOptions) bool
+	// Evaluate evaluates a package's own entry as a getter evaluates a feature:
+	// the request's context is merged over the instance's, and every module's
+	// BeforeEvaluation runs in registration order with options whose Type is the
+	// request's type, such as "schema", and whose Key is its key. The body reads
+	// with the context that results, and every condition it matches answers in
+	// this one dependency session, with the entry as the requester of feature and
+	// variable leaves. A module that panics reports evaluation_error, and the
+	// evaluation goes on with the options before the modules.
+	Evaluate func(request PackageEvaluationRequest, body func(scope PackageEvaluationScope))
+}
+
+// PackageEvaluationRequest is what FeaturevisorModuleApi.Evaluate evaluates: a
+// package's own type, such as "schema", which modules see as the evaluation's
+// Type, the entry's key, and a context merged over the instance's.
+type PackageEvaluationRequest struct {
+	Type    string
+	Key     string
+	Context Context
+}
+
+// PackageEvaluationScope is what a package evaluation's body reads with.
+type PackageEvaluationScope struct {
+	// Context is the context after every module's BeforeEvaluation, as a getter's conditions see it.
+	Context Context
+	match   func(conditions interface{}, readers map[string]ConditionReader) bool
+}
+
+// MatchConditions answers conditions with the scope's context, in the
+// evaluation's one dependency session, as FeaturevisorModuleApi.MatchConditions
+// does otherwise. Readers answer leaves only the package knows, such as "input".
+func (s PackageEvaluationScope) MatchConditions(conditions interface{}, readers map[string]ConditionReader) bool {
+	if s.match == nil {
+		return false
+	}
+	return s.match(conditions, readers)
+}
+
+// ConditionReader returns the value a kind of condition leaf only a package
+// knows refers to, such as {"input": "country", ...}, and whether there is one,
+// since an absent value differs from a JSON null.
+type ConditionReader func(path string) (interface{}, bool)
+
+// MatchConditionsOptions names what is asking, such as Type "schema" and Key
+// "signUp", which feature and variable leaves see as their DependencyOf, and
+// readers for leaves only the package knows, such as "input".
+type MatchConditionsOptions struct {
+	Type    string
+	Key     string
+	Readers map[string]ConditionReader
 }
 
 // FeaturevisorModule represents a module that can participate in evaluation lifecycle.
@@ -148,7 +214,10 @@ func (mm *modulesManager) Add(module *FeaturevisorModule) FeaturevisorUnsubscrib
 			}
 		}
 	}
-	mm.modules = append(mm.modules, module)
+	// A new slice on every change, so a list GetAll returned stays as it was.
+	next := make([]*FeaturevisorModule, len(mm.modules), len(mm.modules)+1)
+	copy(next, mm.modules)
+	mm.modules = append(next, module)
 	mm.mu.Unlock()
 
 	return func() {
@@ -222,11 +291,12 @@ func (mm *modulesManager) Remove(name string) {
 	}
 }
 
-// GetAll returns all modules.
+// GetAll returns all modules, as a list nothing changes later, since every
+// change makes a new one. Callers only read it, so evaluations copy nothing.
 func (mm *modulesManager) GetAll() []*FeaturevisorModule {
 	mm.mu.RLock()
 	defer mm.mu.RUnlock()
-	return append([]*FeaturevisorModule{}, mm.modules...)
+	return mm.modules
 }
 
 // CloseAll closes and removes all modules.

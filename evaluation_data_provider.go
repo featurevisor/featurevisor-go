@@ -212,7 +212,7 @@ func (d *instanceEvaluationDataProvider) getRegex(regexString string, regexFlags
 			panic(fmt.Sprintf("invalid regular expression flag: %c", flag))
 		}
 	}
-	pattern := normalizePortableRegex(regexString)
+	pattern := normalizePortableRegex(regexString, flags)
 	if goFlags != "" {
 		pattern = "(?" + goFlags + ")" + pattern
 	}

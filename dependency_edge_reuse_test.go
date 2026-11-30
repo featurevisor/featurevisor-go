@@ -18,6 +18,8 @@ func TestFullRefreshKeepsDiagnosticsAndDependencyEdgesIsolated(t *testing.T) {
 					}
 				}})
 				defer f.Close()
+				// The index exists for datafile_set details, which a listener reads.
+				f.On(EventNameDatafileSet, func(EventDetails) {})
 				if f.dependencyIndex != nil {
 					t.Fatal("initial load indexed definitions")
 				}

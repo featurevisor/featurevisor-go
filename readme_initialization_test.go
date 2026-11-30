@@ -20,9 +20,9 @@ func TestReadmeInitialization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	match := regexp.MustCompile("(?s)## Initialization\\n.*?```go\\n(.*?)\\n```").FindSubmatch(readme)
+	match := regexp.MustCompile("(?s)## Create an instance\\n.*?```go\\n(.*?)\\n```").FindSubmatch(readme)
 	if match == nil {
-		t.Fatal("README initialization fence not found")
+		t.Fatal("README create an instance fence not found")
 	}
 	const fixture = `{"schemaVersion":"2","revision":"readme","segments":{},"features":{"checkout":{"hash":"checkout","bucketBy":"userId","traffic":[{"key":"all","segments":"*","percentage":100000}]}},"variables":{}}`
 	status, body := http.StatusOK, fixture
@@ -34,10 +34,10 @@ func TestReadmeInitialization(t *testing.T) {
 		fmt.Fprint(w, body)
 	}))
 	defer server.Close()
-	if strings.Count(string(match[1]), "https://cdn.yoursite.com/featurevisor-all.json") != 1 {
+	if strings.Count(string(match[1]), "https://cdn.example.com/featurevisor-all.json") != 1 {
 		t.Fatal("expected exactly one fixture URL to replace")
 	}
-	source := strings.ReplaceAll(string(match[1]), "https://cdn.yoursite.com/featurevisor-all.json", server.URL)
+	source := strings.ReplaceAll(string(match[1]), "https://cdn.example.com/featurevisor-all.json", server.URL)
 	directory := t.TempDir()
 	file := filepath.Join(directory, "main.go")
 	if err := os.WriteFile(file, []byte(source), 0600); err != nil {

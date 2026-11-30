@@ -1,0 +1,311 @@
+package schemas
+
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	featurevisor "github.com/featurevisor/featurevisor-go/v4"
+)
+
+func fmtType(value any) string { return fmt.Sprintf("%T", value) }
+
+// Code says what went wrong with a value, such as CodeRequired or CodeMinLength.
+type Code string
+
+const (
+	CodeType                 Code = "type"
+	CodeConst                Code = "const"
+	CodeEnum                 Code = "enum"
+	CodeMinimum              Code = "minimum"
+	CodeMaximum              Code = "maximum"
+	CodeMinLength            Code = "minLength"
+	CodeMaxLength            Code = "maxLength"
+	CodePattern              Code = "pattern"
+	CodeFormat               Code = "format"
+	CodeMinItems             Code = "minItems"
+	CodeMaxItems             Code = "maxItems"
+	CodeUniqueItems          Code = "uniqueItems"
+	CodeRequired             Code = "required"
+	CodeAdditionalProperties Code = "additionalProperties"
+	CodeOneOf                Code = "oneOf"
+	CodeRefine               Code = "refine"
+	CodeRefineError          Code = "refineError"
+	CodeSchemaNotFound       Code = "schemaNotFound"
+)
+
+// Issue is one problem with a value, with what an application needs to word it.
+type Issue struct {
+	// Message comes from the form's, the schema's or the application's messages, or the default.
+	Message string
+	// Path is where the issue is in the value: keys as strings and list indexes as ints. Empty for the value itself.
+	Path []any
+	Code Code
+	// Params are what a message can name, such as minLength and length, and the field's title.
+	Params map[string]any
+	// Schema is the key of the schema validated, such as "signUp".
+	Schema string
+	// Mutation is the key of the mutation that set or changed the rule, or empty when none did.
+	Mutation string
+}
+
+// Field gives the path as a field name with dots, such as "items.0.name".
+func (issue Issue) Field() string { return formatPath(issue.Path) }
+
+func (issue Issue) String() string {
+	if len(issue.Path) == 0 {
+		return fmt.Sprintf("%s (%s)", issue.Message, issue.Code)
+	}
+	return fmt.Sprintf("%s: %s (%s)", issue.Field(), issue.Message, issue.Code)
+}
+
+// Result is what validating a value found.
+type Result struct {
+	// Value is the value as it was given, whether or not it passed.
+	Value any
+	// Issues are empty when the value passes.
+	Issues []Issue
+}
+
+// Valid reports whether the value passed.
+func (result Result) Valid() bool { return len(result.Issues) == 0 }
+
+// Flatten groups the issues by field, for showing them next to inputs or in an error response.
+func (result Result) Flatten() FlattenedIssues { return flatten(result.Issues) }
+
+// FlattenedIssues are issues' messages grouped by field, in the shape of Zod's flattenError.
+type FlattenedIssues struct {
+	// FormErrors are messages about the value as a whole.
+	FormErrors []string `json:"formErrors"`
+	// FieldErrors are messages by field name with dots, such as "displayName" or "items.0.name".
+	FieldErrors map[string][]string `json:"fieldErrors"`
+}
+
+func flatten(issues []Issue) FlattenedIssues {
+	flattened := FlattenedIssues{FormErrors: []string{}, FieldErrors: map[string][]string{}}
+	for _, issue := range issues {
+		if len(issue.Path) == 0 {
+			flattened.FormErrors = append(flattened.FormErrors, issue.Message)
+		} else {
+			flattened.FieldErrors[issue.Field()] = append(flattened.FieldErrors[issue.Field()], issue.Message)
+		}
+	}
+	return flattened
+}
+
+// ValidationError is what Parse returns when a value fails, with the issues found.
+type ValidationError struct {
+	// Schema is the key of the schema validated, such as "signUp".
+	Schema string
+	Issues []Issue
+}
+
+func (err *ValidationError) Error() string {
+	count := fmt.Sprintf("%d issues", len(err.Issues))
+	if len(err.Issues) == 1 {
+		count = "1 issue"
+	}
+	first := ""
+	if len(err.Issues) > 0 {
+		first = " " + err.Issues[0].Message
+	}
+	return err.Schema + ": " + count + "." + first
+}
+
+// Flatten groups the issues by field, for an error response.
+func (err *ValidationError) Flatten() FlattenedIssues { return flatten(err.Issues) }
+
+// MessageInfo is what a message function and a translator get besides the issue.
+type MessageInfo struct {
+	once    sync.Once
+	make    func() featurevisor.Context
+	context featurevisor.Context
+}
+
+// Context is the instance's context, with any given to the validation merged over it, merged only when read.
+func (info *MessageInfo) Context() featurevisor.Context {
+	info.once.Do(func() { info.context = info.make() })
+	return info.context
+}
+
+// Message words an issue: a Template, or a MessageFunc.
+type Message interface{ isMessage() }
+
+// Template is a message such as "Use at least {minLength} characters", filled from the issue's params.
+type Template string
+
+// MessageFunc words a message in code from an issue's params.
+type MessageFunc func(params map[string]any, info *MessageInfo) string
+
+func (Template) isMessage()    {}
+func (MessageFunc) isMessage() {}
+
+// Options are for every schema of a Schemas instance.
+type Options struct {
+	// Messages word issues by code, where neither a form nor a schema words them.
+	Messages map[Code]Message
+	// Translate is the last step for every issue, such as translating its message. An empty string keeps it.
+	Translate func(issue Issue, info *MessageInfo) string
+}
+
+// CheckInfo is what a check in code gets besides the value at its path.
+type CheckInfo struct {
+	// Input is the whole value being validated. For a search or a lookup outside
+	// validation, the values WithInput gave, or nil without them.
+	Input any
+	// Context is the instance's context, with any given to the call merged over it.
+	Context featurevisor.Context
+}
+
+// Read gives the value at a path in the input, such as "password" or "items.0.name", or nil.
+func (info CheckInfo) Read(path string) any {
+	current := info.Input
+	for _, step := range parsePath(path) {
+		switch step.kind {
+		case stepKey:
+			object := asMap(current)
+			if object == nil {
+				return nil
+			}
+			current = object[step.key]
+		case stepIndex:
+			list, ok := asList(current)
+			if !ok || step.index >= len(list) {
+				return nil
+			}
+			current = list[step.index]
+		default:
+			return nil
+		}
+	}
+	return current
+}
+
+// Refinement is a check in code that rules cannot express, such as whether a
+// username is taken. It gets the value at its path and passes with true. It
+// runs after the rules, and only where they found no issue at or inside its
+// path, nor in a field it reads. A check that returns an error reports
+// refineError. Checks run concurrently, each in its own goroutine.
+type Refinement struct {
+	Key string
+	// Path is the value it checks, such as "confirm", "items[].name" or "labels.*". Empty for the whole value.
+	Path string
+	// Reads are the fields besides its own it reads, so their issues hold it back.
+	Reads []string
+	// Message is its message, a template that schema messages for its key can replace.
+	Message string
+	Check   func(ctx context.Context, value any, info CheckInfo) (bool, error)
+}
+
+// OptionSource gives a field choices from the application, such as cities from
+// a service. Search suggests them as a person types, and Lookup checks a value
+// when validating, which fails with enum when it finds nothing.
+type OptionSource struct {
+	Key string
+	// Path is the field it serves, such as "city", or "tags[]" for a list's items.
+	Path string
+	// Reads are the fields besides its own it reads, such as a country for cities.
+	Reads []string
+	// Message is the message when a lookup finds nothing.
+	Message string
+	// Search returns values, or maps with a "value" and what to show, such as a "title".
+	Search func(ctx context.Context, query string, info CheckInfo) ([]any, error)
+	// Lookup returns the choice for a value: nil or false for none, and a map for
+	// what it says about the choice, such as its "title".
+	Lookup func(ctx context.Context, value any, info CheckInfo) (any, error)
+}
+
+// HandleOptions are what a form brings to a schema's handle.
+type HandleOptions struct {
+	// Messages word issues by field path, then code. An empty path is the value
+	// itself, "items[].name" every item's name, and "labels.*" every value of an
+	// open object.
+	Messages      map[string]map[Code]Message
+	Refinements   []Refinement
+	OptionSources []OptionSource
+}
+
+// ValidateOptions are for one validation.
+type ValidateOptions struct {
+	// Context is merged over the instance's, for rules that change by segment.
+	Context featurevisor.Context
+}
+
+// Constraints are the HTML validation attributes a field's rules imply, such as
+// required and maxlength. A nil pointer means the rules do not set one.
+type Constraints struct {
+	// Required is whether an input left empty fails the rules.
+	Required  bool
+	MinLength *int
+	MaxLength *int
+	Min       *float64
+	Max       *float64
+	// Step is 1 for an integer.
+	Step *float64
+	// Multiple is whether the field is a list, as a multiple select is.
+	Multiple bool
+}
+
+// Attributes gives the constraints as HTML attributes, only those set.
+func (c Constraints) Attributes() map[string]any {
+	attributes := map[string]any{}
+	if c.Required {
+		attributes["required"] = true
+	}
+	if c.MinLength != nil {
+		attributes["minlength"] = *c.MinLength
+	}
+	if c.MaxLength != nil {
+		attributes["maxlength"] = *c.MaxLength
+	}
+	if c.Min != nil {
+		attributes["min"] = *c.Min
+	}
+	if c.Max != nil {
+		attributes["max"] = *c.Max
+	}
+	if c.Step != nil {
+		attributes["step"] = *c.Step
+	}
+	if c.Multiple {
+		attributes["multiple"] = true
+	}
+	return attributes
+}
+
+// Option is a choice a field allows, as its value with what the schema says about it.
+type Option struct {
+	Value any
+	// Fields are what the schema or the source says about the choice, "value" included.
+	Fields map[string]any
+}
+
+func newOption(value any, entry map[string]any) Option {
+	fields := make(map[string]any, len(entry)+1)
+	for key, field := range entry {
+		fields[key] = field
+	}
+	fields["value"] = value
+	return Option{Value: value, Fields: fields}
+}
+
+// Title is the choice's title, or empty without one.
+func (option Option) Title() string {
+	title, _ := option.Fields["title"].(string)
+	return title
+}
+
+// RenderAs is what a field's rules say it renders as, for choosing an input.
+type RenderAs string
+
+const (
+	RenderAsText        RenderAs = "text"
+	RenderAsDateTime    RenderAs = "date-time"
+	RenderAsVersion     RenderAs = "version"
+	RenderAsNumber      RenderAs = "number"
+	RenderAsBoolean     RenderAs = "boolean"
+	RenderAsSelect      RenderAs = "select"
+	RenderAsMultiselect RenderAs = "multiselect"
+	RenderAsObject      RenderAs = "object"
+	RenderAsList        RenderAs = "list"
+)

@@ -130,6 +130,8 @@ func TestIncrementalIndexExtractsOnlyIncomingOwners(t *testing.T) {
 			level := LogLevelError
 			f := CreateFeaturevisor(FeaturevisorOptions{Datafile: data, LogLevel: &level})
 			defer f.Close()
+			// The index exists for datafile_set details, which a listener reads.
+			f.On(EventNameDatafileSet, func(EventDetails) {})
 			if f.dependencyIndex != nil {
 				t.Fatal("construction indexed selectors")
 			}
@@ -187,6 +189,8 @@ func TestConcurrentWritersRetainColdSlotsAndGraph(t *testing.T) {
 		}
 	}})
 	defer f.Close()
+	// The graph exists for datafile_set details, which a listener reads.
+	f.On(EventNameDatafileSet, func(EventDetails) {})
 	old := f.dataProvider()
 	var wg sync.WaitGroup
 	for n := 0; n < 20; n++ {

@@ -1,52 +1,56 @@
 # Featurevisor Go SDK <!-- omit in toc -->
 
-Use the Featurevisor Go SDK to evaluate flags, variations and variables in Go applications.
+The Featurevisor Go SDK evaluates flags, variations and variables in Go applications, from a datafile it holds in memory.
 
 See the [Go example application](https://github.com/featurevisor/featurevisor-example-go).
 
 ## Table of contents <!-- omit in toc -->
 
-- [Installation](#installation)
-- [Initialization](#initialization)
-  - [Public API](#public-api)
-  - [Evaluation types](#evaluation-types)
+- [Install](#install)
+- [Create an instance](#create-an-instance)
+  - [Concurrency](#concurrency)
 - [Context](#context)
-  - [Setting initial context](#setting-initial-context)
-  - [Setting after initialization](#setting-after-initialization)
-  - [Replacing existing context](#replacing-existing-context)
-  - [Manually passing context](#manually-passing-context)
-- [Check if enabled](#check-if-enabled)
-- [Getting variation](#getting-variation)
-- [Getting variables](#getting-variables)
-  - [Getting feature variables](#getting-feature-variables)
-  - [Type specific methods](#type-specific-methods)
-  - [Getting global variables](#getting-global-variables)
-- [Conditions](#conditions)
-- [Composition](#composition)
-- [Getting evaluations](#getting-evaluations)
-- [Sticky](#sticky)
-  - [Initialize with sticky](#initialize-with-sticky)
-  - [Set sticky afterwards](#set-sticky-afterwards)
-- [Setting datafile](#setting-datafile)
-  - [Merging by default](#merging-by-default)
-  - [Replacing](#replacing)
-  - [Loading datafiles on demand](#loading-datafiles-on-demand)
-  - [Updating datafile](#updating-datafile)
-  - [Interval-based update](#interval-based-update)
-- [Diagnostics](#diagnostics)
-  - [Levels](#levels)
-  - [Handler](#handler)
+- [Check a flag](#check-a-flag)
+- [Get a variation](#get-a-variation)
+- [Get a variable](#get-a-variable)
+  - [Typed methods](#typed-methods)
+  - [Composed variables](#composed-variables)
+- [Default values](#default-values)
+- [Evaluate everything at once](#evaluate-everything-at-once)
+  - [Hand results from server to client](#hand-results-from-server-to-client)
+- [Sticky values](#sticky-values)
+- [Update the datafile](#update-the-datafile)
+  - [Merge or replace](#merge-or-replace)
+  - [Refresh on an interval](#refresh-on-an-interval)
+- [Child instances](#child-instances)
 - [Events](#events)
   - [`datafile_set`](#datafile_set)
   - [`context_set`](#context_set)
   - [`sticky_features_set`](#sticky_features_set)
   - [`sticky_variables_set`](#sticky_variables_set)
   - [`error`](#error)
+- [Diagnostics](#diagnostics)
+  - [Evaluation errors](#evaluation-errors)
 - [Evaluation details](#evaluation-details)
+  - [Evaluation reasons](#evaluation-reasons)
 - [Modules](#modules)
-  - [Defining a module](#defining-a-module)
-  - [Registering modules](#registering-modules)
-- [Child instance](#child-instance)
+  - [Dependency evaluations](#dependency-evaluations)
+  - [Register a module](#register-a-module)
+  - [Read the datafile from a module](#read-the-datafile-from-a-module)
+- [Schemas](#schemas)
+  - [Create a schemas instance](#create-a-schemas-instance)
+  - [Validate a value](#validate-a-value)
+  - [Read the issues](#read-the-issues)
+  - [Get a handle](#get-a-handle)
+  - [Read constraints and choices](#read-constraints-and-choices)
+  - [Read annotations](#read-annotations)
+  - [Follow the values typed so far](#follow-the-values-typed-so-far)
+  - [Choose the messages](#choose-the-messages)
+  - [Check in code](#check-in-code)
+  - [Options from your application](#options-from-your-application)
+  - [Validate on the server](#validate-on-the-server)
+  - [Listen for changes](#listen-for-changes)
+  - [Patterns](#patterns)
 - [Close](#close)
 - [OpenFeature](#openfeature)
 - [CLI usage](#cli-usage)
@@ -62,19 +66,17 @@ See the [Go example application](https://github.com/featurevisor/featurevisor-ex
 
 <!-- FEATUREVISOR_DOCS_BEGIN -->
 
-## Installation
-
-Upgrading an existing application? Follow the [Go migration guide](https://featurevisor.com/docs/migrations/v4/go/).
-
-In your Go application, install the SDK using Go modules:
+## Install
 
 ```bash
 go get github.com/featurevisor/featurevisor-go/v4
 ```
 
-## Initialization
+The SDK supports Go 1.21 and later. Upgrading an existing application? Follow the [Go migration guide](https://featurevisor.com/docs/migrations/v4/go/).
 
-The SDK can be initialized by passing [datafile](https://featurevisor.com/docs/building-datafiles/) content directly:
+## Create an instance
+
+Fetch a [datafile](https://featurevisor.com/docs/building-datafiles/) and create an instance with it:
 
 ```go
 package main
@@ -88,7 +90,7 @@ import (
 )
 
 func main() {
-    datafileURL := "https://cdn.yoursite.com/featurevisor-all.json"
+    datafileURL := "https://cdn.example.com/featurevisor-all.json"
 
     resp, err := http.Get(datafileURL)
     if err != nil {
@@ -114,774 +116,873 @@ func main() {
     })
     defer f.Close()
 
-    fmt.Println(f.IsEnabled("checkout", featurevisor.Context{"userId": "123"}))
+    fmt.Println(f.IsEnabled("checkout", featurevisor.Context{"userId": "user-4"}))
 }
 ```
 
-### Public API
+`Datafile` takes parsed `featurevisor.DatafileContent` or a JSON string. Every option is optional, so an instance can start without a datafile and [receive one later](#update-the-datafile):
 
-The main runtime API is `featurevisor.CreateFeaturevisor()`:
+| Option                              | Sets                             |
+| ----------------------------------- | -------------------------------- |
+| `Datafile`                          | The datafile to evaluate         |
+| `Context`                           | The [instance context](#context) |
+| `StickyFeatures`, `StickyVariables` | [Sticky values](#sticky-values)  |
+| `LogLevel`, `OnDiagnostic`          | [Diagnostics](#diagnostics)      |
+| `Modules`                           | [Modules](#modules)              |
+
+Create one instance and reuse it. On a server that handles many users, give each request a [child instance](#child-instances).
+
+### Concurrency
+
+Evaluations are safe from many goroutines once an instance is set up. Apply changes, such as `SetDatafile`, `SetContext`, `SetStickyFeatures`, `SetStickyVariables`, `AddModule`, `RemoveModule` and `Close`, from one goroutine at a time, never during evaluations. Module, event and diagnostic callbacks synchronize any state of their own.
+
+## Context
+
+Context is a plain map of [attribute](https://featurevisor.com/docs/attributes/) values. The instance keeps a context of its own, and each evaluation can add to it.
+
+Set it when creating the instance:
 
 ```go
 f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{
     Datafile: datafileContent,
-})
-```
-
-Most applications only need `CreateFeaturevisor`, the `Featurevisor` instance type, and `FeaturevisorOptions`. Public extension and observability types include `FeaturevisorModule`, `FeaturevisorDiagnostic`, and the datafile model types.
-
-Concurrent evaluations are safe after an instance is configured. Do not call state-changing methods such as `SetDatafile`, `SetContext`, `SetStickyFeatures`, `SetStickyVariables`, `AddModule`, `RemoveModule`, or `Close` concurrently with evaluations or with each other. Apply those changes from a serialized update path. Module, event, and diagnostic callbacks must synchronize mutable state that they capture.
-
-### Evaluation types
-
-Featurevisor evaluates four kinds of values:
-
-- [**Flag**](#check-if-enabled) (`bool`): whether the feature is enabled or not
-- [**Variation**](#getting-variation) (`string`): the variation of the feature (if any)
-- [**Feature variable**](#getting-feature-variables): a configuration value owned by a feature
-- [**Global variable**](#getting-global-variables): a configuration value evaluated independently of a feature
-
-These evaluations are run against the provided context.
-
-## Context
-
-Contexts are [attribute](https://featurevisor.com/docs/attributes) values you pass to the SDK for evaluating [features](https://featurevisor.com/docs/features) against.
-
-Conditions compare these attributes using the [operators](https://featurevisor.com/docs/operators/), including `empty` and `notEmpty`.
-
-Date comparisons accept portable timestamp strings and `time.Time`. Offsets must stay within 14 hours and both local and UTC years within 0001 to 9999. Fractions are truncated to milliseconds. The zero `time.Time{}` is a valid year 0001 instant, not a missing date. Omit the context entry or use a nil pointer for an unknown date.
-
-They are plain maps:
-
-```go
-context := featurevisor.Context{
-    "userId": "123",
-    "country": "nl",
-    // ...other attributes
-}
-```
-
-### Setting initial context
-
-Set context when you create the instance:
-
-```go
-import (
-    "github.com/featurevisor/featurevisor-go/v4"
-)
-
-f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{
     Context: featurevisor.Context{
-        "deviceId": "123",
-        "country":  "nl",
+        "country": "nl",
     },
 })
 ```
 
-This is useful for values that don't change too frequently and available at the time of application startup.
-
-### Setting after initialization
-
-Add context later:
+Add to it later with `SetContext`, or replace it by passing `true` as the second argument:
 
 ```go
 f.SetContext(featurevisor.Context{
-    "userId": "234",
+    "userId": "user-4",
 })
-```
 
-This will merge the new context with the existing one (if already set).
-
-### Replacing existing context
-
-Replace the context by passing `true` as the second argument:
-
-```go
 f.SetContext(featurevisor.Context{
-    "deviceId": "123",
-    "userId":   "234",
-    "country":  "nl",
-    "browser":  "chrome",
-}, true) // replace existing context
-```
-
-### Manually passing context
-
-Pass context to one evaluation without changing the instance context:
-
-```go
-context := featurevisor.Context{
-    "userId": "123",
+    "userId":  "user-2",
     "country": "nl",
-}
-
-isEnabled := f.IsEnabled("checkout", context)
-variation := f.GetVariation("checkout", context)
-variableValue := f.GetVariable("checkout", "bgColor", context)
-```
-
-When manually passing context, it will merge with existing context set to the SDK instance before evaluating the specific value.
-
-## Check if enabled
-
-Check whether a feature is enabled:
-
-```go
-featureKey := "checkout"
-
-isEnabled := f.IsEnabled(featureKey)
-
-if isEnabled {
-    // do something
-}
-```
-
-Pass additional context to one evaluation:
-
-```go
-isEnabled := f.IsEnabled(featureKey, featurevisor.Context{
-    // ...additional context
-})
-```
-
-## Getting variation
-
-Evaluate a feature's [variations](https://featurevisor.com/docs/features/#variations):
-
-```go
-featureKey := "checkout"
-
-variation := f.GetVariation(featureKey)
-
-if variation != nil && *variation == "treatment" {
-    // do something for treatment variation
-} else {
-    // handle default/control variation
-}
-```
-
-Pass additional context to one evaluation:
-
-```go
-variation := f.GetVariation(featureKey, featurevisor.Context{
-    // ...additional context
-})
-```
-
-## Getting variables
-
-### Getting feature variables
-
-Evaluate a feature's [variables](https://featurevisor.com/docs/features/#variables):
-
-```go
-variableKey := "bgColor"
-
-bgColorValue := f.GetVariable("checkout", variableKey)
-```
-
-Pass additional context to one evaluation:
-
-```go
-bgColorValue := f.GetVariable("checkout", variableKey, featurevisor.Context{
-    // ...additional context
-})
-```
-
-### Type specific methods
-
-Next to generic `GetVariable()` methods, there are also type specific methods available for convenience:
-
-```go
-f.GetVariableBoolean(featureKey, variableKey, context)
-f.GetVariableString(featureKey, variableKey, context)
-f.GetVariableInteger(featureKey, variableKey, context)
-f.GetVariableDouble(featureKey, variableKey, context)
-f.GetVariableArray(featureKey, variableKey, context)
-f.GetVariableObject(featureKey, variableKey, context)
-f.GetVariableJSON(featureKey, variableKey, context)
-```
-
-Type specific methods do not coerce values. `GetVariableInteger()` returns `nil` for the string `"1"`, and `GetVariableBoolean()` returns `nil` for the string `"true"`.
-
-For typed arrays/objects, use `Into` methods with pointer outputs:
-
-```go
-var items []string
-_ = f.GetVariableArrayInto(featureKey, variableKey, context, &items)
-
-var cfg MyConfig
-_ = f.GetVariableObjectInto(featureKey, variableKey, context, &cfg)
-```
-
-`context` and `OverrideOptions` are optional and can be passed before the output pointer.
-
-### Getting global variables
-
-Global variables are independent configuration values. Go uses separate method names because it does not support method overloading:
-
-```go
-supportEmail := f.GetGlobalVariableString("supportEmail", context)
-settings := f.GetGlobalVariableObject("checkoutSettings", context)
-evaluation := f.EvaluateGlobalVariable("supportEmail", context)
-```
-
-The complete family includes `GetGlobalVariable`, the Boolean, string, integer, double, array, object and JSON helpers, `GetGlobalVariableKeys`, and `GetVariableEvaluations`. Overrides and conditions are applied for you. See [Variables](https://featurevisor.com/docs/variables/#global-variables) and [Conditions](https://featurevisor.com/docs/conditions/) for how to define them.
-
-Modules should return the same result for the same input during one evaluation. Pass values that change through context.
-
-To see which overrides changed a value, read `VariableOverridePaths` from `EvaluateGlobalVariable`. The singular override fields describe the final match.
-
-## Conditions
-
-[Conditions](https://featurevisor.com/docs/conditions/) are shared by segments, feature and global variable gates, force entries, traffic rules and variable overrides. Generated v4 datafiles use schema version `"4"`. Arrays imply AND. Groups use `and`, `or` and `not`. NOT negates the AND of its direct children. Empty expressions are false.
-
-Leaves compare context attributes, reference a segment by its literal string key, check a feature's enabled state and optional variation, or compare an evaluated variable. Feature enabled checks default to true. Variable leaves may name a feature owner and use compiled path arrays such as `["items", 0, "enabled"]`. Dots in variable keys remain literal. Attribute and variable comparisons use the same operators.
-
-For example, a compiled root gate can combine all four leaf kinds:
-
-```json
-{
-  "conditions": [
-    {"attribute": "country", "operator": "equals", "value": "nl"},
-    "eligibleAudience",
-    {"feature": "checkout", "variation": "treatment"},
-    {"variable": "policy", "path": ["enabled"], "operator": "equals", "value": true}
-  ]
-}
-```
-
-Continue using the ordinary getters:
-
-```go
-enabled := f.IsEnabled("checkout", featurevisor.Context{"country": "nl"})
-policy := f.GetGlobalVariable("policy")
-```
-
-Feature evaluation checks sticky state, then force, then its root gate and traffic rules. Force bypasses the gate. Global variables check sticky state and their gate before reading sources or applying overrides. A missed root gate reports `conditions_unmet` and `Evaluation.Conditions`. Variation and feature variable evaluations retain their ordinary disabled reasons and fallbacks.
-
-Dependencies share the current evaluation session and a combined depth limit of 256 internal handoffs. Cycles and excessive depth fail the whole evaluation. A later independent call starts a fresh session. Ordinary completed false or null source getter results remain values.
-
-## Composition
-
-[Composed variables](https://featurevisor.com/docs/variables/) read other values through ordinary getters with the effective context, modules and sticky state. The list form creates one fresh outer object with literal property names:
-
-```json
-{
-  "type": "object",
-  "compose": [
-    {"key": "enabled", "feature": "checkout"},
-    {"key": "assignment", "feature": "checkout", "variation": true},
-    {"key": "title", "feature": "checkout", "variable": "title"},
-    {"key": "policy", "variable": "policy"}
-  ]
-}
-```
-
-The string form, `"compose": "policy"`, is an alias of that literal global variable key. It returns the source value directly, including false, zero, empty strings, arrays and null. JSON sources are decoded exactly once, even when the decoded string resembles JSON.
-
-```go
-screen := f.GetGlobalVariable("screen", featurevisor.Context{"country": "nl"})
-details := f.EvaluateGlobalVariable("screen")
-```
-
-Compositions have no `defaultValue` or `useDefaultWhenDisabled`. They may have root `conditions` and `disabledValue`. An unmet gate skips every source and override, returning the disabled value or null. Whole variable sticky state bypasses both assembly and overrides. An explicit caller default is never forwarded to a source getter.
-
-All sources are read before runtime overrides. Overrides use the ordinary mutation interpreter and provenance fields. The reason is `variable_composed`, or `variable_override_rule` when an override matches. Mutation paths copy changed containers without modifying sources, sibling properties or sticky values.
-
-Treat returned objects and arrays as read only. Composition properties and aliases retain ordinary getter ownership. Descendants may be shared. Only the map composition's outer object is guaranteed to be fresh. Source getter failures retain ordinary fallbacks, while dependency cycles and depth failures invalidate the whole composition.
-
-## Getting evaluations
-
-Evaluate all features available in the instance:
-
-```go
-allEvaluations := f.GetFeatureEvaluations(featurevisor.Context{}, nil, featurevisor.OverrideOptions{})
-
-fmt.Printf("%+v\n", allEvaluations)
-// {
-//   checkout: {
-//     enabled: true,
-//     variation: "control",
-//     variables: {
-//       myVariableKey: "myVariableValue",
-//     },
-//   },
-//
-//   anotherFeature: {
-//     enabled: true,
-//     variation: "treatment",
-//   }
-// }
-```
-
-This is handy especially when you want to pass all evaluations from a backend application to the frontend.
-
-## Sticky
-
-Set sticky values to take precedence over feature evaluation against the [datafile](https://featurevisor.com/docs/building-datafiles/):
-
-Sticky values belong to an SDK or child instance. Evaluation options do not accept sticky overrides. Child sticky maps replace parent sticky state rather than inheriting it.
-
-Treat supplied sticky maps and their nested values as read only after handoff. Use the instance or child sticky setters to change them. Mutating a supplied map in place is not supported.
-
-### Initialize with sticky
-
-```go
-import (
-    "github.com/featurevisor/featurevisor-go/v4"
-)
-
-f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{
-    StickyFeatures: &featurevisor.StickyFeatures{
-        "checkout": {
-            Enabled: true,
-            // optional
-            Variation: func() *featurevisor.VariationValue {
-                v := featurevisor.VariationValue("treatment")
-                return &v
-            }(),
-            Variables: map[string]interface{}{
-                "myVariableKey": "myVariableValue",
-            },
-        },
-        "anotherFeatureKey": {
-            Enabled: false,
-        },
-    },
-})
-```
-
-Once initialized with sticky features, the SDK will look for values there first before evaluating the targeting conditions and going through the bucketing process.
-
-### Set sticky afterwards
-
-Set sticky features after initialization:
-
-```go
-f.SetStickyFeatures(featurevisor.StickyFeatures{
-    "checkout": {
-        Enabled: true,
-        Variation: func() *featurevisor.VariationValue {
-            v := featurevisor.VariationValue("treatment")
-            return &v
-        }(),
-        Variables: map[string]interface{}{
-            "myVariableKey": "myVariableValue",
-        },
-    },
-    "anotherFeatureKey": {
-        Enabled: false,
-    },
-}, true) // replace existing sticky features (false by default)
-
-f.SetStickyVariables(featurevisor.StickyVariables{
-    "supportEmail": "sticky@example.com",
 }, true)
 ```
 
-## Setting datafile
-
-You may also initialize the SDK without passing `datafile`, and set it later on:
+Context passed to an evaluation is merged over the instance context for that call only:
 
 ```go
-f.SetDatafile(datafileContent)
+context := featurevisor.Context{
+    "userId":  "user-4",
+    "country": "nl",
+}
+
+f.IsEnabled("checkout", context)
 ```
 
-`SetDatafile` accepts either parsed `featurevisor.DatafileContent` or a raw JSON string.
+`GetContext(nil)` returns the instance context, and `GetContext(featurevisor.Context{"country": "de"})` shows it merged with extra values without storing them.
 
-Schema version `"2"` selectors are normalized eagerly before merging. V4 entities are normalized lazily on first read. Informational schema metadata is retained. Partial updates invalidate only incoming entities, while replacement clears normalized caches. Caller definitions are never changed. Keep supplied datafiles read only after handoff.
+Dates compare as portable timestamp strings or `time.Time`. Offsets stay within 14 hours, years within 0001 and 9999, and fractions are truncated to milliseconds. The zero `time.Time{}` is a valid instant in the year 0001, not a missing date, so leave an unknown date out or use a nil pointer.
 
-It returns `true` when the datafile is accepted, including unchanged content, and `false` when the input is rejected or the instance is closed. Rejected input leaves the last accepted datafile in place and reports the existing diagnostic and error event, without a `datafile_set` event. Calls after closing do nothing. Accepted calls still emit `datafile_set`, even when nothing changed. The return value reports acceptance, not whether any features changed.
+## Check a flag
+
+`IsEnabled` reads a [flag](https://featurevisor.com/docs/flags/). Dutch users have the new `checkout`:
+
+```go
+context := featurevisor.Context{
+    "userId":  "user-4",
+    "country": "nl",
+}
+
+if f.IsEnabled("checkout", context) {
+    // show the new checkout
+}
+```
+
+## Get a variation
+
+`GetVariation` returns the [variation](https://featurevisor.com/docs/variations/) of a feature, or `nil` if the feature is disabled or has none:
+
+```go
+variation := f.GetVariation("pricing", context)
+
+if variation != nil && *variation == "treatment" {
+    // show the new pricing
+}
+```
+
+For `user-4` it returns `"control"`, and for `user-2` it returns `"treatment"`.
+
+## Get a variable
+
+`GetVariable` reads a [feature variable](https://featurevisor.com/docs/variables/#feature-variables) with a feature key and a variable key. For `user-4`, the `netherlands` rule sets the buy button's label to `"Nu kopen"`:
+
+```go
+label := f.GetVariable("buyButton", "label", context)
+```
+
+`GetGlobalVariable` reads a [global variable](https://featurevisor.com/docs/variables/#global-variables) instead, since Go has no overloading. `supportEmail` returns `"support-nl@example.com"` for `user-4`:
+
+```go
+email := f.GetGlobalVariable("supportEmail", context)
+```
+
+Treat returned maps and slices as read only. The SDK can share them with its datafile rather than copy them on every evaluation, so copy a value before changing it, and never change a datafile after passing it to the instance.
+
+### Typed methods
+
+Each typed method returns `nil` when the value has a different type, and never converts it. `GetVariableInteger` returns `nil` for the string `"1"`, and `GetVariableBoolean` returns `nil` for `"true"`.
+
+| Method               | Returns                  |
+| -------------------- | ------------------------ |
+| `GetVariableBoolean` | `*bool`                  |
+| `GetVariableString`  | `*string`                |
+| `GetVariableInteger` | `*int`                   |
+| `GetVariableDouble`  | `*float64`               |
+| `GetVariableArray`   | `[]string`               |
+| `GetVariableObject`  | `map[string]interface{}` |
+| `GetVariableJSON`    | `interface{}`            |
+
+Each has a global form, such as `GetGlobalVariableString`. For a typed array or object, give the `Into` methods a pointer:
+
+```go
+type CheckoutSettings struct {
+    Currency       string   `json:"currency"`
+    PaymentMethods []string `json:"paymentMethods"`
+}
+
+var settings CheckoutSettings
+err := f.GetGlobalVariableObjectInto("checkoutSettings", context, &settings)
+// {Currency: "EUR", PaymentMethods: [card]}
+```
+
+`GetVariableArrayInto` and `GetVariableObjectInto` do the same for feature variables. A context and `OverrideOptions` can come before the pointer.
+
+### Composed variables
+
+Read a [composed global variable](https://featurevisor.com/docs/variables/#compose-values) like any other global variable. For a string `compose` alias, choose the getter for the source's type, such as `GetGlobalVariableString` for an alias of `supportEmail`. It returns what the source's own getter returns, including decoded JSON and `nil`, with no wrapper or copy.
+
+A composition is evaluated in this order:
+
+1. A sticky value for the whole variable, which skips everything after it.
+2. Root `conditions`. When they miss, no source is read and no override runs. The result is `disabledValue` when supplied, otherwise `nil`, with reason `conditions_unmet`.
+3. The sources, with their own sticky values, the context and modules taking part as usual.
+4. The [overrides](https://featurevisor.com/docs/variables/#override-composed-values), which run as they do for any global variable.
+
+Compositions have no `defaultValue` or `useDefaultWhenDisabled`. With no override match, the reason is `variable_composed`, and a match reports `variable_override_rule`, with `VariableOverridePaths` listing every override that changed the value. Only the outer map of a composition is fresh, so treat what it holds as read only.
+
+## Default values
+
+Pass `DefaultVariationValue` or `DefaultVariableValue` in `OverrideOptions` for when an evaluation produces no value, such as a feature missing from the datafile:
+
+```go
+label := f.GetVariable("buyButton", "label", context, featurevisor.OverrideOptions{
+    DefaultVariableValue:    "Buy",
+    DefaultVariableValueSet: true,
+})
+```
+
+`DefaultVariableValueSet` says a default is given, so `""`, `0`, `false` and `nil` are all valid defaults. `DefaultVariationValue` is a pointer, so any non nil value counts.
+
+## Evaluate everything at once
+
+`GetFeatureEvaluations` evaluates every loaded feature, or only the keys you pass:
+
+```go
+evaluations := f.GetFeatureEvaluations(context, []string{
+    "checkout",
+    "pricing",
+    "buyButton",
+}, featurevisor.OverrideOptions{})
+// checkout:  {Enabled: true}
+// pricing:   {Enabled: true, Variation: "control"}
+// buyButton: {Enabled: true, Variation: "treatment", Variables: {label: "Nu kopen"}}
+```
+
+`GetVariableEvaluations` does the same for global variables:
+
+```go
+variables := f.GetVariableEvaluations(context, []string{
+    "supportEmail",
+    "checkoutSettings",
+}, featurevisor.OverrideOptions{})
+```
+
+Pass `nil` as the keys to evaluate them all. To see what is loaded without evaluating anything:
+
+- `GetFeatureKeys()` lists every feature in the datafile, enabled or not.
+- `GetGlobalVariableKeys()` lists global variables, and `GetVariableKeys("buyButton")` lists that feature's variables.
+- `HasVariations("pricing")` is `true` when a feature has variations, and `false` for an unknown feature.
+
+### Hand results from server to client
+
+Both results have the shape [sticky values](#sticky-values) take. A server can evaluate once per request and pass the results to its client, so the first render matches what the server saw. The JavaScript SDK's [sticky values](https://featurevisor.com/docs/sdks/javascript/#hand-results-from-server-to-client) read them in a browser.
+
+## Sticky values
+
+Sticky values take precedence over the datafile. Use them to keep a user's result fixed, to answer before a datafile has loaded, or in unit tests:
+
+```go
+treatment := featurevisor.VariationValue("treatment")
+
+f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{
+    StickyFeatures: &featurevisor.StickyFeatures{
+        "checkout": {Enabled: true},
+        "pricing":  {Enabled: true, Variation: &treatment},
+    },
+    StickyVariables: &featurevisor.StickyVariables{
+        "supportEmail": "support@example.com",
+    },
+})
+```
+
+A sticky feature can also set `Variables`. Change sticky values later with `SetStickyFeatures` and `SetStickyVariables`. Both merge by default, and replace the whole map when the second argument is `true`:
+
+```go
+f.SetStickyFeatures(featurevisor.StickyFeatures{
+    "checkout": {Enabled: false},
+}, true)
+```
+
+Treat sticky maps as read only once given to an instance, and change them only through these methods.
+
+## Update the datafile
+
+`SetDatafile` gives the instance a newer datafile, parsed or as a JSON string:
 
 ```go
 accepted := f.SetDatafile(datafileContent)
 ```
 
-### Merging by default
+It returns `true` when the datafile is accepted, even if nothing changed, and `false` when it is rejected or the instance is closed. A rejected datafile leaves the previous one in place and is reported through [diagnostics](#diagnostics).
 
-By default, `SetDatafile(datafile)` merges the incoming datafile with the SDK instance's existing datafile:
+### Merge or replace
 
-- incoming `Features`, `Segments`, and global `Variables` override matching keys
-- existing `Features`, `Segments`, and global `Variables` that are missing from the incoming datafile are kept
-- `Revision`, `SchemaVersion`, and `FeaturevisorVersion` are taken from the incoming datafile
+By default, the new datafile is merged into the current one:
 
-Call `SetDatafile` with different datafiles to merge their features, segments, and global variables.
+- Its features, segments and global variables replace those with the same keys.
+- Definitions it does not contain are kept.
+- Its `Revision`, `SchemaVersion` and `FeaturevisorVersion` are taken.
 
-### Replacing
-
-Pass `true` as the second argument to replace the stored datafile entirely:
+Pass `true` to replace the current datafile entirely. Do this when refreshing a complete datafile, so definitions removed from it do not linger:
 
 ```go
-f.SetDatafile(datafileContent, true) // replace existing datafile
+f.SetDatafile(datafileContent, true)
 ```
 
-### Loading datafiles on demand
+Merging is what lets one instance hold datafiles for several [targets](https://featurevisor.com/docs/targets/), loaded as each part of the application needs them. See [Loading datafiles on demand](https://featurevisor.com/docs/use-cases/on-demand-datafiles/).
 
-Merge datafiles for different [targets](https://featurevisor.com/docs/targets/) into the same instance. Here, the two datafile values have already been loaded and validated by your application from the same published release:
+### Refresh on an interval
 
-```go
-f.SetDatafile(productsDatafile)
-f.SetDatafile(checkoutDatafile)
-```
-
-Use immutable release URLs, check HTTP responses and keep shared dependencies consistent. See [Loading datafiles on demand](https://featurevisor.com/docs/use-cases/on-demand-datafiles/) for the complete loading and refresh flow.
-
-### Updating datafile
-
-Each accepted datafile update emits a [`datafile_set`](#datafile-set) event. Subscribe to react to updates.
-
-The triggers for setting the datafile again can be:
-
-- periodic updates based on an interval (like every 5 minutes), or
-- reacting to:
-  - a specific event in your application (like a user action), or
-  - an event served via websocket or server-sent events (SSE)
-
-### Interval-based update
-
-Replace the complete datafile on each refresh so definitions removed upstream are removed from the SDK too. Use merging only when loading partial datafiles intentionally.
+Fetch the datafile again every few minutes, from one goroutine:
 
 ```go
-import (
-    "time"
-    "io"
-    "net/http"
-
-    "github.com/featurevisor/featurevisor-go/v4"
-)
-
-func updateDatafile(f *featurevisor.Featurevisor, datafileURL string) {
+func refreshDatafile(f *featurevisor.Featurevisor, datafileURL string, stop <-chan struct{}) {
+    client := &http.Client{Timeout: 10 * time.Second}
     ticker := time.NewTicker(5 * time.Minute)
     defer ticker.Stop()
 
-    for range ticker.C {
-        resp, err := http.Get(datafileURL)
-        if err != nil {
-            continue
-        }
-        datafileBytes, err := io.ReadAll(resp.Body)
-        resp.Body.Close()
-        if err != nil || resp.StatusCode != http.StatusOK {
-            continue
-        }
+    for {
+        select {
+        case <-stop:
+            return
+        case <-ticker.C:
+            resp, err := client.Get(datafileURL)
+            if err != nil {
+                continue
+            }
+            datafileBytes, err := io.ReadAll(resp.Body)
+            resp.Body.Close()
+            if err != nil || resp.StatusCode != http.StatusOK {
+                continue
+            }
 
-        var datafileContent featurevisor.DatafileContent
-        if err := datafileContent.FromJSON(string(datafileBytes)); err != nil {
-            continue
+            f.SetDatafile(string(datafileBytes), true)
         }
-
-        f.SetDatafile(datafileContent, true) // replace
     }
 }
-
-// Start the update goroutine
-go updateDatafile(f, datafileURL)
 ```
 
-## Diagnostics
+A failed fetch keeps the previous datafile. `SetDatafile` does not panic for an invalid datafile, it reports it through diagnostics. Close `stop` when you stop, since `Close()` does not stop your goroutines. Each accepted update emits [`datafile_set`](#datafile-set).
 
-By default, Featurevisor reports diagnostics to the console for `info` level and above with a `[Featurevisor]` prefix.
+## Child instances
 
-### Levels
-
-Available diagnostic levels are `fatal`, `error`, `warn`, `info`, and `debug`.
-
-Set the level during initialization or update it afterwards:
+A server handles many users at once, so give each request a child with its own context:
 
 ```go
-logLevel := featurevisor.LogLevelDebug
-f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{
-    LogLevel: &logLevel,
+child := f.Spawn(featurevisor.Context{
+    "userId":  "user-4",
+    "country": "nl",
 })
 
-f.SetLogLevel(featurevisor.LogLevelInfo)
+child.IsEnabled("checkout")
 ```
 
-### Handler
-
-Use `OnDiagnostic` to send structured diagnostics to your observability system:
-
-```go
-f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{
-    LogLevel: &logLevel,
-    OnDiagnostic: func(diagnostic featurevisor.FeaturevisorDiagnostic) {
-        fmt.Println(diagnostic.Level, diagnostic.Code, diagnostic.Message)
-    },
-})
-```
-
-Modules can also subscribe to diagnostics or report their own from `Setup` via the provided module API.
-
-Every diagnostic has `Level`, `Code`, `Message`, and an object-shaped `Details` map. Optional `Module`, `ModuleName`, and `OriginalError` fields describe provenance. Evaluation metadata belongs in `Details`.
-
-Malformed stringified selectors report `conditions_parse_error` at error level once per selector per incoming entity load. Details contain exactly `conditions` with the original string, `entityType` and `entityKey`. Schema 2 diagnostics run after accepted datafile storage. V4 diagnostics run after caching the first entity read. Handlers may safely read the accepted revision again. A malformed selector fails locally, even through NOT or segment references, without rejecting the datafile or disabling unrelated entities.
-
-Diagnostic handlers are isolated from SDK behaviour. A panic in a handler does not stop other handlers or evaluations.
+- The child copies the parent's context keys when it is spawned, and its own values win. Keys the parent adds later still reach it.
+- Sticky values are not inherited. Pass `featurevisor.SpawnOptions{StickyFeatures: ...}` after the context when the child needs some.
+- A child has the parent's evaluation methods, plus `GetContext`, `SetContext`, `SetStickyFeatures`, `SetStickyVariables`, `On` and `Close`.
+- `Close()` removes the child's listeners, including the ones it registered on its parent.
 
 ## Events
 
-Subscribe to SDK events to respond to context, sticky state and datafile changes.
-
-Subscribe to instance lifecycle events:
+`On` subscribes to an event and returns a function that unsubscribes.
 
 ### `datafile_set`
 
+Emitted for every accepted datafile:
+
 ```go
 unsubscribe := f.On(featurevisor.EventNameDatafileSet, func(details featurevisor.EventDetails) {
-    revision := details["revision"]               // new revision
+    revision := details["revision"]
     previousRevision := details["previousRevision"]
-    revisionChanged := details["revisionChanged"] // true if revision has changed
-
-    // list of feature keys that have new updates,
-    // and you should re-evaluate them
+    revisionChanged := details["revisionChanged"]
+    replaced := details["replaced"]
     features := details["features"]
     variables := details["variables"]
+    segments := details["segments"]
 
-    // handle here
+    // evaluate the listed features and variables again
 })
 
-// stop listening to the event
 unsubscribe()
 ```
 
-The `features` and `variables` arrays include direct changes and transitive dependencies through conditions, segments and composition sources, including additions and removals.
+`replaced` says whether the datafile replaced the previous one or merged into it. `features` and `variables` list the keys whose results may have changed: those added, updated or removed, and those that depend on them through conditions, segments and composition sources, however indirectly. Evaluate those again and you have everything that changed.
 
-- added, or
-- updated, or
-- removed
-
-compared to the previous datafile content that existed in the SDK instance.
+`segments` lists the segments whose definitions were added, changed or, on a replace, removed. If a new datafile has the `netherlands` segment take Belgium too, `segments` is `[]string{"netherlands"}`, and `features` and `variables` include `checkout` and `supportEmail`, whose conditions read it. The first datafile lists every feature, global variable and segment. `sections` lists the changed entries of each [datafile section](#read-the-datafile-from-a-module), such as `schemas`.
 
 ### `context_set`
 
-```go
-unsubscribe := f.On(featurevisor.EventNameContextSet, func(details featurevisor.EventDetails) {
-    replaced := details["replaced"] // true if context was replaced
-    context := details["context"]   // the new context
+Emitted by `SetContext`:
 
-    fmt.Println("Context set")
+```go
+f.On(featurevisor.EventNameContextSet, func(details featurevisor.EventDetails) {
+    context := details["context"] // the new instance context
+    keys := details["keys"]       // the top level keys whose values changed
 })
 ```
 
-### `sticky_features_set`
+`keys` compares values, so a key set again to the value it already holds is not listed. Starting from the instance context `{"userId": "user-4", "country": "nl"}`:
 
 ```go
-unsubscribe := f.On(featurevisor.EventNameStickyFeaturesSet, func(details featurevisor.EventDetails) {
-    replaced := details["replaced"] // true if sticky features got replaced
-    features := details["features"] // list of all affected feature keys
+f.SetContext(featurevisor.Context{
+    "country": "de",
+})
+// keys: []string{"country"}
 
-    fmt.Println("Sticky features set")
+f.SetContext(featurevisor.Context{
+    "country": "de",
+    "plan":    "paid",
+})
+// keys: []string{"plan"}
+
+f.SetContext(featurevisor.Context{
+    "userId":  "user-4",
+    "country": "de",
+}, true)
+// keys: []string{"plan"}
+```
+
+A replace also lists the keys it removed, as `plan` above. Maps and slices compare item by item, and numbers by value, so `30` and `30.0` are the same, but a map or slice given again as the same one counts as changed, since it may have been changed in place.
+
+### `sticky_features_set`
+
+Emitted by `SetStickyFeatures`, with `features`, every feature that had a sticky value before the call or has one after it, and `replaced`:
+
+```go
+f.On(featurevisor.EventNameStickyFeaturesSet, func(details featurevisor.EventDetails) {
+    features := details["features"]
 })
 ```
 
 ### `sticky_variables_set`
 
+Emitted by `SetStickyVariables`, with `variables` and `replaced`:
+
 ```go
-unsubscribe := f.On(featurevisor.EventNameStickyVariablesSet, func(details featurevisor.EventDetails) {
+f.On(featurevisor.EventNameStickyVariablesSet, func(details featurevisor.EventDetails) {
     variables := details["variables"]
-    replaced := details["replaced"]
-    fmt.Println(variables, replaced)
 })
 ```
 
 ### `error`
 
+Emitted for every diagnostic at `error`:
+
 ```go
-unsubscribe := f.On(featurevisor.EventNameError, func(details featurevisor.EventDetails) {
+f.On(featurevisor.EventNameError, func(details featurevisor.EventDetails) {
     diagnostic := details["diagnostic"]
-    fmt.Println(diagnostic)
 })
 ```
 
-The `error` event is emitted for diagnostics whose level is `error`.
+## Diagnostics
+
+The SDK reports what happens during evaluation as diagnostics, at one of five levels: `fatal`, `error`, `warn`, `info` and `debug`. By default, those at `info` and above go to the console with a `[Featurevisor]` prefix.
+
+`debug` shows how each value was evaluated, which helps when a result surprises you. Set the level when creating the instance, or later:
+
+```go
+logLevel := featurevisor.LogLevelDebug
+
+f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{
+    LogLevel: &logLevel,
+})
+
+f.SetLogLevel(featurevisor.LogLevelWarn)
+```
+
+To send diagnostics somewhere other than the console, pass a handler:
+
+```go
+f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{
+    OnDiagnostic: func(diagnostic featurevisor.FeaturevisorDiagnostic) {
+        // send diagnostic.Level, Code, Message and Details to your observability system
+    },
+})
+```
+
+Every diagnostic has `Level`, `Code`, `Message` and a `Details` map. Values about an evaluation, such as `featureKey`, `variableKey`, `reason` and `evaluation`, are in `Details`. `Module`, `ModuleName` and `OriginalError` say where an error came from, when known. A handler that panics stops neither other handlers nor evaluations.
+
+### Evaluation errors
+
+`conditions_parse_error` is an `error` diagnostic for malformed stringified conditions. It fires once per selector per datafile load, on first read for v4 datafiles and during `SetDatafile` for v3 datafiles. Its `Details` contain `conditions` with the raw string, `entityType` and `entityKey`.
+
+The whole malformed selector evaluates to `false`, even under `not`, while other entities keep working and `SetDatafile` returns `true` for an otherwise valid datafile. A malformed root gate is unmet and reports `conditions_unmet`.
+
+Dependency cycles, and chains of more than 256 dependencies, fail the whole evaluation with reason `error`. SDK evaluation errors return the ordinary false or nil result, and other entities keep working.
 
 ## Evaluation details
 
-Inspect how variations and variables are evaluated against a context:
+The `Evaluate` methods return how a value was reached, not only the value:
 
 ```go
-// flag
-evaluation := f.EvaluateFlag(featureKey, context)
-
-// variation
-evaluation := f.EvaluateVariation(featureKey, context)
-
-// variable
-evaluation := f.EvaluateVariable(featureKey, variableKey, context)
+f.EvaluateFlag("checkout", context)
+f.EvaluateVariation("pricing", context)
+f.EvaluateVariable("buyButton", "label", context)
+f.EvaluateGlobalVariable("supportEmail", context)
 ```
 
-The returned object will always contain the following properties:
+For `user-4`, `EvaluateFlag` returns an `Evaluation` with these fields set:
 
-- `Type`: flag, variation or variable
-- `FeatureKey`: the feature key when the evaluation has a feature owner
-- `Reason`: the reason how the value was evaluated
+| Field         | Value               |
+| ------------- | ------------------- |
+| `Type`        | `"flag"`            |
+| `FeatureKey`  | `"checkout"`        |
+| `Reason`      | `"rule"`            |
+| `BucketKey`   | `"user-4.checkout"` |
+| `BucketValue` | `89312`             |
+| `RuleKey`     | `"netherlands"`     |
+| `Enabled`     | `true`              |
 
-And optionally these properties depending on whether you are evaluating a feature variation or a variable:
+Every evaluation has a `Type` and a `Reason`. The others are set only when they apply, and nil otherwise:
 
-- `BucketValue`: the bucket value between 0 and 100,000
-- `RuleKey`: the rule key
-- `Error`: the error object
-- `Enabled`: if feature itself is enabled or not
-- `Variation`: the variation object
-- `VariationValue`: the variation value
-- `VariableKey`: the variable key
-- `VariableValue`: the variable value
-- `VariableSchema`: the variable schema
-- `VariableOverrideIndex`: index of matched variable override when applicable
-- `Conditions`: normalized root conditions when the gate is unmet
-- `GlobalVariable`: the global variable definition when applicable
-- `StickyFeature`: the sticky feature result when applicable
-- `VariableOverrideKey`: key of the final matched variable override
-- `VariableOverridePath`: path of the final matched variable override
-- `VariableOverridePaths`: all matched accumulated override paths in execution order
+- `FeatureKey`, an empty string for global variables
+- `BucketKey` and `BucketValue`, from 0 to 100,000, and the `RuleKey` that matched
+- `Enabled`, `Variation` and `VariationValue`
+- `VariableKey`, `VariableValue`, `VariableSchema` and `GlobalVariable`
+- `VariableOverrideKey` and `VariableOverrideIndex` when a keyed override matched, and `VariableOverridePath` for a nested one
+- `VariableOverridePaths`, every override path matched in order, for [accumulating overrides](https://featurevisor.com/docs/mutations/#accumulate-overrides). The singular fields describe the last match
+- `Conditions` when a [root gate](https://featurevisor.com/docs/conditions/) stopped the evaluation, and `Force` with `ForceIndex` when a force entry decided it
+- `StickyFeature` when a sticky value supplied the result
+- `Error` when evaluation failed
+
+### Evaluation reasons
+
+[Test specs](https://featurevisor.com/docs/testing/) can assert them.
+
+| Reason                        | Meaning                                                                          |
+| ----------------------------- | -------------------------------------------------------------------------------- |
+| `feature_not_found`           | The feature is not in the datafile                                               |
+| `disabled`                    | The feature is disabled                                                          |
+| `no_variations`               | A variation was requested from a feature without variations                      |
+| `variation_disabled`          | A disabled feature returned its `disabledVariationValue`                         |
+| `variable_not_found`          | The feature variable or global variable is not in the datafile                   |
+| `variable_default`            | The variable returned its default value                                          |
+| `variable_composed`           | A global variable read its composition sources with no override match            |
+| `variable_disabled`           | A disabled feature returned the variable's disabled value                        |
+| `variable_override_variation` | A feature variable override matched inside a variation                           |
+| `variable_override_rule`      | A feature variable override or global variable override matched                  |
+| `conditions_unmet`            | Root conditions did not match. See `Conditions`                                  |
+| `no_match`                    | No rule, allocation or variation matched, or the bucket fell outside the rollout |
+| `forced`                      | A `force` entry supplied the result                                              |
+| `sticky`                      | A sticky value supplied the result                                               |
+| `rule`                        | A matching rule supplied the result                                              |
+| `allocated`                   | Bucketing allocated the result                                                   |
+| `error`                       | Evaluation failed. See `Error`                                                   |
 
 ## Modules
 
-The before evaluation and after evaluation phases each use the module membership at the start of that phase. Where an evaluation uses bucketing, the bucket key and bucket value phases each use their own starting membership. Adding or removing a module during a phase does not change the iteration already in progress. The next phase uses the membership then installed. A module added before the after phase can receive after callbacks for evaluations already in progress, even if it did not receive their before callbacks. A module removed before the after phase receives no after callback.
-
-Modules allow you to intercept the evaluation process and customize it further as per your needs.
-
-For every feature or global variable evaluation, all `BeforeEvaluation` callbacks run in registration order before evaluation, followed by all `AfterEvaluation` callbacks in registration order. Condition and composition dependency getters use the same pipeline. An accumulated override program is one evaluation, so callbacks wrap the complete program rather than individual operations.
-
-`EvaluateOptions.DependencyOf` and `DependencyPurpose` are absent for an application call. Internal reads identify the immediate requester through `Type`, optional `FeatureKey` and optional `VariableKey`. Purpose is `condition` for gating reads and `composition` for consumed values. Tracking modules can skip condition reads while retaining composition exposures. Conditions preserve their written order and short circuit, so put cheap comparisons first when appropriate.
-
-Equivalent dependency reads are memoized within one public call, separating purpose, requester, effective context and current SDK state. Condition snapshots are owned. Composition values keep ordinary getter ownership. Callback options do not retain private sessions. Independent public calls from callbacks start fresh sessions.
-
-### Defining a module
-
-A module is a simple struct with a recommended unique `Name` and optional functions:
-
-If `Setup` panics, the module is not registered. Featurevisor removes subscriptions created during setup, reports `module_setup_error`, and calls `Close` when present.
+A module hooks into evaluation. It can change the context before an evaluation, change the result after it, or decide how users are bucketed. Every part is optional:
 
 ```go
-import (
-    "github.com/featurevisor/featurevisor-go/v4"
-)
+auditModule := &featurevisor.FeaturevisorModule{
+    Name: "audit",
 
-myCustomModule := &featurevisor.FeaturevisorModule{
-    // recommended for diagnostics and removal
-    Name: "my-custom-module",
-
-    // rest of the properties below are all optional per module
     Setup: func(api featurevisor.FeaturevisorModuleApi) {
         api.ReportDiagnostic(featurevisor.FeaturevisorModuleReportedDiagnostic{
             Level:   featurevisor.LogLevelInfo,
             Code:    "module_ready",
-            Message: "Module is ready",
+            Message: "Ready for revision " + api.GetRevision(),
         })
     },
 
-    // before a feature or global variable evaluation
     BeforeEvaluation: func(options featurevisor.EvaluateOptions) featurevisor.EvaluateOptions {
-        // update context before evaluation
-        if options.Context == nil {
-            options.Context = featurevisor.Context{}
+        // Type, FeatureKey, VariableKey and Context
+        context := featurevisor.Context{}
+        for key, value := range options.Context {
+            context[key] = value
         }
-        options.Context["someAdditionalAttribute"] = "value"
+        context["plan"] = "paid"
+        options.Context = context
         return options
     },
 
-    // after a feature or global variable evaluation
     AfterEvaluation: func(evaluation featurevisor.Evaluation, options featurevisor.EvaluateOptions) featurevisor.Evaluation {
         if evaluation.Reason == "error" {
-            // log error
-            return evaluation
+            // log the error
         }
         return evaluation
     },
 
-    // configure bucket key
     BucketKey: func(options featurevisor.ConfigureBucketKeyOptions) featurevisor.BucketKey {
-        // return custom bucket key
         return options.BucketKey
     },
 
-    // configure bucket value (between 0 and 100,000)
     BucketValue: func(options featurevisor.ConfigureBucketValueOptions) featurevisor.BucketValue {
-        // return custom bucket value
+        // between 0 and 100,000
         return options.BucketValue
     },
 
     Close: func() {
-        // clean up module resources
+        // clean up when the instance closes
     },
 }
 ```
 
-### Registering modules
+`BeforeEvaluation` and `AfterEvaluation` run for flags, variations and both kinds of variable, every module in registration order. A variable evaluation without a `FeatureKey` is a global one.
 
-Register modules when you create the instance:
+`BeforeEvaluation` also runs when a [schema](#schemas) validates, with `Type` `schema` and the schema's `Key` instead of a `FeatureKey`, so context it adds reaches the schema's conditions too. `AfterEvaluation` does not run then, since a validation's result is not an evaluation. Check `Type` before reading the keys.
+
+The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
+
+If `Setup` panics, the module is not registered. The SDK removes the diagnostic subscriptions it made, reports `module_setup_error`, and calls its `Close` if it has one.
+
+### Dependency evaluations
+
+[Conditions](https://featurevisor.com/docs/conditions/) and [composition members](https://featurevisor.com/docs/variables/#compose-values) are evaluated through modules too. Their options include `DependencyOf`, naming the requesting evaluation by `Type`, `FeatureKey` and `VariableKey`. `DependencyPurpose` is `condition` for an eligibility check and `composition` for a consumed member value. Direct calls have neither.
+
+When tracking consumed evaluations, skip eligibility checks, not every read with `DependencyOf`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs and purpose are memoized, so callbacks can run fewer times than there are reads. Return the same result for the same input during one evaluation, and pass values that change through the context.
+
+### Register a module
+
+Pass modules when creating the instance, or add them later:
+
+```go
+f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{
+    Modules: []*featurevisor.FeaturevisorModule{auditModule},
+})
+
+remove := f.AddModule(trackingModule)
+
+// later
+remove()
+f.RemoveModule("audit")
+```
+
+### Read the datafile from a module
+
+A package, such as [schemas](#schemas), reads the datafile through the API `Setup` receives:
+
+- `GetEntry(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`. Treat it as read only. `GetEntryKeys(section)` lists a section's keys.
+- `MatchConditions(conditions, context, options)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `MatchConditionsOptions.Readers` answer leaves only the package knows, such as `input`.
+- `Evaluate(PackageEvaluationRequest{Type, Key, Context}, body)` evaluates the package's own entry as a getter evaluates a flag. Every module's `BeforeEvaluation` runs first, with `Type` and `Key` naming the entry, and the conditions `body` answers with `scope.MatchConditions(conditions, readers)` read the context the modules leave, in one dependency session.
+
+Feature and variable leaves reach modules as dependencies, with `DependencyOf` naming the package's entry. A module with no evaluation callbacks, such as a package's, costs evaluations nothing.
+
+## Schemas
+
+Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/#validate-application-data) your datafiles deliver, with the instance you already have, and the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript.
+
+Schemas are experimental, so their API may change in a minor release, as in JavaScript.
+
+### Create a schemas instance
+
+The package is a separate Go module, supporting Go 1.21 like the SDK:
+
+```bash
+go get github.com/featurevisor/featurevisor-go/schemas/v4
+```
+
+Create it from the SDK instance. Call it `s`, as the SDK instance is `f`:
 
 ```go
 import (
-    "github.com/featurevisor/featurevisor-go/v4"
+    featurevisor "github.com/featurevisor/featurevisor-go/v4"
+    "github.com/featurevisor/featurevisor-go/schemas/v4"
 )
 
-f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{
-    Modules: []*featurevisor.FeaturevisorModule{
-        myCustomModule,
+s := schemas.New(f)
+```
+
+It holds no copy of the schemas. Every call reads the datafile `f` has now, so a [new datafile](#update-the-datafile) applies at the next validation. Compiled schemas are kept until a datafile changes them, and handles are safe to use from many goroutines.
+
+### Validate a value
+
+```go
+value := map[string]any{
+    "email":       "user-1@example.com",
+    "displayName": "A",
+    "country":     "nl",
+}
+
+result := s.Validate("signUp", value)
+
+if !result.Valid() {
+    // show result.Issues beside the form's fields
+}
+```
+
+- `s.Validate(key, value)` returns a `schemas.Result` with the value itself and its `Issues`. It never coerces, fills defaults or strips keys.
+- `s.IsValid(key, value)` returns a boolean.
+- `s.Parse(key, value)` returns the value, or a `*schemas.ValidationError`, for a handler that wants a value or a stop.
+- All three take `schemas.ValidateOptions{Context: ...}`, merged over the instance's context, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
+- A validation runs as the schema's own evaluation, so a [module](#modules)'s `BeforeEvaluation` sees it, with `Type` `schema` and the schema's `Key`, and context the module adds reaches every condition, as it does for flags.
+- `s.Keys()` lists the schemas the datafile has, and `s.Has(key)` says whether it has one.
+
+A value can be maps, slices and primitives as `encoding/json` decodes them, `json.RawMessage`, or anything `encoding/json` encodes, such as a request struct, whose `json` tags and `omitempty` apply.
+
+A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `warn`, once per key and datafile revision. A field the schema lacks gives the same issue, with its `field`, but no diagnostic, since the schema is there. `Get` keeps no handle for a key the datafile lacks.
+
+A field's handle validated with no value, `nil`, reads the field as absent. It passes unless the object around it requires it, and then reports `required` with the field's title and messages. `required` holds for every key it lists, whether or not `properties` lists it, so an object with `additionalProperties` only, or none at all, still reports a missing key. A `type` the package does not know fails every value with a `type` issue.
+
+### Read the issues
+
+Every issue has a `Message`, a `Path` of object keys and slice indices, the `Code` of the rule that failed, its `Params`, and the `Schema` validated. `issue.Field()` gives its path as a form names a field, such as `items.0.name`.
+
+Validation reports every issue it finds, so a form can mark every field at once. An issue about a field with a [title](https://featurevisor.com/docs/schemas/#title-the-fields) carries it in `Params["title"]`, and one whose rule a [mutation](https://featurevisor.com/docs/schemas/#mutations) set names it in `Mutation`.
+
+| Code                               | Raised when                                                           |
+| ---------------------------------- | --------------------------------------------------------------------- |
+| `type`                             | The value has another type                                            |
+| `const`, `enum`                    | The value is not one allowed                                          |
+| `minimum`, `maximum`               | A number is out of range                                              |
+| `minLength`, `maxLength`           | A string is too short or too long                                     |
+| `pattern`, `format`                | A string has the wrong shape                                          |
+| `minItems`, `maxItems`             | A slice has too few or too many items                                 |
+| `uniqueItems`                      | A slice repeats an item                                               |
+| `required`, `additionalProperties` | A key is missing, or there is one it does not allow                   |
+| `oneOf`                            | No branch matches, or more than one does                              |
+| `refine`                           | An `issues` entry matches, or a [check in code](#check-in-code) fails |
+| `refineError`                      | A check in code fails with an error, or the schema cannot be applied  |
+| `schemaNotFound`                   | The datafile has no such schema or field                              |
+
+Each code is a constant too, such as `schemas.CodeRequired`. `result.Flatten()` groups the messages by field, in the shape of Zod's `flattenError`, for an error response.
+
+### Get a handle
+
+A handle is one schema as a value your code holds: it validates, and describes the schema's fields, constraints, choices and annotations for a form. `s.Get(key)` gives one:
+
+```go
+signUp := s.Get("signUp")
+```
+
+A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the application.
+
+| Member                                         | What it is                                                                                             |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `Validate`, `IsValid`, `Parse`                 | As on `s`, without the key                                                                             |
+| `ValidateContext`                              | Validation with your [checks in code](#check-in-code), under a `context.Context`                       |
+| `Field(path)`                                  | The handle of one field, such as `Field("displayName")`                                                |
+| `Fields()`                                     | An object's fields' handles, in [order](#read-annotations), each with its `Name()`                     |
+| `Constraints()`, `FieldConstraints()`          | HTML validation attributes, `FieldConstraints()` by field path, [below](#read-constraints-and-choices) |
+| `Options()`, `FieldOptions()`, `Option(value)` | Its choices, `FieldOptions()` by field path, and one choice by value                                   |
+| `RenderAs()`                                   | What its rules say the field renders as, such as `schemas.RenderAsSelect`                              |
+| `Annotations()`                                | Its [annotations](#read-annotations)                                                                   |
+| `WithInput(input)`                             | The same handle with an [input](#follow-the-values-typed-so-far)                                       |
+| `Reads()`                                      | The fields its rules' conditions read                                                                  |
+| `Subscribe(listener)`                          | A call when a [new datafile](#listen-for-changes) changes the schema                                   |
+| `Key()`, `Path()`, `Name()`                    | The schema's key, and the field's path and own name                                                    |
+
+`Field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
+
+### Read constraints and choices
+
+`Constraints()` are named after HTML attributes:
+
+```go
+signUp.Field("displayName").Constraints()
+// {Required: true, MinLength: 2, MaxLength: 40}
+
+signUp.Field("displayName").Constraints().Attributes()
+// map[maxlength:40 minlength:2 required:true], for a template
+```
+
+- `Required`, when the key is required, so an input left empty fails
+- `MinLength` and `MaxLength`, from the same rules on a string
+- `Min` and `Max`, from `minimum` and `maximum` on a number
+- `Step` of 1, for an `integer`
+- `Multiple`, for a slice, such as a multiple select
+
+`Options()` lists a field's choices in the order of its rules, each with what its [annotations](https://featurevisor.com/docs/schemas/#label-the-choices) say, and `Option(value)` finds one, for showing a value saved earlier:
+
+```go
+country := signUp.Field("country")
+
+country.Options()           // nl, de and be, each with its fields
+option, _ := country.Option("nl")
+option.Title()              // "Netherlands"
+_, found := country.Option("fr") // false
+```
+
+A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `RenderAs()` answers the switch every generic form writes, from the field's rules alone: `RenderAsText`, `RenderAsDateTime`, `RenderAsVersion`, `RenderAsNumber`, `RenderAsBoolean`, `RenderAsSelect`, `RenderAsMultiselect`, `RenderAsObject` or `RenderAsList`. Your own annotation, such as `input: select`, still wins over it.
+
+### Read annotations
+
+A handle's `Annotations()` are its node's own, and `Fields()` gives an object's fields in its `order`:
+
+```go
+signUp.Annotations()["title"] // "Create your account"
+
+for _, field := range signUp.Fields() {
+    field.Path() // displayName, email, country
+}
+```
+
+`default` is the value a form starts a field with, and a handle from `WithInput` has the one a [mutation sets](https://featurevisor.com/docs/schemas/#start-a-field-with-a-value). Fields an `order` annotation leaves out come after it, in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations. [Annotations](https://featurevisor.com/docs/schemas/#annotations) on Schemas writes them.
+
+### Follow the values typed so far
+
+A handle's constraints and choices describe the schema's own rules, which no condition changes. `WithInput(input)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
+
+```go
+values := map[string]any{
+    "accountType": "business",
+    "country":     "nl",
+}
+
+signUp.Field("taxId").Constraints().Required                 // false
+signUp.WithInput(values).Field("taxId").Constraints().Required // true
+```
+
+Every member follows the input, at every depth. `Reads()` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
+
+### Choose the messages
+
+`Messages` on `schemas.Options` words every schema's issues, per code, as a template or a function:
+
+```go
+s := schemas.New(f, schemas.Options{
+    Messages: map[schemas.Code]schemas.Message{
+        schemas.CodeRequired: schemas.Template("This field is required"),
     },
 })
 ```
 
-Or after initialization:
+`schemas.HandleOptions{Messages: ...}` on `s.Get` words one form, by field and code. For each issue, the first of these that words it wins:
+
+1. A check in code's own message, then the form's.
+2. The schema's own, and then the `message` of its [issues](https://featurevisor.com/docs/schemas/#issues) entry.
+3. The application's, from `Messages` on `schemas.Options`.
+4. The default, in English.
+
+`Translate` on `schemas.Options` gets each issue, with the message chosen, and returns what the issue says, or an empty string to keep it. With translations, `Messages` holds keys, such as `errors.required`, and `Translate` turns each into text. A `schemas.MessageFunc` words a message in code.
+
+### Check in code
+
+Some checks need your application, such as whether a display name is taken. Give them to a handle in `Refinements`, each with a `Key` and a `Check`, and the `Path` it checks, a `Message` and `Reads` as it needs them:
 
 ```go
-removeModule := f.AddModule(myCustomModule)
-removeModule()
+signUp := s.Get("signUp", schemas.HandleOptions{
+    Refinements: []schemas.Refinement{{
+        Key:     "nameAvailable",
+        Path:    "displayName",
+        Message: "That display name is taken",
+        Check: func(ctx context.Context, value any, info schemas.CheckInfo) (bool, error) {
+            return names.Available(ctx, value.(string))
+        },
+    }},
+})
+
+result, err := signUp.ValidateContext(ctx, value)
 ```
 
-## Child instance
+- `Check` gets the value at its path, and `CheckInfo` with the whole `Input` and the `Context`. It returns `true` when the value passes.
+- It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
+- Without a `Path`, the check gets the whole value, and runs only when the value has no issue at all. `Reads` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
+- Its issue has code `refine` and `Params["refine"]` `"nameAvailable"`, with the field's title. A check that returns an error gives `refineError`, and validation fails closed.
+- Checks run concurrently, each in its own goroutine, and get `ctx`, so they must return when it is done. `ValidateContext` waits for every check, then returns the context's error if it ended. `Validate` waits without a deadline.
+- In a field's handle, a check's input is the field's value, not the whole value, unless the handle is a view from the schema's root.
+- A check that panics or returns an error fails closed with `refineError` and reports one `schema_check_error` [diagnostic](#diagnostics) at `error`, once per schema and check key and datafile revision, with `Details` `schemaKey`, `check` and `path`, and the error as `OriginalError`. A validation whose context was cancelled reports none.
 
-A child snapshots the parent keys that exist when it is spawned. Child values win for those keys. Parent keys introduced later are still inherited. Calling `Close()` removes both child-owned listeners and subscriptions delegated to the parent.
+### Options from your application
 
-When dealing with purely client-side applications, it is understandable that there is only one user involved, like in browser or mobile applications.
-
-But when using Featurevisor SDK in server-side applications, where a single server instance can handle multiple user requests simultaneously, it is important to isolate the context for each request.
-
-That's where child instances come in handy:
+Some lists only your application can answer for, such as cities for a `city` field. Give a handle an option source in `OptionSources`, with a `Key`, a `Path`, and a `Search`, a `Lookup` or both:
 
 ```go
-childF := f.Spawn(featurevisor.Context{
-    // user or request specific context
-    "userId": "123",
+signUp := s.Get("signUp", schemas.HandleOptions{
+    OptionSources: []schemas.OptionSource{{
+        Key:     "cities",
+        Path:    "city",
+        Reads:   []string{"country"},
+        Message: "Choose a city from the list",
+        Search: func(ctx context.Context, query string, info schemas.CheckInfo) ([]any, error) {
+            return cities.Search(ctx, info.Read("country"), query)
+        },
+        Lookup: func(ctx context.Context, value any, info schemas.CheckInfo) (any, error) {
+            return cities.Find(ctx, info.Read("country"), value.(string))
+        },
+    }},
+})
+
+city := signUp.WithInput(map[string]any{"country": "nl"}).Field("city")
+
+suggestions, err := city.Search(ctx, "am")
+```
+
+- `Search` returns values alone, maps with a `value` and what to show, or `schemas.Option` values, such as `Options()` gives. A handle's `Search` passes it the values given to `WithInput`, so the cities follow the country. `CanSearch()` says whether a field has one.
+- `Lookup` returns the choice for a value, as a map or a `schemas.Option` for what it says about it, `true` when it carries nothing more, or `nil` when there is none. A handle's `Lookup` returns the schema's own choice first, then the source's.
+- Validation runs `Lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `Reads` names has an issue. A value it cannot find has code `enum`, worded by `Message`.
+
+### Validate on the server
+
+`Parse` answers a request with a value or a `*schemas.ValidationError`, whose `Flatten()` gives the issues by field:
+
+```go
+func signUpHandler(w http.ResponseWriter, r *http.Request) {
+    var body map[string]any
+    if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+        http.Error(w, "invalid JSON", http.StatusBadRequest)
+        return
+    }
+
+    value, err := s.Parse("signUp", body)
+    var invalid *schemas.ValidationError
+    if errors.As(err, &invalid) {
+        w.WriteHeader(http.StatusBadRequest)
+        json.NewEncoder(w).Encode(invalid.Flatten())
+        return
+    }
+
+    createAccount(value)
+}
+```
+
+A rule changed in your project reaches the browser and the server at their next datafile, so the two never disagree.
+
+### Listen for changes
+
+`Subscribe` calls back when a new datafile changes the schema, through a schema it references too, and returns a function that stops it:
+
+```go
+stop := s.Get("signUp").Field("country").Subscribe(func() {
+    // render the choices again
 })
 ```
 
-Pass the child instance to the request handler to evaluate features for that user:
+A datafile whose schema is unchanged calls nothing. `s.Close()` stops every listener the instance started and removes its module from the Featurevisor instance.
 
-```go
-isEnabled := childF.IsEnabled("checkout")
-variation := childF.GetVariation("checkout")
-variableValue := childF.GetVariable("checkout", "bgColor")
-```
+### Patterns
 
-Similar to parent SDK, child instances also support several additional methods:
-
-- `SetContext`
-- `SetStickyFeatures`
-- `EvaluateFlag`
-- `IsEnabled`
-- `EvaluateVariation`
-- `GetVariation`
-- `EvaluateVariable`
-- `GetVariable`
-- `GetVariableBoolean`
-- `GetVariableString`
-- `GetVariableInteger`
-- `GetVariableDouble`
-- `GetVariableArray`
-- `GetVariableArrayInto`
-- `GetVariableObject`
-- `GetVariableObjectInto`
-- `GetVariableJSON`
-- `On`
-- `Close`
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a value nested more than 128 references deep, with `schema_reference_depth`. A tree whose nodes each reference the tree's schema can be 128 levels deep, and the node at the 129th fails closed. A loop of references at one value, which lint rejects, reaches the limit too. These diagnostics are told once per datafile revision, and a new datafile tells them again.
 
 ## Close
 
-Both primary and child instances support a `.Close()` method, that removes forgotten event listeners (via `On` method) and cleans up any potential memory leaks.
+`Close()` removes event listeners and closes modules, on the instance and on a child:
 
 ```go
 f.Close()
@@ -889,7 +990,7 @@ f.Close()
 
 ## OpenFeature
 
-The OpenFeature provider is a separate Go module, so applications that do not use OpenFeature do not receive its dependencies. The provider requires Go 1.26 or newer and uses OpenFeature Go SDK 1.19.0. The core Featurevisor SDK still supports Go 1.21:
+The [OpenFeature](https://openfeature.dev) provider is a separate Go module, so applications that do not use OpenFeature do not receive its dependencies. It requires Go 1.26 or later, as the OpenFeature Go SDK 1.19.0 it uses does, while the core SDK still supports Go 1.21:
 
 ```bash
 go get github.com/featurevisor/featurevisor-go/openfeature/v4
@@ -919,52 +1020,48 @@ enabled, err := client.BooleanValue(
     context.Background(),
     "checkout",
     false,
-    of.NewEvaluationContext("user-123", map[string]any{"country": "nl"}),
+    of.NewEvaluationContext("user-4", map[string]any{"country": "nl"}),
 )
 ```
 
-Use `checkout` for a flag, `checkout:variation` for its variation, `checkout:title` for a feature variable, and `variable:supportEmail` for a global variable. Boolean variables use the boolean resolver. Arrays, objects, and JSON variables use the object resolver.
+Use `checkout` for a flag, `checkout:variation` for its variation, `buyButton:label` for a feature variable, and `variable:supportEmail` for a global variable. Boolean variables use the boolean resolver, and arrays, objects and JSON variables the object resolver.
 
-OpenFeature's targeting key maps to `userId` by default. `TargetingKeyField`, `KeySeparator`, `VariationKey`, and `GlobalVariablePrefix` can customize the mapping. The global prefix defaults to `variable` and cannot contain the separator. The provider's separate module follows the Go version requirement of the official OpenFeature Go SDK. A provider call receiving a `FlattenedContext` with an explicitly empty `targetingKey` overrides the configured field. The upstream Go client omits empty targeting keys when flattening `EvaluationContext`, so `NewEvaluationContext("", attributes)` cannot express the difference between absent and explicitly empty. To override an existing field with an empty key through the client, include `"targetingKey": ""` in its attributes. If a nonempty targeting key is inherited into the final context, clear it at its source first. A narrower empty key may not remove it.
+OpenFeature's targeting key maps to `userId` by default. `TargetingKeyField`, `KeySeparator`, `VariationKey` and `GlobalVariablePrefix` change the mapping, and the global prefix, `variable` by default, cannot contain the separator. The upstream Go client leaves an empty targeting key out when it flattens an `EvaluationContext`, so to override an existing field with an empty key through the client, include `"targetingKey": ""` in its attributes.
 
-Root `conditions_unmet` outcomes map to OpenFeature `DISABLED`. Composed values and matched overrides map to `TARGETING_MATCH`. The provider does not decode composed JSON values again.
+Root `conditions_unmet` outcomes map to OpenFeature `DISABLED`, and composed values and matched overrides to `TARGETING_MATCH`. The provider does not decode composed JSON values again.
 
 Reuse an existing Featurevisor instance:
 
 ```go
-f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{
-    Datafile: datafileContent,
-})
 provider := featurevisorof.NewProvider(featurevisorof.Options{
     Featurevisor: f,
 })
 ```
 
-The caller owns an instance passed this way. Provider shutdown does not close it. Call `fv.Close()` when every consumer is finished with it. When the provider creates the instance from `FeaturevisorOptions`, the provider owns and closes it. If both fields are supplied, `Featurevisor` takes precedence over `FeaturevisorOptions`.
-
-An invalid initial datafile in an owned instance makes `SetProviderAndWait` return a parse error, independently of the diagnostic log level. Valid updates clear the error and emit readiness. Shutdown removes provider subscriptions and closes only an owned instance.
+You own an instance passed this way, so the provider's shutdown does not close it. When the provider creates the instance from `FeaturevisorOptions`, it owns and closes it, and `Featurevisor` wins when both are given. An invalid initial datafile in an owned instance makes `SetProviderAndWait` return a parse error, and a valid update clears it.
 
 See the [OpenFeature provider guide](https://featurevisor.com/docs/sdks/openfeature/) for resolution reasons, errors, metadata, tracking, lifecycle, and providers for other languages.
 
 ## CLI usage
 
-Build the executable from this SDK repository:
+Build the executable from this SDK repository's schemas module, so schema specs validate their values with the [schemas](#schemas) module, as the JavaScript CLI does:
 
 ```bash
-go build -o featurevisor ./cmd
+cd schemas
+GOWORK=off go build -o ../featurevisor ./cmd/featurevisor
 ```
 
-The native test runner requires `@featurevisor/cli` 4.0.0 or later and Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
+`go build -o featurevisor ./cmd` at the root builds the same CLI without the schemas module, where each schema spec case fails asking for it.
+
+The native test runner requires Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
 
 ```bash
 npm install --save-dev @featurevisor/cli@^4.0.0
 ```
 
-The native CLI supports `test`, `benchmark` and `assess-distribution`. Node.js remains responsible for parsing definitions, listing tests through the execution protocol, expanding matrices and generating datafiles through `npx featurevisor`. Evaluations run through this Go SDK. Use the Node.js CLI directly for authoring commands such as `init`, `lint` and `build`. The SDK runtime has no Node.js dependency.
+The native CLI supports `test`, `benchmark` and `assess-distribution`. Node.js still parses definitions, lists tests through the execution protocol, expands matrices and builds datafiles through `npx featurevisor`, and evaluations run through this Go SDK. Use the Node.js CLI directly for authoring commands such as `init`, `lint` and `build`. The SDK itself has no Node.js dependency.
 
-Options use kebab case, such as `--project-directory-path`. The camelCase forms from earlier releases still work, and `--root-directory-path` is an alias for `--project-directory-path`. Pass values as `--name=value` or `--name value`. Repeat `--target` to select several targets in order. Run `<command> --help` to list every option.
-
-Quote JSON and paths containing spaces as a single shell argument. Duplicate targets are evaluated once, at their first position. Extra positional arguments and unknown options are rejected.
+Options use kebab case, such as `--project-directory-path`. The camelCase forms from earlier releases still work, and `--root-directory-path` is an alias for `--project-directory-path`. Pass values as `--name=value` or `--name value`, and repeat `--target` to select several targets in order. Run `<command> --help` to list every option.
 
 ### Test
 
@@ -974,22 +1071,16 @@ Quote JSON and paths containing spaces as a single shell argument. Duplicate tar
   --only-failures
 ```
 
-See [Testing](https://featurevisor.com/docs/testing/) for authoring specs and [Checks](https://featurevisor.com/docs/testing/#checks) for check syntax and operators.
-
-Segment owners and checks use ordinary SDK gates, including feature and variable dependencies, fixed `at`, context and sticky state. Selected Target segment specializations remain authoritative. Compiled execution definitions restore missing segments. Attribute only segment chains can run without an environment. Dependent segments need their selected datafile. Every transitive check reference is preflighted before getters run. Synthetic segment gates are excluded from coverage. Testing does not automatically run lint.
-
-Useful test options:
+See [Testing](https://featurevisor.com/docs/testing/) for writing specs and [Checks](https://featurevisor.com/docs/testing/#checks) for check syntax and operators. Testing does not run lint for you.
 
 - `--key-pattern=<pattern>` and `--assertion-pattern=<pattern>` filter tests.
-- `--entity-type=scenario` selects scenarios. `--set=<set>` selects one project set. Omitting `--set` runs all sets.
-- `--case=<id>` reruns one expanded case. Copy the opaque ID or rerun command from a failure report.
-- `--json --pretty` produces an indented JSON report.
-- `--coverage` reports observed rule and override selections. `--uncovered` lists features and global variables without associated specs.
-- `--only-failures`, `--quiet`, `--verbose` and `--show-datafile` control diagnostic output.
+- `--entity-type=scenario` selects scenarios, and `--entity-type=schema` schema specs. `--set=<set>` selects one project set, and leaving it out runs every set.
+- `--case=<id>` reruns one expanded case. Copy the ID or the rerun command from a failure report.
+- `--json --pretty` writes an indented JSON report.
+- `--coverage` reports the rules and overrides observed, and `--uncovered` lists features and global variables without specs.
+- `--only-failures`, `--quiet`, `--verbose` and `--show-datafile` control the output.
 
 ### Benchmark
-
-The examples below use a project without environments. Add `--environment=<name>` if your project configures environments. In a sets project, omit `--set` to run every set or pass `--set=<name>`. Repeat `--target=<key>` to evaluate specific target datafiles. The Node.js CLI validates these options and builds the datafiles. Go evaluates them. Replace `checkout` with a feature defined in your project.
 
 ```bash
 ./featurevisor benchmark \
@@ -999,7 +1090,7 @@ The examples below use a project without environments. Add `--environment=<name>
   --n=1000
 ```
 
-Use `--variation` for a variation or `--variable=<key>` for a feature variable. Omit `--feature` to benchmark a global variable. Do not combine `--variation` with `--variable`. See [Benchmarking](https://featurevisor.com/docs/cli/#benchmarking).
+Use `--variation` for a variation or `--variable=<key>` for a feature variable, and leave `--feature` out to benchmark a global variable. Add `--environment=<name>` when your project has environments, and `--set` or `--target` as for testing. See [Benchmarking](https://featurevisor.com/docs/cli/#benchmarking).
 
 ### Assess distribution
 
@@ -1011,7 +1102,7 @@ Use `--variation` for a variation or `--variable=<key>` for a feature variable. 
   --n=1000
 ```
 
-Repeat `--populate-uuid=<key>` or `--populate-uuid <key>` to generate UUID values for multiple context attributes. `--n` and `-n` both accept a positive integer and default to 1000 evaluations in this native CLI. See [Assess distribution](https://featurevisor.com/docs/cli/#assess-distribution).
+Repeat `--populate-uuid=<key>` to generate UUIDs for several attributes. `--n` defaults to 1000 evaluations. See [Assess distribution](https://featurevisor.com/docs/cli/#assess-distribution).
 
 ## GitHub repositories
 
@@ -1021,12 +1112,14 @@ Repeat `--populate-uuid=<key>` or `--populate-uuid <key>` to generate UUID value
 <!-- FEATUREVISOR_DOCS_END -->
 
 <a id="getting-all-evaluations"></a>
+<a id="getting-evaluations"></a>
 
-The aggregate evaluation reference has moved to [Getting evaluations](#getting-evaluations).
+The aggregate evaluation reference has moved to [Evaluate everything at once](#evaluate-everything-at-once).
 
 <a id="sticky-features-and-variables"></a>
+<a id="sticky"></a>
 
-The sticky state reference has moved to [Sticky](#sticky).
+The sticky state reference has moved to [Sticky values](#sticky-values).
 
 ## Development of this package
 
@@ -1047,14 +1140,14 @@ make test-example-1
 
 The native tests cover runtime conformance and project integration.
 
-Run `go test -run TestReadmeInitialization .` to compile and execute the actual initialization snippet against a local HTTP fixture. This check also runs in the ordinary SDK suite and CI.
+Run `go test -run TestReadmeInitialization .` to compile and run the README's "Create an instance" snippet against a local HTTP fixture. This check also runs in the ordinary SDK suite and CI.
 
 ### Releasing
 
 - Tag the core SDK as `v4.x.y`.
-- Tag the provider module separately as `openfeature/v4.x.y`.
-- Release the core SDK before the provider that depends on it.
-- Run `make verify-packages` before creating either release.
+- Tag the provider module separately as `openfeature/v4.x.y`, and the schemas module as `schemas/v4.x.y`.
+- Release the core SDK before the modules that depend on it. Tag core first, then make `schemas/go.mod` require that tag and drop its `replace` (the provider module's too), and only then tag `schemas/v4.x.y`.
+- Run `make verify-packages` before creating a release.
 - Create the matching releases on [GitHub](https://github.com/featurevisor/featurevisor-go/releases).
 
 ## License

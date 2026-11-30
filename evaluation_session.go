@@ -11,6 +11,8 @@ type EvaluationDependency struct {
 	Type        EvaluationType `json:"type"`
 	FeatureKey  FeatureKey     `json:"featureKey,omitempty"`
 	VariableKey *VariableKey   `json:"variableKey,omitempty"`
+	// Key names a package's entry asking, such as a schema's, whose Type is the package's, such as "schema".
+	Key string `json:"key,omitempty"`
 }
 
 type evaluationSession struct {

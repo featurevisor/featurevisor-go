@@ -1,4 +1,4 @@
-.PHONY: build check test test-openfeature test-example-1 verify-packages clean setup-monorepo update-monorepo
+.PHONY: build check test test-openfeature test-schemas test-example-1 verify-packages clean setup-monorepo update-monorepo
 
 check: test verify-packages
 
@@ -9,9 +9,13 @@ build:
 test:
 	go test ./...
 	$(MAKE) test-openfeature
+	$(MAKE) test-schemas
 
 test-openfeature:
 	(cd openfeature && GOWORK=off go test ./...)
+
+test-schemas:
+	(cd schemas && GOWORK=off go test ./...)
 
 test-example-1:
 	$(MAKE) test
@@ -21,6 +25,8 @@ verify-packages:
 	test "$$(go list -m)" = "github.com/featurevisor/featurevisor-go/v4"
 	test "$$(cd openfeature && GOWORK=off go list -m)" = "github.com/featurevisor/featurevisor-go/openfeature/v4"
 	(cd openfeature && GOWORK=off go list -deps ./... >/dev/null)
+	test "$$(cd schemas && GOWORK=off go list -m)" = "github.com/featurevisor/featurevisor-go/schemas/v4"
+	(cd schemas && GOWORK=off go list -deps ./... >/dev/null)
 
 clean:
 	rm -rf build

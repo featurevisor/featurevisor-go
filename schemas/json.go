@@ -1,0 +1,336 @@
+package schemas
+
+import (
+	"encoding/json"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+// node is a schema node as the datafile holds it.
+type node = map[string]any
+
+// absent marks a value that is not there, which differs from a JSON null.
+type absentValue struct{}
+
+var absent any = absentValue{}
+
+func asMap(value any) map[string]any {
+	object, _ := value.(map[string]any)
+	return object
+}
+
+func asList(value any) ([]any, bool) {
+	list, ok := value.([]any)
+	return list, ok
+}
+
+func asString(value any) (string, bool) {
+	text, ok := value.(string)
+	return text, ok
+}
+
+// number gives a number's value as a float64, as JavaScript holds every number.
+func number(value any) (float64, bool) {
+	switch v := value.(type) {
+	case float64:
+		return v, true
+	case float32:
+		return float64(v), true
+	case int:
+		return float64(v), true
+	case int64:
+		return float64(v), true
+	case int32:
+		return float64(v), true
+	case uint:
+		return float64(v), true
+	case uint64:
+		return float64(v), true
+	case json.Number:
+		parsed, err := v.Float64()
+		return parsed, err == nil
+	}
+	return 0, false
+}
+
+func isFiniteNumber(value any) bool {
+	n, ok := number(value)
+	return ok && !math.IsInf(n, 0) && !math.IsNaN(n)
+}
+
+func isInteger(value any) bool {
+	n, ok := number(value)
+	return ok && isFiniteNumber(value) && math.Trunc(n) == n
+}
+
+func isPrimitive(value any) bool {
+	switch value.(type) {
+	case nil, string, bool:
+		return true
+	}
+	return isFiniteNumber(value)
+}
+
+// codePointLength is a string's length in code points, as JSON Schema counts it, so an emoji counts one.
+func codePointLength(value string) int {
+	return utf8.RuneCountInString(value)
+}
+
+// same is deep equality of JSON values: lists item by item, objects key by key in any order, numbers by value.
+func same(first any, second any) bool {
+	if first == nil || second == nil {
+		return first == nil && second == nil
+	}
+	if a, ok := number(first); ok {
+		b, ok := number(second)
+		return ok && a == b
+	}
+	switch a := first.(type) {
+	case string:
+		b, ok := second.(string)
+		return ok && a == b
+	case bool:
+		b, ok := second.(bool)
+		return ok && a == b
+	case []any:
+		b, ok := second.([]any)
+		if !ok || len(a) != len(b) {
+			return false
+		}
+		for index := range a {
+			if !same(a[index], b[index]) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		b, ok := second.(map[string]any)
+		if !ok || len(a) != len(b) {
+			return false
+		}
+		for key, value := range a {
+			other, found := b[key]
+			if !found || !same(value, other) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// kindOf names the kind of a value, as an issue names what it received.
+func kindOf(value any) string {
+	switch value.(type) {
+	case nil:
+		return "null"
+	case []any:
+		return "array"
+	case map[string]any:
+		return "object"
+	case string:
+		return "string"
+	case bool:
+		return "boolean"
+	case absentValue:
+		return "undefined"
+	}
+	if n, ok := number(value); ok {
+		if math.IsNaN(n) {
+			return "NaN"
+		}
+		if math.IsInf(n, 1) {
+			return "Infinity"
+		}
+		if math.IsInf(n, -1) {
+			return "-Infinity"
+		}
+		return "number"
+	}
+	return strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(typeName(value), "*"), "main."))
+}
+
+func typeName(value any) string {
+	name := strings.TrimPrefix(strings.TrimPrefix(fmtType(value), "*"), "[]")
+	if index := strings.LastIndex(name, "."); index != -1 {
+		name = name[index+1:]
+	}
+	return name
+}
+
+// plain gives a value as JSON decodes it: maps, lists, strings, float64 numbers,
+// booleans and nil. Structs, typed maps and slices, integers and json.RawMessage
+// go through encoding/json, so json tags and omitempty apply.
+func plain(value any) any {
+	if isPlain(value, 0) {
+		return value
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		// Kept as it is, so an issue names its kind.
+		return value
+	}
+	var decoded any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return value
+	}
+	return decoded
+}
+
+func isPlain(value any, depth int) bool {
+	if depth > 256 {
+		return false
+	}
+	switch v := value.(type) {
+	case nil, string, bool, float64:
+		return true
+	case []any:
+		for _, item := range v {
+			if !isPlain(item, depth+1) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		for _, item := range v {
+			if !isPlain(item, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// numberText writes a number as JavaScript does: 2 for 2.0, 0.0001, 1e+21.
+func numberText(value float64) string {
+	if math.IsNaN(value) {
+		return "NaN"
+	}
+	if math.IsInf(value, 1) {
+		return "Infinity"
+	}
+	if math.IsInf(value, -1) {
+		return "-Infinity"
+	}
+	if value == 0 {
+		return "0"
+	}
+	magnitude := math.Abs(value)
+	if magnitude >= 1e21 || magnitude < 1e-6 {
+		text := strconv.FormatFloat(value, 'e', -1, 64)
+		mantissa, exponent, _ := strings.Cut(text, "e")
+		sign := "+"
+		if strings.HasPrefix(exponent, "-") {
+			sign = "-"
+		}
+		exponent = strings.TrimLeft(strings.TrimLeft(exponent, "+-"), "0")
+		if exponent == "" {
+			exponent = "0"
+		}
+		return mantissa + "e" + sign + exponent
+	}
+	return strconv.FormatFloat(value, 'f', -1, 64)
+}
+
+// stringify writes JSON text as JavaScript's JSON.stringify does, for messages.
+func stringify(value any) string {
+	var out strings.Builder
+	write(&out, value)
+	return out.String()
+}
+
+func write(out *strings.Builder, value any) {
+	switch v := value.(type) {
+	case nil:
+		out.WriteString("null")
+	case string:
+		out.WriteString(quote(v))
+	case bool:
+		if v {
+			out.WriteString("true")
+		} else {
+			out.WriteString("false")
+		}
+	case []any:
+		out.WriteByte('[')
+		for index, item := range v {
+			if index > 0 {
+				out.WriteByte(',')
+			}
+			write(out, item)
+		}
+		out.WriteByte(']')
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for key := range v {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		out.WriteByte('{')
+		for index, key := range keys {
+			if index > 0 {
+				out.WriteByte(',')
+			}
+			out.WriteString(quote(key))
+			out.WriteByte(':')
+			write(out, v[key])
+		}
+		out.WriteByte('}')
+	default:
+		if n, ok := number(value); ok {
+			if isFiniteNumber(value) {
+				out.WriteString(numberText(n))
+			} else {
+				out.WriteString("null")
+			}
+			return
+		}
+		out.WriteString(quote(typeName(value)))
+	}
+}
+
+func quote(text string) string {
+	var out strings.Builder
+	out.WriteByte('"')
+	for _, character := range text {
+		switch character {
+		case '"':
+			out.WriteString(`\"`)
+		case '\\':
+			out.WriteString(`\\`)
+		case '\n':
+			out.WriteString(`\n`)
+		case '\r':
+			out.WriteString(`\r`)
+		case '\t':
+			out.WriteString(`\t`)
+		case '\b':
+			out.WriteString(`\b`)
+		case '\f':
+			out.WriteString(`\f`)
+		default:
+			if character < 0x20 {
+				out.WriteString(`\u00`)
+				out.WriteString(strconv.FormatInt(int64(character)>>4, 16))
+				out.WriteString(strconv.FormatInt(int64(character)&15, 16))
+			} else {
+				out.WriteRune(character)
+			}
+		}
+	}
+	out.WriteByte('"')
+	return out.String()
+}
+
+func sortedKeys(object map[string]any) []string {
+	keys := make([]string, 0, len(object))
+	for key := range object {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}

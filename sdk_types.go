@@ -151,6 +151,78 @@ type DatafileContent struct {
 	Segments            map[SegmentKey]Segment               `json:"segments"`
 	Features            map[FeatureKey]Feature               `json:"features"`
 	Variables           map[GlobalVariableKey]GlobalVariable `json:"variables,omitempty"`
+	// Sections holds every other top level key, as JSON decodes it, such as
+	// "schemas". One whose value is an object is a section, whose entries
+	// packages read by key. Values that are not objects are carried, and
+	// replaced whole.
+	Sections map[string]interface{} `json:"-"`
+}
+
+// datafileOwnKeys are the datafile's own keys. Every other top level key is a
+// section or is carried as it is.
+var datafileOwnKeys = map[string]bool{
+	"schemaVersion": true, "revision": true, "featurevisorVersion": true,
+	"segments": true, "features": true, "variables": true,
+}
+
+// datafileFields decodes and encodes the datafile's own keys as before sections existed.
+type datafileFields DatafileContent
+
+// UnmarshalJSON decodes the datafile's own keys, and keeps every other top level key in Sections.
+func (dc *DatafileContent) UnmarshalJSON(data []byte) error {
+	var fields datafileFields
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return err
+	}
+	fields.Sections = nil
+	for key, raw := range keys {
+		if datafileOwnKeys[key] {
+			continue
+		}
+		var value interface{}
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return err
+		}
+		if fields.Sections == nil {
+			fields.Sections = map[string]interface{}{}
+		}
+		fields.Sections[key] = value
+	}
+	*dc = DatafileContent(fields)
+	return nil
+}
+
+// MarshalJSON encodes the datafile's own keys and its sections.
+func (dc DatafileContent) MarshalJSON() ([]byte, error) {
+	data, err := json.Marshal(datafileFields(dc))
+	if err != nil || len(dc.Sections) == 0 {
+		return data, err
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(data, &object); err != nil {
+		return nil, err
+	}
+	for key, value := range dc.Sections {
+		if datafileOwnKeys[key] {
+			continue
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return nil, err
+		}
+		object[key] = encoded
+	}
+	return json.Marshal(object)
+}
+
+// Section returns a section by name, such as "schemas", or nil when the datafile has none.
+func (dc DatafileContent) Section(name string) map[string]interface{} {
+	section, _ := dc.Sections[name].(map[string]interface{})
+	return section
 }
 
 // FromJSON parses a JSON string and returns a DatafileContent
