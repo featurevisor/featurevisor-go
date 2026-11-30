@@ -77,10 +77,10 @@ func TestAWalkStopsOnlyAtASchemaThatComesBackToItself(t *testing.T) {
 		t.Fatalf("constraints %v", constraints)
 	}
 	// A list of such lists has a kind, in a handle, a field's and a view's.
-	if s.Get("tree").Kind() != KindList || s.Get("lists").At("rows").Kind() != KindList || s.Get("tree").WithInput([]any{}).Kind() != KindList {
+	if s.Get("tree").Kind() != KindList || s.Get("lists").Field("rows").Kind() != KindList || s.Get("tree").WithInput([]any{}).Kind() != KindList {
 		t.Fatal("kind of a list of lists")
 	}
-	if s.Get("lists").WithInput(map[string]any{"rows": []any{}}).At("rows").Kind() != KindList {
+	if s.Get("lists").WithInput(map[string]any{"rows": []any{}}).Field("rows").Kind() != KindList {
 		t.Fatal("kind of a list of lists in a view")
 	}
 }
@@ -94,19 +94,19 @@ func TestAFieldValidatedWithoutAValueIsAbsent(t *testing.T) {
 	  "bare": {"hash": "b", "required": ["x"]}
 	}`))
 	form := s.Get("form")
-	result := form.At("name").Validate(nil)
+	result := form.Field("name").Validate(nil)
 	if len(result.Issues) != 1 || result.Issues[0].Code != CodeRequired || result.Issues[0].Message != "Name is needed" ||
 		!reflect.DeepEqual(result.Issues[0].Params, map[string]any{"key": "name", "title": "Name"}) || len(result.Issues[0].Path) != 0 {
 		t.Fatalf("required %v", result.Issues)
 	}
-	if !form.At("nick").Validate(nil).Valid() {
+	if !form.Field("nick").Validate(nil).Valid() {
 		t.Fatal("an optional field passes without a value")
 	}
 	// A key required lists is required even when properties does not list it.
-	if got := form.At("extra"); got.Validate(nil).Issues[0].Code != CodeSchemaNotFound {
+	if got := form.Field("extra"); got.Validate(nil).Issues[0].Code != CodeSchemaNotFound {
 		t.Fatalf("a field the schema lacks")
 	}
-	if issues := s.Get("bare").At("x").Validate(nil).Issues; len(issues) != 0 {
+	if issues := s.Get("bare").Field("x").Validate(nil).Issues; len(issues) != 0 {
 		// bare has no properties, so there is no field x to describe.
 		if issues[0].Code != CodeSchemaNotFound {
 			t.Fatalf("bare %v", issues)
@@ -120,7 +120,7 @@ func TestAFieldValidatedWithoutAValueIsAbsent(t *testing.T) {
 	if len(log.of("schema_not_found")) != 0 {
 		t.Fatalf("diagnostics %v", log.list)
 	}
-	issue := s.Get("nope").At("x").Validate("v").Issues[0]
+	issue := s.Get("nope").Field("x").Validate("v").Issues[0]
 	if issue.Code != CodeSchemaNotFound || len(log.of("schema_not_found")) != 1 {
 		t.Fatalf("missing schema %v", log.list)
 	}
@@ -262,7 +262,7 @@ func TestAViewFollowsTheInstancesContext(t *testing.T) {
 	  "subject": {"hash": "s", "type": "object", "properties": {"taxId": {"type": "string"}},
 	    "mutations": [{"key": "pro", "conditions": [{"attribute": "plan", "operator": "equals", "value": "pro"}],
 	      "operations": [{"op": "appendUnique", "path": ["required"], "value": "taxId"}]}]}}`)})
-	taxId := New(f).Get("subject").WithInput(map[string]any{}).At("taxId")
+	taxId := New(f).Get("subject").WithInput(map[string]any{}).Field("taxId")
 	if taxId.Constraints().Required {
 		t.Fatal("not required without the plan")
 	}
@@ -285,7 +285,7 @@ func TestAnOptionSourceMayGiveSchemasOptions(t *testing.T) {
 			return Option{Value: value, Fields: map[string]any{"title": "Utrecht"}}, nil
 		},
 	}
-	city := New(testInstance(t, nil)).Get("signUp", HandleOptions{OptionSources: []OptionSource{source}}).At("city")
+	city := New(testInstance(t, nil)).Get("signUp", HandleOptions{OptionSources: []OptionSource{source}}).Field("city")
 	suggestions, err := city.Search(context.Background(), "u")
 	if err != nil || len(suggestions) != 2 || suggestions[0].Value != "utrecht" || suggestions[0].Title() != "Utrecht" || suggestions[1].Title() != "Ede" {
 		t.Fatalf("search %v %v", suggestions, err)

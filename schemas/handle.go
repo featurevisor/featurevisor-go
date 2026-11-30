@@ -499,17 +499,17 @@ func (h *Handle) reportCheck(r *run, at located, code Code, c check, path []any)
 	return reporting.issues
 }
 
-// At gives the handle for a field at a path, such as "address.city", "items[].name" or "labels.*".
-func (h *Handle) At(path string) *Handle {
+// Field gives the handle for a field at a path, such as "address.city", "items[].name" or "labels.*".
+func (h *Handle) Field(path string) *Handle {
 	return h.handle(path, func() []step { return parsePath(path) })
 }
 
 // child gives the handle for one of an object's fields by its key, the same
-// handle At gives when the key reads as itself, and its own for a key such as
+// handle Field gives when the key reads as itself, and its own for a key such as
 // "a.b", "*" or "2024", which a path would read otherwise.
 func (h *Handle) child(key string) *Handle {
 	if readsAsKey(key) {
-		return h.At(key)
+		return h.Field(key)
 	}
 	return h.handle("\x00"+key, func() []step { return []step{{kind: stepKey, key: key}} })
 }

@@ -165,7 +165,7 @@ func inputsOf(conditions any, found func(path string)) {
 }
 
 // readsOf gives the fields, relative to a node, that the conditions of its
-// mutations and issues read, at any depth and through references, as At takes
+// mutations and issues read, at any depth and through references, as Field takes
 // paths: accountType, address.country or items[].room.
 func readsOf(value any, resolve resolver) []string {
 	reads := []string{}

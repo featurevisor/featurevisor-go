@@ -787,7 +787,7 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | `Validate`, `IsValid`, `Parse`                 | As on `s`, without the key                                                                             |
 | `ValidateContext`                              | Validation with your [checks in code](#check-in-code), under a `context.Context`                       |
-| `At(path)`                                     | The handle of one field, such as `At("displayName")`                                                   |
+| `Field(path)`                                  | The handle of one field, such as `Field("displayName")`                                                |
 | `Fields()`                                     | An object's fields' handles, in [order](#read-annotations), each with its `Name()`                     |
 | `Constraints()`, `FieldConstraints()`          | HTML validation attributes, `FieldConstraints()` by field path, [below](#read-constraints-and-choices) |
 | `Options()`, `FieldOptions()`, `Option(value)` | Its choices, `FieldOptions()` by field path, and one choice by value                                   |
@@ -798,17 +798,17 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 | `Subscribe(listener)`                          | A call when a [new datafile](#listen-for-changes) changes the schema                                   |
 | `Key()`, `Path()`, `Name()`                    | The schema's key, and the field's path and own name                                                    |
 
-`At` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
+`Field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
 
 ### Read constraints and choices
 
 `Constraints()` are named after HTML attributes:
 
 ```go
-signUp.At("displayName").Constraints()
+signUp.Field("displayName").Constraints()
 // {Required: true, MinLength: 2, MaxLength: 40}
 
-signUp.At("displayName").Constraints().Attributes()
+signUp.Field("displayName").Constraints().Attributes()
 // map[maxlength:40 minlength:2 required:true], for a template
 ```
 
@@ -821,7 +821,7 @@ signUp.At("displayName").Constraints().Attributes()
 `Options()` lists a field's choices in the order of its rules, each with what its [annotations](https://featurevisor.com/docs/schemas/#label-the-choices) say, and `Option(value)` finds one, for showing a value saved earlier:
 
 ```go
-country := signUp.At("country")
+country := signUp.Field("country")
 
 country.Options()           // nl, de and be, each with its fields
 option, _ := country.Option("nl")
@@ -855,8 +855,8 @@ values := map[string]any{
     "country":     "nl",
 }
 
-signUp.At("taxId").Constraints().Required                 // false
-signUp.WithInput(values).At("taxId").Constraints().Required // true
+signUp.Field("taxId").Constraints().Required                 // false
+signUp.WithInput(values).Field("taxId").Constraints().Required // true
 ```
 
 Every member follows the input, at every depth. `Reads()` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
@@ -929,7 +929,7 @@ signUp := s.Get("signUp", schemas.HandleOptions{
     }},
 })
 
-city := signUp.WithInput(map[string]any{"country": "nl"}).At("city")
+city := signUp.WithInput(map[string]any{"country": "nl"}).Field("city")
 
 suggestions, err := city.Search(ctx, "am")
 ```
@@ -969,7 +969,7 @@ A rule changed in your project reaches the browser and the server at their next 
 `Subscribe` calls back when a new datafile changes the schema, through a schema it references too, and returns a function that stops it:
 
 ```go
-stop := s.Get("signUp").At("country").Subscribe(func() {
+stop := s.Get("signUp").Field("country").Subscribe(func() {
     // render the choices again
 })
 ```
