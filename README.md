@@ -791,7 +791,7 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 | `Fields()`                                     | An object's fields' handles, in [order](#read-annotations), each with its `Name()`                     |
 | `Constraints()`, `FieldConstraints()`          | HTML validation attributes, `FieldConstraints()` by field path, [below](#read-constraints-and-choices) |
 | `Options()`, `FieldOptions()`, `Option(value)` | Its choices, `FieldOptions()` by field path, and one choice by value                                   |
-| `Kind()`                                       | What its rules make the field, such as `schemas.KindSelect`                                            |
+| `RenderAs()`                                   | What its rules say the field renders as, such as `schemas.RenderAsSelect`                              |
 | `Annotations()`                                | Its [annotations](#read-annotations)                                                                   |
 | `WithInput(input)`                             | The same handle with an [input](#follow-the-values-typed-so-far)                                       |
 | `Reads()`                                      | The fields its rules' conditions read                                                                  |
@@ -829,7 +829,7 @@ option.Title()              // "Netherlands"
 _, found := country.Option("fr") // false
 ```
 
-A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `Kind()` answers the switch every generic form writes, from the field's rules alone: `KindText`, `KindDateTime`, `KindVersion`, `KindNumber`, `KindBoolean`, `KindSelect`, `KindMultiselect`, `KindObject` or `KindList`. Your own annotation, such as `input: select`, still wins over it.
+A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `RenderAs()` answers the switch every generic form writes, from the field's rules alone: `RenderAsText`, `RenderAsDateTime`, `RenderAsVersion`, `RenderAsNumber`, `RenderAsBoolean`, `RenderAsSelect`, `RenderAsMultiselect`, `RenderAsObject` or `RenderAsList`. Your own annotation, such as `input: select`, still wins over it.
 
 ### Read annotations
 

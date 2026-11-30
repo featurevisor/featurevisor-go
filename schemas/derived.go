@@ -300,9 +300,9 @@ func fieldKeysOf(value any, resolve resolver) []string {
 	return ordered
 }
 
-// kindOfField gives what a node's rules make a field, or empty for a oneOf of shapes.
+// renderAsOf gives what a node's rules say a field renders as, or empty for a oneOf of shapes.
 // chain holds the nodes on the way, so a schema that comes back to itself, such as a list of such lists, stops.
-func kindOfField(value any, resolve resolver, chain []uintptr) Kind {
+func renderAsOf(value any, resolve resolver, chain []uintptr) RenderAs {
 	resolved := resolveNode(value, resolve)
 	if resolved == nil || onWay(chain, resolved) {
 		return ""
@@ -312,14 +312,14 @@ func kindOfField(value any, resolve resolver, chain []uintptr) Kind {
 	_, isConst := resolved["const"]
 	if isEnum || isConst || isConstList(resolved, resolve) {
 		if values, listed := valuesOf(resolved, resolve); isBooleanChoice(values, listed) {
-			return KindBoolean
+			return RenderAsBoolean
 		}
-		return KindSelect
+		return RenderAsSelect
 	}
 	if _, isOneOf := asList(resolved["oneOf"]); isOneOf {
 		// A nullable field is what its other branch is.
 		if rules := nonNullBranch(resolved, resolve); rules != nil {
-			return kindOfField(rules, resolve, chain)
+			return renderAsOf(rules, resolve, chain)
 		}
 		return ""
 	}
@@ -327,23 +327,23 @@ func kindOfField(value any, resolve resolver, chain []uintptr) Kind {
 	case "string":
 		switch resolved["format"] {
 		case "date-time":
-			return KindDateTime
+			return RenderAsDateTime
 		case "semver":
-			return KindVersion
+			return RenderAsVersion
 		}
-		return KindText
+		return RenderAsText
 	case "array":
-		if kindOfField(resolved["items"], resolve, chain) == KindSelect {
-			return KindMultiselect
+		if renderAsOf(resolved["items"], resolve, chain) == RenderAsSelect {
+			return RenderAsMultiselect
 		}
-		return KindList
+		return RenderAsList
 	case "integer", "number":
-		return KindNumber
+		return RenderAsNumber
 	case "boolean":
-		return KindBoolean
+		return RenderAsBoolean
 	}
 	if isObjectNode(resolved) {
-		return KindObject
+		return RenderAsObject
 	}
 	return ""
 }

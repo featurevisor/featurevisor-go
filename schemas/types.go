@@ -295,17 +295,17 @@ func (option Option) Title() string {
 	return title
 }
 
-// Kind is what a field's rules make it, for choosing an input.
-type Kind string
+// RenderAs is what a field's rules say it renders as, for choosing an input.
+type RenderAs string
 
 const (
-	KindText        Kind = "text"
-	KindDateTime    Kind = "date-time"
-	KindVersion     Kind = "version"
-	KindNumber      Kind = "number"
-	KindBoolean     Kind = "boolean"
-	KindSelect      Kind = "select"
-	KindMultiselect Kind = "multiselect"
-	KindObject      Kind = "object"
-	KindList        Kind = "list"
+	RenderAsText        RenderAs = "text"
+	RenderAsDateTime    RenderAs = "date-time"
+	RenderAsVersion     RenderAs = "version"
+	RenderAsNumber      RenderAs = "number"
+	RenderAsBoolean     RenderAs = "boolean"
+	RenderAsSelect      RenderAs = "select"
+	RenderAsMultiselect RenderAs = "multiselect"
+	RenderAsObject      RenderAs = "object"
+	RenderAsList        RenderAs = "list"
 )

@@ -683,10 +683,10 @@ func (h *Handle) Option(value any) (Option, bool) {
 	return Option{}, false
 }
 
-// Kind gives what the rules make the field, for choosing an input, or empty for a oneOf of shapes.
-func (h *Handle) Kind() Kind {
-	kind, _ := h.derive("kind", func(node any, _ bool) any { return kindOfField(node, h.store(), nil) }).(Kind)
-	return kind
+// RenderAs gives what the rules say the field renders as, for choosing an input, or empty for a oneOf of shapes.
+func (h *Handle) RenderAs() RenderAs {
+	renderAs, _ := h.derive("renderAs", func(node any, _ bool) any { return renderAsOf(node, h.store(), nil) }).(RenderAs)
+	return renderAs
 }
 
 // source gives the option source for this handle's field, the first whose path names it, or names the items of the list it is.

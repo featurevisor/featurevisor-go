@@ -77,10 +77,10 @@ func TestAWalkStopsOnlyAtASchemaThatComesBackToItself(t *testing.T) {
 		t.Fatalf("constraints %v", constraints)
 	}
 	// A list of such lists has a kind, in a handle, a field's and a view's.
-	if s.Get("tree").Kind() != KindList || s.Get("lists").Field("rows").Kind() != KindList || s.Get("tree").WithInput([]any{}).Kind() != KindList {
+	if s.Get("tree").RenderAs() != RenderAsList || s.Get("lists").Field("rows").RenderAs() != RenderAsList || s.Get("tree").WithInput([]any{}).RenderAs() != RenderAsList {
 		t.Fatal("kind of a list of lists")
 	}
-	if s.Get("lists").WithInput(map[string]any{"rows": []any{}}).Field("rows").Kind() != KindList {
+	if s.Get("lists").WithInput(map[string]any{"rows": []any{}}).Field("rows").RenderAs() != RenderAsList {
 		t.Fatal("kind of a list of lists in a view")
 	}
 }

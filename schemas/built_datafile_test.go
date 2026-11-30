@@ -131,12 +131,12 @@ func TestBuiltDatafileDescribesFieldsAsJavaScriptDoes(t *testing.T) {
 		if canonical(actualKeys) != canonical(keys) {
 			t.Fatalf("%s field keys %v, expected %v", name, actualKeys, keys)
 		}
-		kind := any(string(handle.Kind()))
-		if handle.Kind() == "" {
-			kind = nil
+		renderAs := any(string(handle.RenderAs()))
+		if handle.RenderAs() == "" {
+			renderAs = nil
 		}
-		if canonical(kind) != canonical(wanted["kind"]) {
-			t.Fatalf("%s kind %v, expected %v", name, kind, wanted["kind"])
+		if canonical(renderAs) != canonical(wanted["renderAs"]) {
+			t.Fatalf("%s renderAs %v, expected %v", name, renderAs, wanted["renderAs"])
 		}
 		if canonical(handle.Reads()) != canonical(wanted["reads"]) {
 			t.Fatalf("%s reads %v, expected %v", name, handle.Reads(), wanted["reads"])
@@ -145,7 +145,7 @@ func TestBuiltDatafileDescribesFieldsAsJavaScriptDoes(t *testing.T) {
 			t.Fatalf("%s annotations %v, expected %v", name, handle.Annotations(), wanted["annotations"])
 		}
 		var constraints, options any
-		if handle.Kind() == KindObject {
+		if handle.RenderAs() == RenderAsObject {
 			byField := map[string]any{}
 			for field, value := range handle.FieldConstraints() {
 				byField[field] = constraintsMap(value)
