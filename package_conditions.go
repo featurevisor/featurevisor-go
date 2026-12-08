@@ -289,10 +289,11 @@ func (d *instanceEvaluationDataProvider) packageConditionsUnsupported(
 	kind string,
 	key string,
 ) (string, bool) {
-	cacheKey := packageCheckKey{identity, readerNames(readers)}
 	cacheable := identity.text != "" || identity.object != 0
 	found, checked := "", false
+	var cacheKey packageCheckKey
 	if cacheable {
+		cacheKey = packageCheckKey{identity, readerNames(readers)}
 		var check packageCheck
 		d.packageChecksMu.RLock()
 		check, checked = d.packageChecks[cacheKey]
@@ -307,6 +308,10 @@ func (d *instanceEvaluationDataProvider) packageConditionsUnsupported(
 	}
 	if checked && found == "" {
 		return "", false
+	}
+	if !cacheable {
+		// Named only now, so conditions with nothing to keep a check by pay nothing for it.
+		cacheKey.readers = readerNames(readers)
 	}
 	d.packageChecksMu.Lock()
 	defer d.packageChecksMu.Unlock()
