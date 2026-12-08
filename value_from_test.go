@@ -149,6 +149,68 @@ func TestReadsInsideASegmentUseTheDependencySession(t *testing.T) {
 	}
 }
 
+func TestASegmentKeepsWhetherItsConditionsReadAttributesAlone(t *testing.T) {
+	level := LogLevelFatal
+	f := CreateFeaturevisor(FeaturevisorOptions{
+		Datafile: `{"schemaVersion":"4","revision":"1",
+		 "segments":{"grouped":{"conditions":[{"or":[{"attribute":"country","operator":"equals","value":"nl"},{"not":[{"attribute":"device","operator":"equals","value":"desktop"}]}]}]},
+		   "twoAttributes":{"conditions":{"attribute":"shipping","operator":"notEquals","valueFrom":{"attribute":"billing"}}},
+		   "readsVariable":{"conditions":{"attribute":"cartTotal","operator":"greaterThanOrEquals","valueFrom":{"variable":"threshold"}}},
+		   "variable":{"conditions":[{"variable":"threshold","operator":"equals","value":4000}]},
+		   "feature":{"conditions":[{"attribute":"country","operator":"equals","value":"nl"},{"feature":"banner"}]}},
+		 "features":{"banner":{"bucketBy":"userId","traffic":[{"key":"rule","conditions":"*","percentage":100000}]}},
+		 "variables":{"threshold":{"type":"integer","defaultValue":4000}}}`,
+		LogLevel: &level,
+	})
+	defer f.Close()
+	for key, want := range map[string]bool{"grouped": true, "twoAttributes": true, "readsVariable": false, "variable": false, "feature": false} {
+		if actual := f.instanceEvaluationDataProvider.getSegmentForEvaluation(key).attributeOnly; actual != want {
+			t.Errorf("%s: expected %v, got %v", key, want, actual)
+		}
+	}
+}
+
+func TestAPackageThatChangesItsConditionsGetsAnswersForThem(t *testing.T) {
+	level := LogLevelWarn
+	others := []string{}
+	f := CreateFeaturevisor(FeaturevisorOptions{
+		Datafile: `{"schemaVersion":"4","revision":"1","segments":{},"features":{}}`,
+		Context:  Context{"country": "nl"},
+		LogLevel: &level,
+		OnDiagnostic: func(diagnostic FeaturevisorDiagnostic) {
+			others = append(others, diagnostic.Code)
+		},
+	})
+	defer f.Close()
+	var api FeaturevisorModuleApi
+	f.AddModule(&FeaturevisorModule{Name: "package", Setup: func(moduleApi FeaturevisorModuleApi) { api = moduleApi }})
+	readers := map[string]ConditionReader{"input": func(string) (interface{}, bool) { return "nl", true }}
+	leaf := map[string]interface{}{"attribute": "country", "operator": "equals", "value": "nl"}
+	read := map[string]interface{}{"input": "country", "operator": "equals", "value": "be"}
+	conditions := []interface{}{map[string]interface{}{"or": []interface{}{leaf, read}}}
+	match := func() (matched bool) {
+		api.Evaluate(PackageEvaluationRequest{Type: "schema", Key: "signUp"}, func(scope PackageEvaluationScope) {
+			matched = scope.MatchConditions(conditions, readers)
+		})
+		return matched
+	}
+	if !match() {
+		t.Fatal("expected the first match")
+	}
+	// The same objects, changed after the first match, are matched as they are now.
+	leaf["value"] = "de"
+	if match() {
+		t.Fatal("expected no match once the attribute's value changed")
+	}
+	read["value"] = "nl"
+	if !match() {
+		t.Fatal("expected a match once the input's value changed")
+	}
+	if len(others) > 0 {
+		t.Fatalf("unexpected diagnostics %v", others)
+	}
+}
+
 func TestPackageReadersStayWithThePackage(t *testing.T) {
 	// A variable a package's conditions read is evaluated as itself. Its own override
 	// reads another variable through valueFrom, which the package's reader named

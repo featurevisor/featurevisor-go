@@ -17,6 +17,14 @@ type normalizedEntitySlot struct {
 	value interface{}
 }
 
+// evaluationSegment is a segment as evaluations read it, with whether its
+// conditions read attributes alone, and so need no dependency session, worked
+// out once when it is normalized. Segments the SDK hands out never carry it.
+type evaluationSegment struct {
+	Segment
+	attributeOnly bool
+}
+
 func (invalidSelector) MarshalJSON() ([]byte, error) { return []byte(`{"or":[]}`), nil }
 func (nullSelector) MarshalJSON() ([]byte, error)    { return []byte(`null`), nil }
 
@@ -302,7 +310,7 @@ func (d *instanceEvaluationDataProvider) normalizedEntity(kind, key string, raw 
 		case Feature:
 			slot.value = &entity
 		case Segment:
-			slot.value = &entity
+			slot.value = &evaluationSegment{Segment: entity, attributeOnly: attributeOnly(entity.Conditions)}
 		case GlobalVariable:
 			slot.value = &entity
 		}

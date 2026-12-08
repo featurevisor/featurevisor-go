@@ -107,7 +107,7 @@ func (d *instanceEvaluationDataProvider) GetSegment(segmentKey SegmentKey) *Segm
 		return nil
 	}
 
-	segment = *d.normalizedEntity("segment", segmentKey, segment).(*Segment)
+	segment = d.normalizedEntity("segment", segmentKey, segment).(*evaluationSegment).Segment
 	if cloned, ok := cloneMemoValue(reflect.ValueOf(segment.Conditions), 0); ok && cloned.IsValid() {
 		segment.Conditions = cloned.Interface()
 	}
@@ -115,12 +115,12 @@ func (d *instanceEvaluationDataProvider) GetSegment(segmentKey SegmentKey) *Segm
 	return &segment
 }
 
-func (d *instanceEvaluationDataProvider) getSegmentForEvaluation(segmentKey SegmentKey) *Segment {
+func (d *instanceEvaluationDataProvider) getSegmentForEvaluation(segmentKey SegmentKey) *evaluationSegment {
 	segment, exists := d.segments[segmentKey]
 	if !exists {
 		return nil
 	}
-	return d.normalizedEntity("segment", segmentKey, segment).(*Segment)
+	return d.normalizedEntity("segment", segmentKey, segment).(*evaluationSegment)
 }
 
 // GetFeatureKeys returns all feature keys
@@ -452,7 +452,7 @@ func (d *instanceEvaluationDataProvider) AllSegmentsAreMatched(groupSegments int
 	if segmentKey, ok := groupSegments.(string); ok {
 		segment := d.getSegmentForEvaluation(SegmentKey(segmentKey))
 		if segment != nil {
-			matched := d.SegmentIsMatched(segment, context)
+			matched := d.SegmentIsMatched(&segment.Segment, context)
 			d.diagnostics.Debug("checked single segment", logDetails{
 				"segment": segmentKey,
 				"matched": matched,

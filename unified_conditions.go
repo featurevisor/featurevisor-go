@@ -35,7 +35,7 @@ func matchConditions(value interface{}, dependencies *evaluateDependencies) bool
 		if _, invalid := segment.Conditions.(invalidSelector); invalid {
 			panic(selectorParseFailure{})
 		}
-		if attributeOnly(segment.Conditions) {
+		if segment.attributeOnly {
 			return d.AllConditionsAreMatched(segment.Conditions, dependencies.Context)
 		}
 		if dependencies.session == nil {
