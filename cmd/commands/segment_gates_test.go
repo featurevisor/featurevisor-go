@@ -139,3 +139,38 @@ func TestAttributeSegmentChainsCanOmitEnvironmentButDependentOnesCannot(t *testi
 		t.Fatal("dependent segment accepted an absent selected datafile")
 	}
 }
+
+func TestSegmentChecksFollowWhatValueFromReads(t *testing.T) {
+	content := segmentTestContent(t, `{"schemaVersion":"4","revision":"value-from","segments":{},"features":{"shipping":{"bucketBy":"userId","variablesSchema":{"minimumOrder":{"type":"integer","defaultValue":2500}},"traffic":[{"key":"all","conditions":"*","percentage":100000}]}},"variables":{"threshold":{"type":"integer","defaultValue":4000}}}`)
+	// Two attributes compared need nothing from the datafile, and match as the SDK does.
+	abroad := map[string]interface{}{"abroad": map[string]interface{}{"conditions": map[string]interface{}{"attribute": "shipping", "operator": "notEquals", "valueFrom": map[string]interface{}{"attribute": "billing"}}}}
+	test := map[string]interface{}{"_segments": abroad}
+	for _, check := range []struct {
+		context map[string]interface{}
+		want    bool
+	}{{map[string]interface{}{"shipping": "nl", "billing": "de"}, true}, {map[string]interface{}{"billing": "de"}, false}} {
+		assertion := map[string]interface{}{"context": check.context, "expectedToMatch": check.want}
+		if result := runSegmentSpec(assertion, "abroad", test, nil, map[string]interface{}{}, "error"); result.HasError {
+			t.Fatal(result.Errors)
+		}
+	}
+	// A variable or a feature's variable on the other side needs the datafile, and must be in it.
+	for _, from := range []map[string]interface{}{{"variable": "threshold"}, {"feature": "shipping", "variable": "minimumOrder"}} {
+		definitions := map[string]interface{}{"express": map[string]interface{}{"conditions": map[string]interface{}{"attribute": "cartTotal", "operator": "greaterThanOrEquals", "valueFrom": from}}}
+		assertion := map[string]interface{}{"context": map[string]interface{}{"cartTotal": float64(4500)}, "expectedToMatch": true}
+		if !segmentNeedsDatafile("express", definitions) {
+			t.Fatalf("%v needs no datafile", from)
+		}
+		if result := runSegmentWithSDK(assertion, "express", definitions, content, "error"); result.HasError {
+			t.Fatal(result.Errors)
+		}
+		empty := segmentTestContent(t, `{"schemaVersion":"4","revision":"empty","segments":{},"features":{},"variables":{}}`)
+		if result := runSegmentWithSDK(assertion, "express", definitions, empty, "error"); !result.HasError || !strings.Contains(result.Errors, "missing from selected datafile") {
+			t.Fatalf("%v read from a datafile without it: %#v", from, result)
+		}
+	}
+	missingVariable := map[string]interface{}{"express": map[string]interface{}{"conditions": map[string]interface{}{"attribute": "cartTotal", "operator": "greaterThanOrEquals", "valueFrom": map[string]interface{}{"feature": "shipping", "variable": "absent"}}}}
+	if err := validateSegmentReferences("express", missingVariable, content); err == nil || !strings.Contains(err.Error(), `variable "absent" is missing from feature "shipping"`) {
+		t.Fatalf("a feature's absent variable passed preflight: %v", err)
+	}
+}
