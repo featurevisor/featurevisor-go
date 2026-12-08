@@ -41,7 +41,7 @@ func TestNativeTimestampBoundsAndInvalidOperands(t *testing.T) {
 		time.Date(10000, 1, 1, 0, 0, 0, 0, time.FixedZone("positive", 3600)),
 		time.Date(1, 1, 1, 0, 0, 0, 0, time.FixedZone("positive", 3600)),
 		time.Date(9999, 12, 31, 23, 59, 59, 0, time.FixedZone("negative", -3600)),
-		"2026-01-01", "2026-01-01T00:00:00", 1767225600000, nil,
+		"2026-01-01", "2026-01-01T00:00:00", int64(1767225600000), nil,
 	}
 	for _, offset := range []int{-50401, 50401, -54000, 54000} {
 		invalid = append(invalid, time.Date(2026, 1, 1, 0, 0, 0, 0, time.FixedZone("invalid", offset)))
