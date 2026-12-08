@@ -447,3 +447,20 @@ func TestPackageConditionsBuiltFromGoTypesAreCheckedAsTheyAre(t *testing.T) {
 		t.Fatalf("reported %d times", len(got))
 	}
 }
+
+func TestPackageReportsAreKeptPerEntryNotPerText(t *testing.T) {
+	f, api, recorded := packageConditionsInstance(t)
+	defer f.Close()
+	for index := 0; index < 50; index++ {
+		api.MatchConditions(fmt.Sprintf(`{"attribute":"country","operator":"equalsIgnoringCase","value":"%d"}`, index), nil, MatchConditionsOptions{Type: "schema", Key: "entry"})
+	}
+	if got := recorded.code("condition_unsupported"); len(got) != 1 {
+		t.Fatalf("reported %d times", len(got))
+	}
+	provider := f.dataProvider()
+	provider.packageChecksMu.RLock()
+	defer provider.packageChecksMu.RUnlock()
+	if len(provider.packageReports) != 1 || len(provider.packageChecks) != 50 {
+		t.Fatalf("kept %d reports and %d checks", len(provider.packageReports), len(provider.packageChecks))
+	}
+}

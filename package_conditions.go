@@ -257,12 +257,17 @@ type packageCheckKey struct {
 type packageCheck struct {
 	found string
 	// object keeps conditions given as a map or a list alive while their check
-	// is kept, so their address names nothing else.
+	// is kept, so their address names nothing else. With packageChecksLimit, the
+	// cache pins up to 4,096 such objects while a datafile is loaded, and lets
+	// them go when the next datafile is set.
 	object interface{}
 }
 
+// packageReportKey is what a construct is reported once for: the package's
+// entry, its readers and the construct, apart from the text that held it, so
+// the reports kept stay as few as the entries and constructs.
 type packageReportKey struct {
-	kind, key, readers, text, construct string
+	kind, key, readers, construct string
 }
 
 // packageChecksLimit bounds the checks kept for conditions a package makes up
@@ -272,10 +277,11 @@ const packageChecksLimit = 4096
 
 // packageConditionsUnsupported returns the first construct in a package's
 // conditions that neither this SDK nor the package's readers know, and whether
-// to report it, which happens once per entry, construct and reader names for
+// to report it, which happens once per entry, reader names and construct for
 // the datafile. Conditions are checked once per set of reader names, and a
-// check that found nothing costs one lookup after that. Conditions built in
-// code from typed values, such as a PlainCondition, are checked on each call.
+// check costs one lookup after that. Conditions with nothing to keep a check
+// by, such as a segment key or conditions built from Go types, are checked on
+// each call, and take no lock when they hold nothing unknown.
 func (d *instanceEvaluationDataProvider) packageConditionsUnsupported(
 	conditions interface{},
 	identity packageConditionsIdentity,
@@ -285,18 +291,26 @@ func (d *instanceEvaluationDataProvider) packageConditionsUnsupported(
 ) (string, bool) {
 	cacheKey := packageCheckKey{identity, readerNames(readers)}
 	cacheable := identity.text != "" || identity.object != 0
+	found, checked := "", false
 	if cacheable {
+		var check packageCheck
 		d.packageChecksMu.RLock()
-		check, checked := d.packageChecks[cacheKey]
+		check, checked = d.packageChecks[cacheKey]
 		d.packageChecksMu.RUnlock()
-		if checked && check.found == "" {
+		found = check.found
+	}
+	if !checked {
+		found = findUnsupportedCondition(conditions, readers)
+		if found == "" && !cacheable {
 			return "", false
 		}
 	}
-	found := findUnsupportedCondition(conditions, readers)
+	if checked && found == "" {
+		return "", false
+	}
 	d.packageChecksMu.Lock()
 	defer d.packageChecksMu.Unlock()
-	if _, checked := d.packageChecks[cacheKey]; cacheable && !checked && len(d.packageChecks) < packageChecksLimit {
+	if _, kept := d.packageChecks[cacheKey]; cacheable && !kept && len(d.packageChecks) < packageChecksLimit {
 		if d.packageChecks == nil {
 			d.packageChecks = map[packageCheckKey]packageCheck{}
 		}
@@ -309,7 +323,7 @@ func (d *instanceEvaluationDataProvider) packageConditionsUnsupported(
 	if found == "" {
 		return "", false
 	}
-	report := packageReportKey{kind, key, cacheKey.readers, identity.text, found}
+	report := packageReportKey{kind, key, cacheKey.readers, found}
 	if d.packageReports[report] {
 		return found, false
 	}
