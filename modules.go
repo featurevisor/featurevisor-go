@@ -66,7 +66,10 @@ type PackageEvaluationRequest struct {
 	Context Context
 }
 
-// PackageEvaluationScope is what a package evaluation's body reads with.
+// PackageEvaluationScope is what a package evaluation's body reads with. Its
+// conditions answer in one dependency session, which is not safe to use from
+// several goroutines at once, so call a scope only from the goroutine running
+// its body. Separate package evaluations are safe from many goroutines.
 type PackageEvaluationScope struct {
 	// Context is the context after every module's BeforeEvaluation, as a getter's conditions see it.
 	Context Context

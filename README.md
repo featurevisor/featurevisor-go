@@ -134,7 +134,7 @@ Create one instance and reuse it. On a server that handles many users, give each
 
 ### Concurrency
 
-Evaluations are safe from many goroutines once an instance is set up. Apply changes, such as `SetDatafile`, `SetContext`, `SetStickyFeatures`, `SetStickyVariables`, `AddModule`, `RemoveModule` and `Close`, from one goroutine at a time, never during evaluations. Module, event and diagnostic callbacks synchronize any state of their own.
+Evaluations are safe from many goroutines once an instance is set up. A package evaluation's scope is the exception: its conditions answer in one dependency session, so use it only on the goroutine that runs its body. Apply changes, such as `SetDatafile`, `SetContext`, `SetStickyFeatures`, `SetStickyVariables`, `AddModule`, `RemoveModule` and `Close`, from one goroutine at a time, never during evaluations. Module, event and diagnostic callbacks synchronize any state of their own.
 
 ## Context
 
