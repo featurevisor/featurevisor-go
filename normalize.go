@@ -12,6 +12,13 @@ type invalidSelector struct{}
 type selectorParseFailure struct{}
 type nullSelector struct{}
 
+// entityIdentity names a normalized definition by its kind, "feature",
+// "segment" or "variable", and its key. A struct rather than joined text, so
+// looking a definition up on every read allocates nothing.
+type entityIdentity struct {
+	kind, key string
+}
+
 type normalizedEntitySlot struct {
 	mu    sync.Mutex
 	value interface{}
@@ -289,7 +296,7 @@ func normalizeLegacyDatafile(data DatafileContent) (DatafileContent, []Featurevi
 }
 
 func (d *instanceEvaluationDataProvider) normalizedEntity(kind, key string, raw interface{}) interface{} {
-	identity := kind + ":" + key
+	identity := entityIdentity{kind, key}
 	d.entityMu.Lock()
 	if value, exists := d.entities[identity]; exists {
 		d.entityMu.Unlock()

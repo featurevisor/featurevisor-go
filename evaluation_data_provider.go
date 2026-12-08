@@ -24,8 +24,8 @@ type forceResult struct {
 // instanceEvaluationDataProvider provides functionality to read and query datafile content
 type instanceEvaluationDataProvider struct {
 	entityMu          sync.Mutex
-	entities          map[string]interface{}
-	entitySlots       map[string]*normalizedEntitySlot
+	entities          map[entityIdentity]interface{}
+	entitySlots       map[entityIdentity]*normalizedEntitySlot
 	schemaVersion     string
 	revision          string
 	segments          map[SegmentKey]Segment
@@ -51,8 +51,8 @@ type instanceEvaluationDataProvider struct {
 // newInstanceEvaluationDataProvider creates an evaluation data provider.
 func newInstanceEvaluationDataProvider(options instanceEvaluationDataProviderOptions) *instanceEvaluationDataProvider {
 	return &instanceEvaluationDataProvider{
-		entities:          make(map[string]interface{}),
-		entitySlots:       make(map[string]*normalizedEntitySlot),
+		entities:          make(map[entityIdentity]interface{}),
+		entitySlots:       make(map[entityIdentity]*normalizedEntitySlot),
 		schemaVersion:     options.Datafile.SchemaVersion,
 		revision:          options.Datafile.Revision,
 		segments:          options.Datafile.Segments,
@@ -143,7 +143,7 @@ func (d *instanceEvaluationDataProvider) GetFeature(featureKey FeatureKey) *Feat
 }
 
 func (d *instanceEvaluationDataProvider) getFeatureForEvaluation(featureKey FeatureKey) *Feature {
-	identity := "feature:" + featureKey
+	identity := entityIdentity{"feature", featureKey}
 	d.entityMu.Lock()
 	if cached, exists := d.entities[identity]; exists {
 		d.entityMu.Unlock()

@@ -258,7 +258,7 @@ func (i *Featurevisor) SetDatafile(datafile interface{}, replace ...bool) bool {
 		old := i.instanceEvaluationDataProvider
 		old.entityMu.Lock()
 		retain := func(kind, key string) {
-			identity := kind + ":" + key
+			identity := entityIdentity{kind, key}
 			slot := old.entitySlots[identity]
 			if slot == nil {
 				slot = &normalizedEntitySlot{value: old.entities[identity]}
