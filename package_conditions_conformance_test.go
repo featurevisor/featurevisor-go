@@ -35,8 +35,8 @@ func TestPackageConditionsConformance(t *testing.T) {
 	if fixture.Kind != "featurevisor.sdk-package-conditions" || fixture.SchemaVersion != 1 || len(fixture.Cases) == 0 {
 		t.Fatalf("unsupported fixture %s %d", fixture.Kind, fixture.SchemaVersion)
 	}
-	if len(fixture.Cases) != 40 {
-		t.Fatalf("expected 40 cases, found %d", len(fixture.Cases))
+	if len(fixture.Cases) != 42 {
+		t.Fatalf("expected 42 cases, found %d", len(fixture.Cases))
 	}
 	for _, testCase := range fixture.Cases {
 		t.Run(testCase.Name, func(t *testing.T) {
