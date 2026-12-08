@@ -24,8 +24,8 @@ type forceResult struct {
 // instanceEvaluationDataProvider provides functionality to read and query datafile content
 type instanceEvaluationDataProvider struct {
 	entityMu          sync.Mutex
-	entities          map[entityIdentity]interface{}
-	entitySlots       map[entityIdentity]*normalizedEntitySlot
+	entities          [entityKinds]map[string]interface{}
+	entitySlots       [entityKinds]map[string]*normalizedEntitySlot
 	schemaVersion     string
 	revision          string
 	segments          map[SegmentKey]Segment
@@ -51,8 +51,6 @@ type instanceEvaluationDataProvider struct {
 // newInstanceEvaluationDataProvider creates an evaluation data provider.
 func newInstanceEvaluationDataProvider(options instanceEvaluationDataProviderOptions) *instanceEvaluationDataProvider {
 	return &instanceEvaluationDataProvider{
-		entities:          make(map[entityIdentity]interface{}),
-		entitySlots:       make(map[entityIdentity]*normalizedEntitySlot),
 		schemaVersion:     options.Datafile.SchemaVersion,
 		revision:          options.Datafile.Revision,
 		segments:          options.Datafile.Segments,
@@ -107,7 +105,7 @@ func (d *instanceEvaluationDataProvider) GetSegment(segmentKey SegmentKey) *Segm
 		return nil
 	}
 
-	segment = d.normalizedEntity("segment", segmentKey, segment).(*evaluationSegment).Segment
+	segment = d.normalizedEntity(segmentEntity, segmentKey, segment).(*evaluationSegment).Segment
 	if cloned, ok := cloneMemoValue(reflect.ValueOf(segment.Conditions), 0); ok && cloned.IsValid() {
 		segment.Conditions = cloned.Interface()
 	}
@@ -120,7 +118,7 @@ func (d *instanceEvaluationDataProvider) getSegmentForEvaluation(segmentKey Segm
 	if !exists {
 		return nil
 	}
-	return d.normalizedEntity("segment", segmentKey, segment).(*evaluationSegment)
+	return d.normalizedEntity(segmentEntity, segmentKey, segment).(*evaluationSegment)
 }
 
 // GetFeatureKeys returns all feature keys
@@ -143,9 +141,8 @@ func (d *instanceEvaluationDataProvider) GetFeature(featureKey FeatureKey) *Feat
 }
 
 func (d *instanceEvaluationDataProvider) getFeatureForEvaluation(featureKey FeatureKey) *Feature {
-	identity := entityIdentity{"feature", featureKey}
 	d.entityMu.Lock()
-	if cached, exists := d.entities[identity]; exists {
+	if cached, exists := d.entities[featureEntity][featureKey]; exists {
 		d.entityMu.Unlock()
 		return cached.(*Feature)
 	}
@@ -155,7 +152,7 @@ func (d *instanceEvaluationDataProvider) getFeatureForEvaluation(featureKey Feat
 		return nil
 	}
 
-	return d.normalizedEntity("feature", featureKey, feature).(*Feature)
+	return d.normalizedEntity(featureEntity, featureKey, feature).(*Feature)
 }
 
 // GetGlobalVariableKeys returns all independently evaluated variable keys.
@@ -173,7 +170,7 @@ func (d *instanceEvaluationDataProvider) GetGlobalVariable(variableKey GlobalVar
 	if !exists {
 		return nil
 	}
-	variable = *d.normalizedEntity("variable", variableKey, variable).(*GlobalVariable)
+	variable = *d.normalizedEntity(variableEntity, variableKey, variable).(*GlobalVariable)
 	return &variable
 }
 

@@ -12,12 +12,20 @@ type invalidSelector struct{}
 type selectorParseFailure struct{}
 type nullSelector struct{}
 
-// entityIdentity names a normalized definition by its kind, "feature",
-// "segment" or "variable", and its key. A struct rather than joined text, so
-// looking a definition up on every read allocates nothing.
-type entityIdentity struct {
-	kind, key string
-}
+// entityKind picks the cache of normalized definitions of one kind. Each kind
+// has a map of its own keyed by the definition's key, so looking a definition
+// up on every read hashes only its key and allocates nothing.
+type entityKind uint8
+
+const (
+	featureEntity entityKind = iota
+	segmentEntity
+	variableEntity
+	entityKinds
+)
+
+// entityKindNames are the kinds as diagnostics name them.
+var entityKindNames = [entityKinds]string{"feature", "segment", "variable"}
 
 type normalizedEntitySlot struct {
 	mu    sync.Mutex
@@ -305,23 +313,22 @@ func normalizeLegacyDatafile(data DatafileContent) (DatafileContent, []Featurevi
 	return data, errors
 }
 
-func (d *instanceEvaluationDataProvider) normalizedEntity(kind, key string, raw interface{}) interface{} {
-	identity := entityIdentity{kind, key}
+func (d *instanceEvaluationDataProvider) normalizedEntity(kind entityKind, key string, raw interface{}) interface{} {
 	d.entityMu.Lock()
-	if value, exists := d.entities[identity]; exists {
+	if value, exists := d.entities[kind][key]; exists {
 		d.entityMu.Unlock()
 		return value
 	}
-	slot := d.entitySlots[identity]
+	slot := d.entitySlots[kind][key]
 	if slot == nil {
 		slot = &normalizedEntitySlot{}
-		d.entitySlots[identity] = slot
+		d.slotsOf(kind)[key] = slot
 	}
 	d.entityMu.Unlock()
 	slot.mu.Lock()
 	var diagnostics []FeaturevisorDiagnostic
 	if slot.value == nil {
-		n := entityNormalizer{kind: kind, key: key, check: true}
+		n := entityNormalizer{kind: entityKindNames[kind], key: key, check: true}
 		value, errors := n.normalize(raw, false, d.featurevisorVersion)
 		diagnostics = errors
 		switch entity := value.(type) {
@@ -337,10 +344,29 @@ func (d *instanceEvaluationDataProvider) normalizedEntity(kind, key string, raw 
 	value := slot.value
 	slot.mu.Unlock()
 	d.entityMu.Lock()
-	d.entities[identity] = value
+	d.entitiesOf(kind)[key] = value
 	d.entityMu.Unlock()
 	for _, diagnostic := range diagnostics {
 		d.diagnostics.Log(diagnostic.Level, logMessage(diagnostic.Message), logDetails{"details": diagnostic.Details, "originalError": diagnostic.OriginalError, "code": diagnostic.Code})
 	}
 	return value
+}
+
+// entitiesOf returns the map of normalized definitions of a kind, made on first
+// use, so an instance that reads no definition of a kind makes no map for it.
+// Callers hold entityMu.
+func (d *instanceEvaluationDataProvider) entitiesOf(kind entityKind) map[string]interface{} {
+	if d.entities[kind] == nil {
+		d.entities[kind] = map[string]interface{}{}
+	}
+	return d.entities[kind]
+}
+
+// slotsOf returns the map of normalization slots of a kind, made on first use.
+// Callers hold entityMu.
+func (d *instanceEvaluationDataProvider) slotsOf(kind entityKind) map[string]*normalizedEntitySlot {
+	if d.entitySlots[kind] == nil {
+		d.entitySlots[kind] = map[string]*normalizedEntitySlot{}
+	}
+	return d.entitySlots[kind]
 }
