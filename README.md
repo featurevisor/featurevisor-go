@@ -1156,6 +1156,16 @@ Run `go test -run TestReadmeInitialization .` to compile and run the README's "C
 - Run `make verify-packages` before creating a release.
 - Create the matching releases on [GitHub](https://github.com/featurevisor/featurevisor-go/releases).
 
+### Release notes for 4.2.0
+
+Changes in 4.2.0 that an application may notice:
+
+- Conditions written for a newer release than the SDK, such as an operator, a key or a `valueFrom` source it does not know, fail closed and report `condition_unsupported`, in definitions and in a package's conditions alike.
+- A comparison can read its other side through `valueFrom`, from the context, a global variable or a feature's variable, and in a package's conditions from its readers.
+- A feature leaf whose `enabled` is text, or whose `variation` is a number, matched as if it were not there. It now does not match.
+- A feature's rules reading a variable the feature does not have failed the whole evaluation as a circular dependency. That variable now has no value, so the comparison does not match. A feature reading a variable it has from its own rules is still a cycle.
+- A comparison lint refuses, which Core never writes, does not match and never fails the evaluation: the next rule is tried, and `not` around it matches.
+
 ## License
 
 MIT © [Fahad Heylaal](https://fahad19.com)
