@@ -530,7 +530,7 @@ func evaluateRequiredVariable(required RequiredVariableOptions, dependencies eva
 // requiredVariableValueAtPath reads a compiled path into a variable's value,
 // and says whether the path found something. Object keys read own properties,
 // and on an array a canonical decimal reads an element and "length" its length.
-// Nothing is found in a variable with no value.
+// Nothing is found in a variable with no value, unless the caller reads it as null.
 func requiredVariableValueAtPath(value interface{}, present bool, compiled interface{}) (interface{}, bool) {
 	if compiled == nil {
 		return value, present
@@ -607,8 +607,13 @@ func requiredVariablesAreMatched(requirements []RequiredVariable, dependencies e
 			return false
 		}
 		value, present := evaluateRequiredVariable(leaf, dependencies)
-		// A variable with no value has always compared as null with a literal, unless a path reads into it.
-		value, exists := requiredVariableValueAtPath(value, present || leaf.Path == nil, leaf.Path)
+		// A variable with no value has always compared as null with a literal when it is
+		// read whole, with no path or an empty one, though not through a path into it.
+		whole := leaf.Path == nil
+		if path, isList := leaf.Path.([]interface{}); isList && len(path) == 0 {
+			whole = true
+		}
+		value, exists := requiredVariableValueAtPath(value, present || whole, leaf.Path)
 		conditionValue := (*ConditionValue)(nil)
 		if leaf.valueSet || leaf.Value != nil || (leaf.Operator != OperatorExists && leaf.Operator != OperatorNotExists && leaf.Operator != OperatorIsNull && leaf.Operator != OperatorNotNull) {
 			conditionValue = &leaf.Value

@@ -88,13 +88,17 @@ func TestAVariableWithNoValueIsMissingOnEitherSide(t *testing.T) {
 		// On the other side, only negative operators match.
 		`{"attribute":"cartTotal","operator":"notEquals","valueFrom":{"feature":"closed","variable":"threshold"}}`: true,
 		`{"attribute":"cartTotal","operator":"equals","valueFrom":{"feature":"closed","variable":"threshold"}}`:    false,
-		// Compared with a literal, a variable with no value is null, as it always was.
+		// Compared with a literal, a variable with no value read whole is null, as it always was,
+		// with no path or an empty one.
 		`{"variable":"threshold","feature":"closed","operator":"isNull"}`:              true,
 		`{"variable":"threshold","feature":"closed","operator":"equals","value":null}`: true,
-		// A path, even an empty one, finds nothing in it.
-		`{"variable":"threshold","feature":"closed","path":[],"operator":"isNull"}`:    false,
-		`{"variable":"threshold","feature":"closed","path":[],"operator":"notExists"}`: true,
+		`{"variable":"threshold","feature":"closed","path":[],"operator":"isNull"}`:    true,
+		`{"variable":"threshold","feature":"closed","path":[],"operator":"notExists"}`: false,
+		// A path into it finds nothing.
 		`{"variable":"limits","feature":"closed","path":["free"],"operator":"isNull"}`: false,
+		// Read through valueFrom, it is missing, with an empty path too.
+		`{"attribute":"cartTotal","operator":"notEquals","valueFrom":{"feature":"closed","variable":"threshold","path":[]}}`: true,
+		`{"attribute":"cartTotal","operator":"equals","valueFrom":{"feature":"closed","variable":"threshold","path":[]}}`:    false,
 	} {
 		f, _ := valueFromInstance(t, conditions, closed, ``)
 		if actual := f.IsEnabled("subject", Context{"userId": "user-1", "cartTotal": 4000}); actual != expected {
