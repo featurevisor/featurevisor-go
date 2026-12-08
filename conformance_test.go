@@ -25,6 +25,11 @@ type conformanceFixture struct {
 		Value    float64 `json:"value"`
 		Expected string  `json:"expected"`
 	} `json:"numericBucketKeys"`
+	BucketedNumbers []struct {
+		BucketKey      string `json:"bucketKey"`
+		Hash           uint32 `json:"hash"`
+		BucketedNumber int    `json:"bucketedNumber"`
+	} `json:"bucketedNumbers"`
 	RegularExpressions struct {
 		PortableCases []struct {
 			Pattern  string `json:"pattern"`
@@ -231,7 +236,7 @@ func loadConformanceFixture(t *testing.T) conformanceFixture {
 
 func TestSDKV3ConformanceFixture(t *testing.T) {
 	fixture := loadConformanceFixture(t)
-	if fixture.Version != 15 {
+	if fixture.Version != 16 {
 		t.Fatalf("unexpected fixture version %d", fixture.Version)
 	}
 	if len(fixture.ConditionCases) != 189 {

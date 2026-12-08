@@ -21,6 +21,23 @@ func TestGetBucketedNumber(t *testing.T) {
 		}
 	})
 
+	// Keys of every length remainder and script from conformance/sdk-v3.json, hashed as UTF-8
+	// under seed 1, with the bucketed number each gives.
+	t.Run("hashes and buckets the portable keys as the contract pins them", func(t *testing.T) {
+		fixture := loadConformanceFixture(t)
+		if fixture.Version != 16 || len(fixture.BucketedNumbers) == 0 {
+			t.Fatalf("unsupported fixture version %d with %d bucketed numbers", fixture.Version, len(fixture.BucketedNumbers))
+		}
+		for _, item := range fixture.BucketedNumbers {
+			if hash := murmurHashV3(item.BucketKey, 1); hash != item.Hash {
+				t.Errorf("murmurHashV3(%q, 1) = %d; want %d", item.BucketKey, hash, item.Hash)
+			}
+			if n := getBucketedNumber(item.BucketKey); n != item.BucketedNumber {
+				t.Errorf("getBucketedNumber(%q) = %d; want %d", item.BucketKey, n, item.BucketedNumber)
+			}
+		}
+	})
+
 	t.Run("should return expected number for known keys", func(t *testing.T) {
 		expectedResults := map[string]int{
 			"foo":         20602,
