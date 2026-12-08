@@ -134,7 +134,7 @@ func TestConditionsValueFromConformance(t *testing.T) {
 			}
 		})
 	}
-	expected := map[string]int{"unsupported": 11, "attribute": 46, "variable": 9, "feature": 9, "known": 5}
+	expected := map[string]int{"unsupported": 11, "attribute": 46, "variable": 10, "feature": 9, "known": 5}
 	if !reflect.DeepEqual(groups, expected) {
 		t.Fatalf("expected groups %v, ran %v", expected, groups)
 	}
