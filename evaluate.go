@@ -304,31 +304,44 @@ func cleanRequiredFeatureDependencies(dependencies evaluateDependencies) evaluat
 	return dependencies
 }
 
-func requiredFeatureParts(required RequiredFeature) (FeatureKey, bool, *VariationValue, bool) {
+// featureLeaf is a feature leaf as written: the feature, whether it must be
+// enabled, and the variation it must have. A leaf whose enabled is set but not
+// true or false, or whose variation is set but not text, is evaluated as written
+// and never matches, as JavaScript compares them.
+type featureLeaf struct {
+	feature            FeatureKey
+	enabled            bool
+	variation          *VariationValue
+	malformedEnabled   bool
+	malformedVariation bool
+}
+
+func requiredFeatureParts(required RequiredFeature) (featureLeaf, bool) {
 	switch value := required.(type) {
 	case string:
-		return FeatureKey(value), true, nil, true
+		return featureLeaf{feature: FeatureKey(value), enabled: true}, true
 	case RequiredFeatureOptions:
-		expected := true
+		leaf := featureLeaf{feature: value.Feature, enabled: true, variation: value.Variation}
 		if value.Enabled != nil {
-			expected = *value.Enabled
+			leaf.enabled = *value.Enabled
 		}
-		return value.Feature, expected, value.Variation, value.Feature != ""
+		return leaf, value.Feature != ""
 	case map[string]interface{}:
 		if feature, ok := value["feature"].(string); ok {
-			expected := true
-			if enabled, ok := value["enabled"].(bool); ok {
-				expected = enabled
+			leaf := featureLeaf{feature: FeatureKey(feature), enabled: true}
+			if raw, found := value["enabled"]; found && raw != nil {
+				enabled, isBool := raw.(bool)
+				leaf.enabled, leaf.malformedEnabled = enabled, !isBool
 			}
-			var variation *VariationValue
-			if raw, ok := value["variation"].(string); ok {
-				parsed := VariationValue(raw)
-				variation = &parsed
+			if raw, found := value["variation"]; found {
+				text, isText := raw.(string)
+				parsed := VariationValue(text)
+				leaf.variation, leaf.malformedVariation = &parsed, !isText
 			}
-			return FeatureKey(feature), expected, variation, feature != ""
+			return leaf, feature != ""
 		}
 	}
-	return "", true, nil, false
+	return featureLeaf{enabled: true}, false
 }
 
 func groupValues(value interface{}, key string) ([]interface{}, bool) {
@@ -371,21 +384,21 @@ func requiredFeaturesAreMatched(requiredFeatures []RequiredFeature, dependencies
 			}
 			return false
 		}
-		featureKey, expectedEnabled, expectedVariation, ok := requiredFeatureParts(required)
+		leaf, ok := requiredFeatureParts(required)
 		if !ok {
 			return false
 		}
 		flag := evaluateWithModules(EvaluateOptions{
-			evaluateParams:       evaluateParams{Type: EvaluationTypeFlag, FeatureKey: featureKey},
+			evaluateParams:       evaluateParams{Type: EvaluationTypeFlag, FeatureKey: leaf.feature},
 			evaluateDependencies: dependencies,
 		})
 		propagateRequirementError(flag)
-		if (flag.Enabled != nil && *flag.Enabled) != expectedEnabled {
+		if leaf.malformedEnabled || (flag.Enabled != nil && *flag.Enabled) != leaf.enabled {
 			return false
 		}
-		if expectedVariation != nil {
+		if leaf.variation != nil {
 			variation := evaluateWithModules(EvaluateOptions{
-				evaluateParams:       evaluateParams{Type: EvaluationTypeVariation, FeatureKey: featureKey},
+				evaluateParams:       evaluateParams{Type: EvaluationTypeVariation, FeatureKey: leaf.feature},
 				evaluateDependencies: dependencies,
 			})
 			propagateRequirementError(variation)
@@ -396,7 +409,7 @@ func requiredFeaturesAreMatched(requiredFeatures []RequiredFeature, dependencies
 				value := variation.Variation.Value
 				actual = &value
 			}
-			if actual == nil || *actual != *expectedVariation {
+			if leaf.malformedVariation || actual == nil || *actual != *leaf.variation {
 				return false
 			}
 		}
@@ -509,8 +522,20 @@ func evaluateRequiredVariable(required RequiredVariableOptions, dependencies eva
 		feature = *required.Feature
 	}
 	identity := variableRequirementIdentity{Feature: feature, Variable: required.Variable}
-	if dependencies.session.active[identity] {
-		panic(errVariableRequirementCycle)
+	reentered := dependencies.session.active[identity]
+	if !reentered && required.Feature != nil {
+		reentered = dependencies.session.hasFrame(evaluationFrameIdentity{Type: EvaluationTypeVariable, Feature: feature, Variable: required.Variable, HasVariable: true})
+	}
+	if reentered {
+		// A feature's rules that read a variable the feature does not have read it again
+		// while working out whether the feature is enabled, as its getter does first. A
+		// variable that does not exist has no value, so this is no cycle: it is missing.
+		if required.Feature != nil && !featureHasVariable(dependencies.instanceEvaluationDataProvider, feature, required.Variable) {
+			return nil, false
+		}
+		if dependencies.session.active[identity] {
+			panic(errVariableRequirementCycle)
+		}
 	}
 	dependencies.session.active[identity] = true
 	defer delete(dependencies.session.active, identity)
@@ -525,6 +550,16 @@ func evaluateRequiredVariable(required RequiredVariableOptions, dependencies eva
 	evaluation := evaluateWithModules(EvaluateOptions{evaluateParams: params, evaluateDependencies: clean})
 	propagateRequirementError(evaluation)
 	return normalizedGetterValue(evaluation, dependencies.diagnosticReporter), evaluation.variableValueSet || evaluation.VariableValue != nil
+}
+
+// featureHasVariable says whether a feature exists and its variablesSchema names the variable.
+func featureHasVariable(provider *instanceEvaluationDataProvider, featureKey string, variable string) bool {
+	definition := provider.getFeatureForEvaluation(featureKey)
+	if definition == nil {
+		return false
+	}
+	_, exists := definition.VariablesSchema[variable]
+	return exists
 }
 
 // requiredVariableValueAtPath reads a compiled path into a variable's value,

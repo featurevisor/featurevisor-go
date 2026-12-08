@@ -18,7 +18,8 @@ type valueFromDiagnostics []struct {
 
 // TestConditionsValueFromConformance runs conformance/conditions-value-from.json:
 // comparisons whose other side is read through valueFrom, and conditions this
-// SDK does not know failing closed. Each case builds an instance from its
+// SDK does not know failing closed, and comparisons written wrongly not matching
+// without failing the evaluation. Each case builds an instance from its
 // datafile and evaluates the flag or global variable named subject twice. A
 // case in the update group then applies each of its updates with SetDatafile,
 // merging or replacing, and evaluates twice again, comparing what that update
@@ -38,6 +39,7 @@ func TestConditionsValueFromConformance(t *testing.T) {
 			Context     Context                `json:"context"`
 			Expected    map[string]interface{} `json:"expected"`
 			Diagnostics valueFromDiagnostics   `json:"diagnostics"`
+			Tolerated   []string               `json:"tolerated"`
 			Updates     []struct {
 				Datafile    json.RawMessage        `json:"datafile"`
 				Replace     bool                   `json:"replace"`
@@ -49,7 +51,7 @@ func TestConditionsValueFromConformance(t *testing.T) {
 	if err := json.Unmarshal(data, &fixture); err != nil {
 		t.Fatal(err)
 	}
-	if fixture.Version != 2 || len(fixture.Cases) == 0 {
+	if fixture.Version != 3 || len(fixture.Cases) == 0 {
 		t.Fatalf("unsupported fixture version %d with %d cases", fixture.Version, len(fixture.Cases))
 	}
 	groups := map[string]int{}
@@ -66,6 +68,10 @@ func TestConditionsValueFromConformance(t *testing.T) {
 				},
 			})
 			defer f.Close()
+			tolerated := map[string]bool{}
+			for _, code := range testCase.Tolerated {
+				tolerated[code] = true
+			}
 			check := func(step string, expected map[string]interface{}, wanted valueFromDiagnostics) {
 				t.Helper()
 				for attempt := 0; attempt < 2; attempt++ {
@@ -111,8 +117,12 @@ func TestConditionsValueFromConformance(t *testing.T) {
 						unsupported = append(unsupported, diagnostic)
 						continue
 					}
-					// No other warning or error may appear, except an error where the step expects one.
+					// No other warning or error may appear, except an error where the step expects one,
+					// and a warning the case tolerates, since whether to warn is each SDK's choice.
 					if diagnostic.Level == LogLevelError && expected["reason"] == "error" {
+						continue
+					}
+					if diagnostic.Level == LogLevelWarn && tolerated[diagnostic.Code] {
 						continue
 					}
 					if diagnostic.Level == LogLevelWarn || diagnostic.Level == LogLevelError || diagnostic.Level == LogLevelFatal {
@@ -160,7 +170,7 @@ func TestConditionsValueFromConformance(t *testing.T) {
 			}
 		})
 	}
-	expected := map[string]int{"unsupported": 11, "attribute": 46, "variable": 10, "feature": 10, "known": 5, "update": 6}
+	expected := map[string]int{"unsupported": 11, "attribute": 46, "variable": 10, "feature": 10, "known": 5, "update": 6, "malformed": 24}
 	if !reflect.DeepEqual(groups, expected) {
 		t.Fatalf("expected groups %v, ran %v", expected, groups)
 	}

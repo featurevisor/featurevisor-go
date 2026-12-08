@@ -255,3 +255,64 @@ func TestPackageReadersStayWithThePackage(t *testing.T) {
 		t.Fatalf("the reader named variable was read %d times", leaked)
 	}
 }
+
+func TestAFeaturesRulesReadingAVariableItDoesNotHaveDoNotFail(t *testing.T) {
+	level := LogLevelFatal
+	f := CreateFeaturevisor(FeaturevisorOptions{
+		Datafile: `{"schemaVersion":"4","revision":"1","segments":{},"features":{
+		 "self":{"bucketBy":"userId","variablesSchema":{"color":{"type":"string","defaultValue":"red"}},"traffic":[
+		   {"key":"reads","conditions":{"feature":"self","variable":"missing","operator":"equals","value":1},"percentage":100000},
+		   {"key":"fallback","conditions":"*","percentage":100000}]},
+		 "loop":{"bucketBy":"userId","variablesSchema":{"color":{"type":"string","defaultValue":"red"}},"traffic":[
+		   {"key":"reads","conditions":{"feature":"loop","variable":"color","operator":"equals","value":"red"},"percentage":100000}]}}}`,
+		LogLevel: &level,
+	})
+	defer f.Close()
+	context := Context{"userId": "user-1"}
+	// Read from the feature's own rules, a variable it does not have is missing, from every getter.
+	if evaluation := f.EvaluateFlag("self", context); evaluation.Reason != EvaluationReasonRule || *evaluation.RuleKey != "fallback" {
+		t.Fatalf("flag: %+v", evaluation)
+	}
+	if evaluation := f.EvaluateVariable("self", "color", context); evaluation.Reason != EvaluationReasonVariableDefault || evaluation.VariableValue != "red" {
+		t.Fatalf("its variable: %+v", evaluation)
+	}
+	if evaluation := f.EvaluateVariable("self", "missing", context); evaluation.Reason != EvaluationReasonVariableNotFound {
+		t.Fatalf("the variable it does not have: %+v", evaluation)
+	}
+	if evaluation := f.EvaluateVariation("self", context); evaluation.Reason == EvaluationReasonError {
+		t.Fatalf("variation: %+v", evaluation)
+	}
+	// A variable it has, read from its own rules, is still a cycle.
+	if evaluation := f.EvaluateFlag("loop", context); evaluation.Reason != EvaluationReasonError {
+		t.Fatalf("a real cycle: %+v", evaluation)
+	}
+}
+
+func TestAFeatureLeafIsReadAsWritten(t *testing.T) {
+	level := LogLevelFatal
+	for leaf, want := range map[string]bool{
+		`{"feature":"on"}`:                         true,
+		`{"feature":"on","enabled":null}`:          true,
+		`{"feature":"on","enabled":true}`:          true,
+		`{"feature":"on","enabled":"true"}`:        false,
+		`{"feature":"off","enabled":false}`:        true,
+		`{"feature":"off","enabled":0}`:            false,
+		`{"feature":"on","variation":"treatment"}`: true,
+		`{"feature":"on","variation":"control"}`:   false,
+		`{"feature":"on","variation":null}`:        false,
+		`{"feature":"on","variation":1}`:           false,
+	} {
+		f := CreateFeaturevisor(FeaturevisorOptions{
+			Datafile: `{"schemaVersion":"4","revision":"1","segments":{},"features":{
+			 "on":{"bucketBy":"userId","variations":[{"value":"treatment"}],"traffic":[{"key":"all","conditions":"*","percentage":100000,"allocation":[{"variation":"treatment","range":[0,100000]}]}]},
+			 "off":{"bucketBy":"userId","traffic":[{"key":"all","conditions":"*","percentage":0}]},
+			 "subject":{"bucketBy":"userId","traffic":[{"key":"leaf","conditions":` + leaf + `,"percentage":100000},{"key":"fallback","conditions":"*","percentage":0}]}}}`,
+			LogLevel: &level,
+		})
+		evaluation := f.EvaluateFlag("subject", Context{"userId": "user-1"})
+		if evaluation.Reason == EvaluationReasonError || f.IsEnabled("subject", Context{"userId": "user-1"}) != want {
+			t.Errorf("%s: expected %v, got %+v", leaf, want, evaluation)
+		}
+		f.Close()
+	}
+}
