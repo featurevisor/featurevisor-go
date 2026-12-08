@@ -41,6 +41,11 @@ type instanceEvaluationDataProvider struct {
 	// featurevisorVersion is the release that built the datafile, which
 	// condition_unsupported names.
 	featurevisorVersion string
+	// What a package's conditions hold that this SDK does not know, by
+	// conditions and reader names, and the constructs already reported, by entry.
+	packageChecksMu sync.RWMutex
+	packageChecks   map[packageCheckKey]packageCheck
+	packageReports  map[packageReportKey]bool
 }
 
 // newInstanceEvaluationDataProvider creates an evaluation data provider.
@@ -276,6 +281,20 @@ func (d *instanceEvaluationDataProvider) AllConditionsAreMatched(conditions Cond
 		// Check if it's a plain condition
 		if attribute, ok := conditionMap["attribute"].(string); ok {
 			if operator, ok := conditionMap["operator"].(string); ok {
+				// Two attributes compared. Only an attribute is read from the context alone.
+				if from, found := conditionMap["valueFrom"]; found {
+					source, _ := from.(map[string]interface{})
+					other, isAttribute := source["attribute"].(string)
+					if !isAttribute {
+						return false
+					}
+					value, present := readContext(context, attribute)
+					if !present {
+						return false
+					}
+					read, readPresent := readContext(context, other)
+					return readsAreMatched(value, present, read, readPresent, Operator(operator))
+				}
 				// Handle operators that don't have a value.
 				if operator == "exists" || operator == "notExists" || operator == "isNull" || operator == "notNull" || operator == "empty" || operator == "notEmpty" {
 					plainCondition := PlainCondition{

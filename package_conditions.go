@@ -1,8 +1,8 @@
 package featurevisor
 
 import (
-	"encoding/json"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 )
@@ -122,7 +122,7 @@ func (i *Featurevisor) matchPackageConditions(
 			matched = false
 		}
 	}()
-	return packageConditionsAreMatched(conditions, &dependencies, options.Readers)
+	return i.packageConditionsAreMatched(conditions, &dependencies, options.Readers, kind, options.Key)
 }
 
 // evaluatePackage evaluates a package's own entry with the module phases a
@@ -181,114 +181,193 @@ func (i *Featurevisor) evaluatePackage(
 				}
 			}()
 			current := scoped
-			return packageConditionsAreMatched(conditions, &current, readers)
+			return i.packageConditionsAreMatched(conditions, &current, readers, request.Type, request.Key)
 		},
 	})
 }
 
-// packageConditionsAreMatched walks a package's conditions, such as a schema
-// mutation's. Groups, JSON text and leaves only the package knows, such as
-// "input", are answered here, and every other leaf by the instance's engine,
-// in the same session.
-func packageConditionsAreMatched(value interface{}, dependencies *evaluateDependencies, readers map[string]ConditionReader) bool {
-	switch v := value.(type) {
+// packageConditionsAreMatched answers a package's conditions, such as a schema
+// mutation's. Conditions written as JSON text, as Core writes them by default,
+// are parsed once per text for the datafile, and a bare segment key stays a key.
+// Conditions holding a construct neither this SDK nor the package's readers know
+// do not match, even under not. Every leaf is answered by the instance's engine
+// in the same session, the readers answering the leaves only the package knows,
+// such as "input".
+func (i *Featurevisor) packageConditionsAreMatched(
+	conditions interface{},
+	dependencies *evaluateDependencies,
+	readers map[string]ConditionReader,
+	kind string,
+	key string,
+) (matched bool) {
+	provider := dependencies.instanceEvaluationDataProvider
+	value, identity := conditions, packageConditionsIdentity{}
+	switch raw := conditions.(type) {
 	case string:
-		if v == "*" {
-			return true
-		}
-		// Conditions written as JSON text, as Core writes them by default, parsed once
-		// per text for the datafile. A bare segment key stays a key.
-		trimmed := strings.TrimSpace(v)
+		trimmed := strings.TrimSpace(raw)
 		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "\"") {
-			provider := dependencies.instanceEvaluationDataProvider
-			var parsed interface{}
-			var err error
-			if provider != nil {
-				parsed, err = provider.parseExpression(trimmed)
-			} else {
-				err = json.Unmarshal([]byte(trimmed), &parsed)
-			}
+			parsed, err := provider.parseExpression(trimmed)
 			if err != nil {
 				// Reported on every call, as JavaScript does, and never kept.
-				if provider != nil {
-					provider.diagnostics.Error("Error parsing conditions", logDetails{"error": err, "conditions": v})
-				}
+				provider.diagnostics.Error("Error parsing conditions", logDetails{"error": err, "conditions": raw})
 				return false
 			}
-			return packageConditionsAreMatched(parsed, dependencies, readers)
+			value, identity.text = parsed, trimmed
 		}
-		return conditionsAreMatched(v, *dependencies)
-	case []interface{}:
-		if len(v) == 0 {
-			return false
-		}
-		for _, child := range v {
-			if !packageConditionsAreMatched(child, dependencies, readers) {
-				return false
-			}
-		}
-		return true
 	case map[string]interface{}:
-		for _, own := range []string{"attribute", "variable", "feature"} {
-			if _, found := v[own]; found {
-				return conditionsAreMatched(v, *dependencies)
-			}
-		}
-		// A leaf only a package knows, such as "input", is read through the package's reader.
-		if kind, reader := readerFor(v, readers); reader != nil {
-			return readerLeafIsMatched(v, kind, reader, readers, dependencies)
-		}
-		if children, found := v["and"]; found {
-			list, ok := children.([]interface{})
-			return ok && packageConditionsAreMatched(list, dependencies, readers)
-		}
-		if children, found := v["or"]; found {
-			list, ok := children.([]interface{})
-			if !ok {
-				return false
-			}
-			for _, child := range list {
-				if packageConditionsAreMatched(child, dependencies, readers) {
-					return true
-				}
-			}
-			return false
-		}
-		if children, found := v["not"]; found {
-			list, ok := children.([]interface{})
-			return ok && len(list) > 0 && !packageConditionsAreMatched(list, dependencies, readers)
-		}
-		return false
-	case nil:
-		return false
+		identity.object = reflect.ValueOf(raw).Pointer()
+	case []interface{}:
+		identity.object, identity.length = reflect.ValueOf(raw).Pointer(), len(raw)
 	default:
-		return conditionsAreMatched(value, *dependencies)
+		// Conditions built in code, such as a PlainCondition, are read as JSON writes them.
+		value = expressionValue(conditions)
 	}
+	if found, report := provider.packageConditionsUnsupported(value, identity, readers, kind, key); found != "" {
+		if report {
+			i.reportDiagnostic(unsupportedDiagnostic(kind, key, found, provider.featurevisorVersion), nil)
+		}
+		return false
+	}
+	dependencies.readers = readers
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			// A segment whose conditions fail closed fails the whole block.
+			if _, invalid := recovered.(selectorParseFailure); !invalid {
+				panic(recovered)
+			}
+			matched = false
+		}
+	}()
+	return matchConditions(value, dependencies)
 }
 
-// readerFor returns the first of a leaf's keys, in key order, that names a reader.
+// packageConditionsIdentity names a package's conditions for the check cache:
+// by their text, as Core writes them, or by the map or list given, as
+// JavaScript keeps its check by object.
+type packageConditionsIdentity struct {
+	text   string
+	object uintptr
+	length int
+}
+
+type packageCheckKey struct {
+	conditions packageConditionsIdentity
+	readers    string
+}
+
+type packageCheck struct {
+	found string
+	// object keeps conditions given as a map or a list alive while their check
+	// is kept, so their address names nothing else.
+	object interface{}
+}
+
+type packageReportKey struct {
+	kind, key, readers, text, construct string
+}
+
+// packageChecksLimit bounds the checks kept for conditions a package makes up
+// at run time. Past it, new conditions are checked on each call. Nothing is
+// ever cleared, and reports are kept apart, so no construct is reported twice.
+const packageChecksLimit = 4096
+
+// packageConditionsUnsupported returns the first construct in a package's
+// conditions that neither this SDK nor the package's readers know, and whether
+// to report it, which happens once per entry, construct and reader names for
+// the datafile. Conditions are checked once per set of reader names, and a
+// check that found nothing costs one lookup after that. Conditions built in
+// code from typed values, such as a PlainCondition, are checked on each call.
+func (d *instanceEvaluationDataProvider) packageConditionsUnsupported(
+	conditions interface{},
+	identity packageConditionsIdentity,
+	readers map[string]ConditionReader,
+	kind string,
+	key string,
+) (string, bool) {
+	cacheKey := packageCheckKey{identity, readerNames(readers)}
+	cacheable := identity.text != "" || identity.object != 0
+	if cacheable {
+		d.packageChecksMu.RLock()
+		check, checked := d.packageChecks[cacheKey]
+		d.packageChecksMu.RUnlock()
+		if checked && check.found == "" {
+			return "", false
+		}
+	}
+	found := findUnsupportedCondition(conditions, readers)
+	d.packageChecksMu.Lock()
+	defer d.packageChecksMu.Unlock()
+	if _, checked := d.packageChecks[cacheKey]; cacheable && !checked && len(d.packageChecks) < packageChecksLimit {
+		if d.packageChecks == nil {
+			d.packageChecks = map[packageCheckKey]packageCheck{}
+		}
+		check := packageCheck{found: found}
+		if identity.object != 0 {
+			check.object = conditions
+		}
+		d.packageChecks[cacheKey] = check
+	}
+	if found == "" {
+		return "", false
+	}
+	report := packageReportKey{kind, key, cacheKey.readers, identity.text, found}
+	if d.packageReports[report] {
+		return found, false
+	}
+	if d.packageReports == nil {
+		d.packageReports = map[packageReportKey]bool{}
+	}
+	d.packageReports[report] = true
+	return found, true
+}
+
+// readerNames names the readers a package passes, apart from their order,
+// without allocating for one reader.
+func readerNames(readers map[string]ConditionReader) string {
+	if len(readers) == 1 {
+		for name, reader := range readers {
+			if reader != nil {
+				return name
+			}
+		}
+		return ""
+	}
+	names := make([]string, 0, len(readers))
+	for name, reader := range readers {
+		if reader != nil {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return strings.Join(names, "\x00")
+}
+
+// readerFor returns the key of a leaf, or of a valueFrom, that names one of a
+// package's readers. The unknown check lets through no leaf or source with two.
 func readerFor(leaf map[string]interface{}, readers map[string]ConditionReader) (string, ConditionReader) {
-	if len(readers) == 0 {
+	if len(readers) < len(leaf) {
+		for name, reader := range readers {
+			if _, found := leaf[name]; found && reader != nil {
+				return name, reader
+			}
+		}
 		return "", nil
 	}
-	keys := make([]string, 0, len(leaf))
 	for key := range leaf {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		if reader, found := readers[key]; found && reader != nil {
+		if reader := readers[key]; reader != nil {
 			return key, reader
 		}
 	}
 	return "", nil
 }
 
+// readerLeafIsMatched answers a leaf a package's reader reads, compared with a
+// value, another of the package's reads, or an attribute, a global variable or
+// a feature's variable.
 func readerLeafIsMatched(
 	leaf map[string]interface{},
 	kind string,
 	reader ConditionReader,
-	readers map[string]ConditionReader,
 	dependencies *evaluateDependencies,
 ) bool {
 	operator, ok := leaf["operator"].(string)
@@ -299,17 +378,27 @@ func readerLeafIsMatched(
 	// "value" is always a value. "valueFrom" reads the other side, such as another input.
 	compared, hasCompared := leaf["value"]
 	if from, found := leaf["valueFrom"]; found {
-		source, isObject := from.(map[string]interface{})
-		otherKind, otherReader := readerFor(source, readers)
+		source, _ := from.(map[string]interface{})
+		otherKind, otherReader := readerFor(source, dependencies.readers)
+		if otherReader == nil {
+			// An attribute, a variable or a feature's variable is read as any comparison
+			// reads them, with the safe rule for a missing side.
+			read, present := reader(path)
+			if !present {
+				return false
+			}
+			other, otherPresent := readSide(source, dependencies)
+			return readsAreMatched(read, present, other, otherPresent, Operator(operator))
+		}
+		// Two of a package's reads keep the answers they have had since 4.14. A pattern
+		// read from a value is one nobody reviewed, so it never runs.
 		otherPath, otherPathOK := source[otherKind].(string)
-		// A source no reader answers matches nothing, and a pattern read from a
-		// value is one nobody reviewed, so it never runs.
-		if !isObject || otherReader == nil || !otherPathOK || strings.HasSuffix(operator, "atches") {
+		if !otherPathOK || strings.HasSuffix(operator, "atches") {
 			return false
 		}
 		compared, hasCompared = otherReader(otherPath)
 	}
-	// The read value sits in a context of its own, so a reader leaf means what an attribute leaf means.
+	// The read means what an attribute's read means, absent apart from null.
 	read, present := reader(path)
 	if !hasCompared {
 		// Without a value to compare, JavaScript compares with undefined, which only an absent read equals.
@@ -320,17 +409,14 @@ func readerLeafIsMatched(
 			return present
 		}
 	}
-	context := Context{}
-	if present {
-		context["value"] = read
-	}
-	condition := PlainCondition{Attribute: "value", Operator: Operator(operator)}
+	var conditionValue *ConditionValue
 	if hasCompared {
 		value := ConditionValue(compared)
-		condition.Value = &value
+		conditionValue = &value
 	}
+	var regexFlags *string
 	if flags, found := leaf["regexFlags"].(string); found {
-		condition.RegexFlags = &flags
+		regexFlags = &flags
 	}
-	return conditionIsMatched(condition, context, dependencies.instanceEvaluationDataProvider.getRegex)
+	return valueIsMatched(read, present, Operator(operator), conditionValue, regexFlags, dependencies.instanceEvaluationDataProvider.getRegex)
 }

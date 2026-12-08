@@ -355,6 +355,10 @@ func TestSDKV4PortableCases(t *testing.T) {
 			}
 			instance := CreateFeaturevisor(FeaturevisorOptions{Datafile: string(testCase.Datafile)})
 			defer instance.Close()
+			// A case expecting an error must reach it in an evaluation, never through a datafile that failed to load.
+			if instance.GetRevision() == "unknown" {
+				t.Fatal("the datafile was not accepted")
+			}
 			for pass := 0; pass < 2; pass++ {
 				value := instance.GetGlobalVariable("subject", testCase.Context)
 				evaluation := instance.EvaluateGlobalVariable("subject", testCase.Context)

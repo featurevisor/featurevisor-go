@@ -89,6 +89,9 @@ type evaluateDependencies struct {
 	DefaultVariationValue   *VariationValue
 	DefaultVariableValue    VariableValue
 	DefaultVariableValueSet bool
+
+	// readers answer the leaves only a package knows, such as "input", in its conditions.
+	readers map[string]ConditionReader
 }
 
 // EvaluateOptions contains all options for evaluation
@@ -295,6 +298,8 @@ func cleanRequiredFeatureDependencies(dependencies evaluateDependencies) evaluat
 	dependencies.DefaultVariableValueSet = false
 	dependencies.DependencyOf = &dependencies.currentEvaluation
 	dependencies.DependencyPurpose = "condition"
+	// A feature or variable read is evaluated as itself, never with a package's readers.
+	dependencies.readers = nil
 	dependencies.requesterGlobalVariable = dependencies.currentEvaluationGlobal
 	return dependencies
 }
@@ -489,7 +494,10 @@ func normalizedGetterValue(evaluation Evaluation, diagnostics *diagnosticReporte
 	return value
 }
 
-func evaluateRequiredVariable(required RequiredVariableOptions, dependencies evaluateDependencies) VariableValue {
+// evaluateRequiredVariable evaluates a variable a comparison reads, as a
+// dependency, and says whether it has a value. A variable with no value, an
+// unknown one or a disabled feature's without a disabledValue, has none.
+func evaluateRequiredVariable(required RequiredVariableOptions, dependencies evaluateDependencies) (VariableValue, bool) {
 	if dependencies.session == nil {
 		dependencies.session = &evaluationSession{}
 	}
@@ -516,7 +524,52 @@ func evaluateRequiredVariable(required RequiredVariableOptions, dependencies eva
 	}
 	evaluation := evaluateWithModules(EvaluateOptions{evaluateParams: params, evaluateDependencies: clean})
 	propagateRequirementError(evaluation)
-	return normalizedGetterValue(evaluation, dependencies.diagnosticReporter)
+	return normalizedGetterValue(evaluation, dependencies.diagnosticReporter), evaluation.variableValueSet || evaluation.VariableValue != nil
+}
+
+// requiredVariableValueAtPath reads a compiled path into a variable's value,
+// and says whether the path found something. Object keys read own properties,
+// and on an array a canonical decimal reads an element and "length" its length.
+// Nothing is found in a variable with no value.
+func requiredVariableValueAtPath(value interface{}, present bool, compiled interface{}) (interface{}, bool) {
+	if compiled == nil {
+		return value, present
+	}
+	path, pathOK := compiled.([]interface{})
+	if !pathOK {
+		panic(variableRequirementInputError{message: "Variable requirement path must be compiled"})
+	}
+	for _, part := range path {
+		if key, ok := part.(string); ok {
+			if unsafeMutationKeys[key] {
+				panic(variableRequirementInputError{message: "Unsafe variable requirement path"})
+			}
+			if objectValue, objectOK := variableObjectEntry(value, key); objectOK {
+				value = objectValue
+				continue
+			}
+			if values, arrayOK := variableArrayValues(value); arrayOK {
+				if key == "length" {
+					value = len(values)
+					continue
+				}
+				index, err := strconv.ParseUint(key, 10, 64)
+				if err == nil && strconv.FormatUint(index, 10) == key && index < uint64(len(values)) {
+					value = values[index]
+					continue
+				}
+			}
+			return nil, false
+		}
+		index, indexOK := mutationIndex(part)
+		values, arrayOK := variableArrayValues(value)
+		if !indexOK || !arrayOK || index >= len(values) {
+			return nil, false
+		}
+		value = values[index]
+	}
+	// An empty path walks nowhere, so it finds a value only where there is one.
+	return value, present
 }
 
 func requiredVariablesAreMatched(requirements []RequiredVariable, dependencies evaluateDependencies) bool {
@@ -553,58 +606,14 @@ func requiredVariablesAreMatched(requirements []RequiredVariable, dependencies e
 		if !ok {
 			return false
 		}
-		value := evaluateRequiredVariable(leaf, dependencies)
-		exists := true
-		path, pathOK := leaf.Path.([]interface{})
-		if leaf.Path != nil && !pathOK {
-			panic(variableRequirementInputError{message: "Variable requirement path must be compiled"})
-		}
-		for _, part := range path {
-			if key, ok := part.(string); ok {
-				if unsafeMutationKeys[key] {
-					panic(variableRequirementInputError{message: "Unsafe variable requirement path"})
-				}
-				if objectValue, objectOK := variableObjectEntry(value, key); objectOK {
-					value = objectValue
-					exists = true
-					if !exists {
-						break
-					}
-					continue
-				}
-				if values, arrayOK := variableArrayValues(value); arrayOK {
-					if key == "length" {
-						value = len(values)
-						continue
-					}
-					index, err := strconv.ParseUint(key, 10, 64)
-					if err == nil && strconv.FormatUint(index, 10) == key && index < uint64(len(values)) {
-						value = values[index]
-						continue
-					}
-				}
-				exists = false
-				value = nil
-				break
-			}
-			index, indexOK := mutationIndex(part)
-			values, arrayOK := variableArrayValues(value)
-			if !indexOK || !arrayOK || index >= len(values) {
-				exists = false
-				value = nil
-				break
-			}
-			value = values[index]
-		}
+		value, present := evaluateRequiredVariable(leaf, dependencies)
+		// A variable with no value has always compared as null with a literal, unless a path reads into it.
+		value, exists := requiredVariableValueAtPath(value, present || leaf.Path == nil, leaf.Path)
 		conditionValue := (*ConditionValue)(nil)
 		if leaf.valueSet || leaf.Value != nil || (leaf.Operator != OperatorExists && leaf.Operator != OperatorNotExists && leaf.Operator != OperatorIsNull && leaf.Operator != OperatorNotNull) {
 			conditionValue = &leaf.Value
 		}
-		context := Context{}
-		if exists {
-			context["value"] = value
-		}
-		return conditionIsMatched(PlainCondition{Attribute: "value", Operator: leaf.Operator, Value: conditionValue, RegexFlags: leaf.RegexFlags}, context, dependencies.instanceEvaluationDataProvider.getRegex)
+		return valueIsMatched(value, exists, leaf.Operator, conditionValue, leaf.RegexFlags, dependencies.instanceEvaluationDataProvider.getRegex)
 	}
 	for _, required := range requirements {
 		if !match(required) {

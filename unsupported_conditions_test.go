@@ -2,6 +2,7 @@ package featurevisor
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"sync"
 	"testing"
@@ -106,6 +107,13 @@ func TestThePublicMatcherFailsClosedToo(t *testing.T) {
 	if !AllConditionsAreMatched(known, Context{"country": "de"}) {
 		t.Fatal("known conditions built in code did not match")
 	}
+	// Two attributes compared, and a read the public matcher cannot make, which never matches.
+	if !AllConditionsAreMatched(decodedConditions(t, `{"attribute":"a","operator":"notEquals","valueFrom":{"attribute":"b"}}`), Context{"a": 1, "b": 2}) {
+		t.Fatal("two attributes")
+	}
+	if AllConditionsAreMatched(decodedConditions(t, `{"attribute":"a","operator":"notEquals","valueFrom":{"variable":"b"}}`), Context{"a": 1}) {
+		t.Fatal("a variable read without an instance")
+	}
 }
 
 type recordedDiagnostics struct {
@@ -194,5 +202,224 @@ func TestSchemaTwoDatafilesAreCheckedWhileTheyLoad(t *testing.T) {
 	}
 	if got := recorded.code("condition_unsupported"); len(got) != 1 {
 		t.Fatalf("reported again while evaluating: %d", len(got))
+	}
+}
+
+func TestADatafileWithAComparisonWrittenWronglyStillLoads(t *testing.T) {
+	f, recorded := recordingInstance(`{"schemaVersion":"4","revision":"1","segments":{},
+	 "variables":{"limits":{"type":"object","defaultValue":{"free":4000}}},
+	 "features":{
+	  "operator":{"bucketBy":"userId","traffic":[{"key":"rule","conditions":{"not":[{"attribute":"country","operator":5,"value":"nl"}]},"percentage":100000}]},
+	  "path":{"bucketBy":"userId","traffic":[{"key":"rule","conditions":{"attribute":"cartTotal","operator":"lessThan","valueFrom":{"variable":"limits","path":"free"}},"percentage":100000}]},
+	  "everyone":{"bucketBy":"userId","traffic":[{"key":"rule","conditions":"*","percentage":100000}]}}}`)
+	defer f.Close()
+	context := Context{"userId": "user-1", "country": "nl", "cartTotal": 100}
+	if !f.IsEnabled("everyone", context) {
+		t.Fatal("the datafile did not load")
+	}
+	// An operator that is not text matches nothing, as JavaScript answers it.
+	if !f.IsEnabled("operator", context) {
+		t.Fatal("not around an operator that is not text")
+	}
+	// A path that is not compiled fails the evaluation that reaches it.
+	if evaluation := f.EvaluateFlag("path", context); evaluation.Reason != EvaluationReasonError {
+		t.Fatalf("an uncompiled path gave %s", evaluation.Reason)
+	}
+	if got := recorded.code("condition_unsupported"); len(got) != 0 {
+		t.Fatalf("a malformed known comparison was reported as unknown: %v", got)
+	}
+}
+
+func packageConditionsInstance(t *testing.T) (*Featurevisor, FeaturevisorModuleApi, *recordedDiagnostics) {
+	t.Helper()
+	f, recorded := recordingInstance(`{"schemaVersion":"4","revision":"1","featurevisorVersion":"4.99.0",
+	 "segments":{"future":{"conditions":{"attribute":"country","operator":"equalsIgnoringCase","value":"NL"}}},
+	 "features":{},"variables":{"limit":{"type":"integer","defaultValue":10}}}`)
+	var api FeaturevisorModuleApi
+	f.AddModule(&FeaturevisorModule{Name: "package", Setup: func(moduleApi FeaturevisorModuleApi) { api = moduleApi }})
+	return f, api, recorded
+}
+
+func TestPackageConditionsReportEachEntryOnce(t *testing.T) {
+	f, api, recorded := packageConditionsInstance(t)
+	defer f.Close()
+	input := func(string) (interface{}, bool) { return "x", true }
+	readers := map[string]ConditionReader{"input": input}
+	unknown := `{"not":[{"input":"name","operator":"equalsIgnoringCase","value":"X"}]}`
+	for attempt := 0; attempt < 3; attempt++ {
+		for _, entry := range []string{"first", "second"} {
+			api.Evaluate(PackageEvaluationRequest{Type: "schema", Key: entry}, func(scope PackageEvaluationScope) {
+				if scope.MatchConditions(unknown, readers) {
+					t.Fatal("unknown conditions matched under not")
+				}
+			})
+		}
+		if api.MatchConditions(unknown, nil, MatchConditionsOptions{Readers: readers}) {
+			t.Fatal("unknown conditions matched outside an evaluation")
+		}
+	}
+	got := recorded.code("condition_unsupported")
+	if len(got) != 3 {
+		t.Fatalf("expected one report per entry, got %d", len(got))
+	}
+	for index, key := range []string{"first", "second"} {
+		if !reflect.DeepEqual(got[index].Details, map[string]interface{}{"entityType": "schema", "entityKey": key, "construct": "operator equalsIgnoringCase", "featurevisorVersion": "4.99.0"}) {
+			t.Fatalf("entry %s: %v", key, got[index].Details)
+		}
+	}
+	// Without a key, the details leave entityKey out.
+	if !reflect.DeepEqual(got[2].Details, map[string]interface{}{"entityType": "package", "construct": "operator equalsIgnoringCase", "featurevisorVersion": "4.99.0"}) {
+		t.Fatalf("without a key: %v", got[2].Details)
+	}
+}
+
+func TestPackageConditionsAreCheckedPerSetOfReaders(t *testing.T) {
+	f, api, recorded := packageConditionsInstance(t)
+	defer f.Close()
+	input := func(string) (interface{}, bool) { return "x", true }
+	leaf := `{"input":"name","operator":"equals","value":"x"}`
+	// Without its reader, an input leaf is a construct this SDK does not know.
+	if api.MatchConditions(leaf, nil) {
+		t.Fatal("matched without a reader")
+	}
+	if !api.MatchConditions(leaf, nil, MatchConditionsOptions{Readers: map[string]ConditionReader{"input": input}}) {
+		t.Fatal("did not match with its reader")
+	}
+	if got := recorded.code("condition_unsupported"); len(got) != 1 {
+		t.Fatalf("reports %d", len(got))
+	}
+	// Reader names key the check apart from the order they are listed in.
+	both := `{"and":[{"input":"name","operator":"equals","value":"x"},{"item":"name","operator":"equals","value":"x"}]}`
+	for attempt := 0; attempt < 10; attempt++ {
+		readers := map[string]ConditionReader{}
+		if attempt%2 == 0 {
+			readers["input"], readers["item"] = input, input
+		} else {
+			readers["item"], readers["input"] = input, input
+		}
+		if !api.MatchConditions(both, nil, MatchConditionsOptions{Readers: readers}) {
+			t.Fatal("two readers")
+		}
+	}
+	provider := f.dataProvider()
+	provider.packageChecksMu.RLock()
+	defer provider.packageChecksMu.RUnlock()
+	if len(provider.packageChecks) != 3 {
+		t.Fatalf("checks kept %v", provider.packageChecks)
+	}
+}
+
+func TestThePackageCheckCacheNeverClearsWholesale(t *testing.T) {
+	f, api, recorded := packageConditionsInstance(t)
+	defer f.Close()
+	unknown := `{"attribute":"country","operator":"equalsIgnoringCase","value":"NL"}`
+	api.MatchConditions(unknown, nil)
+	// Text a package makes up at run time fills the cache past its limit.
+	for index := 0; index < packageChecksLimit+100; index++ {
+		api.MatchConditions(fmt.Sprintf(`{"attribute":"country","operator":"equals","value":"%d"}`, index), nil)
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		if api.MatchConditions(unknown, nil) {
+			t.Fatal("unknown conditions matched")
+		}
+	}
+	if got := recorded.code("condition_unsupported"); len(got) != 1 {
+		t.Fatalf("reported %d times", len(got))
+	}
+	provider := f.dataProvider()
+	provider.packageChecksMu.RLock()
+	defer provider.packageChecksMu.RUnlock()
+	if len(provider.packageChecks) != packageChecksLimit {
+		t.Fatalf("kept %d checks", len(provider.packageChecks))
+	}
+}
+
+func TestPackageConditionsGivenAsObjectsAreCheckedOncePerObject(t *testing.T) {
+	f, api, recorded := packageConditionsInstance(t)
+	defer f.Close()
+	provider := f.dataProvider()
+	kept := func() int {
+		provider.packageChecksMu.RLock()
+		defer provider.packageChecksMu.RUnlock()
+		return len(provider.packageChecks)
+	}
+	items := []interface{}{
+		map[string]interface{}{"attribute": "country", "operator": "equals", "value": "nl"},
+		map[string]interface{}{"not": []interface{}{map[string]interface{}{"attribute": "plan", "operator": "equalsIgnoringCase", "value": "PRO"}}},
+	}
+	known := items[:1]
+	for attempt := 0; attempt < 3; attempt++ {
+		if !api.MatchConditions(known, Context{"country": "nl"}) {
+			t.Fatal("known conditions as a list")
+		}
+	}
+	if kept() != 1 {
+		t.Fatalf("kept %d checks for one list", kept())
+	}
+	// A longer list over the same items is other conditions, checked apart.
+	if api.MatchConditions(items, Context{"country": "nl", "plan": "free"}) {
+		t.Fatal("a longer list over the same items took the shorter one's check")
+	}
+	// Built in code, new on each call, with a typed leaf: reported once.
+	for attempt := 0; attempt < 3; attempt++ {
+		built := map[string]interface{}{"not": []interface{}{PlainCondition{Attribute: "country", Operator: "equalsIgnoringCase", Value: conditionValue("NL")}}}
+		if api.MatchConditions(built, Context{"country": "de"}) {
+			t.Fatal("conditions built in code matched")
+		}
+		typed := NotCondition{Not: []Condition{PlainCondition{Attribute: "country", Operator: "equalsIgnoringCase", Value: conditionValue("NL")}}}
+		if api.MatchConditions(typed, Context{"country": "de"}) {
+			t.Fatal("typed conditions matched")
+		}
+	}
+	// Conditions given as objects report a construct once per entry.
+	if got := recorded.code("condition_unsupported"); len(got) != 1 {
+		t.Fatalf("reported %d times", len(got))
+	}
+}
+
+func TestASegmentThatFailsClosedFailsAPackagesWholeBlock(t *testing.T) {
+	f, api, recorded := packageConditionsInstance(t)
+	defer f.Close()
+	for _, conditions := range []interface{}{`{"not":["future"]}`, map[string]interface{}{"not": []interface{}{"future"}}, `{"or":[{"not":["future"]},{"attribute":"country","operator":"equals","value":"nl"}]}`} {
+		matched := true
+		api.Evaluate(PackageEvaluationRequest{Type: "schema", Key: "entry", Context: Context{"country": "de"}}, func(scope PackageEvaluationScope) {
+			matched = scope.MatchConditions(conditions, nil)
+		})
+		if matched {
+			t.Fatalf("%v matched", conditions)
+		}
+	}
+	got := recorded.code("condition_unsupported")
+	if len(got) != 1 || got[0].Details["entityType"] != "segment" || got[0].Details["entityKey"] != "future" {
+		t.Fatalf("diagnostics %v", got)
+	}
+}
+
+func TestPackageConditionChecksAreSafeAcrossGoroutines(t *testing.T) {
+	f, api, recorded := packageConditionsInstance(t)
+	defer f.Close()
+	input := func(string) (interface{}, bool) { return float64(5), true }
+	readers := map[string]ConditionReader{"input": input}
+	var group sync.WaitGroup
+	for worker := 0; worker < 8; worker++ {
+		group.Add(1)
+		go func(worker int) {
+			defer group.Done()
+			for index := 0; index < 200; index++ {
+				known := `{"input":"total","operator":"lessThan","valueFrom":{"variable":"limit"}}`
+				if index%2 == 0 {
+					known = fmt.Sprintf(`{"input":"total","operator":"lessThan","value":%d}`, 6+index%7)
+				}
+				if !api.MatchConditions(known, nil, MatchConditionsOptions{Type: "schema", Key: fmt.Sprint(worker), Readers: readers}) {
+					t.Error("an input below a global variable")
+					return
+				}
+				api.MatchConditions(`{"input":"total","operator":"lessThanOrSo","value":1}`, nil, MatchConditionsOptions{Type: "schema", Key: fmt.Sprint(worker), Readers: readers})
+			}
+		}(worker)
+	}
+	group.Wait()
+	if got := recorded.code("condition_unsupported"); len(got) != 8 {
+		t.Fatalf("expected one report per entry, got %d", len(got))
 	}
 }
