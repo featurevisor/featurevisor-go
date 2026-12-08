@@ -457,15 +457,30 @@ func TestPackageConditionsAreCheckedPerSetOfReaders(t *testing.T) {
 	}
 }
 
-func TestThePackageCheckCacheNeverClearsWholesale(t *testing.T) {
+func TestThePackageCheckCacheStartsOverAtItsBound(t *testing.T) {
 	f, api, recorded := packageConditionsInstance(t)
 	defer f.Close()
+	provider := f.dataProvider()
+	kept := func() int {
+		provider.packageChecksMu.RLock()
+		defer provider.packageChecksMu.RUnlock()
+		return len(provider.packageChecks)
+	}
 	unknown := `{"attribute":"country","operator":"equalsIgnoringCase","value":"NL"}`
 	api.MatchConditions(unknown, nil)
-	// Text a package makes up at run time fills the cache past its limit.
+	// Text a package makes up at run time fills the cache past its bound.
 	for index := 0; index < packageChecksLimit+100; index++ {
 		api.MatchConditions(fmt.Sprintf(`{"attribute":"country","operator":"equals","value":"%d"}`, index), nil)
+		if count := kept(); count > packageChecksLimit {
+			t.Fatalf("kept %d checks", count)
+		}
 	}
+	// It started over at the bound, keeping the 101 texts checked since.
+	if count := kept(); count != 1+packageChecksLimit+100-packageChecksLimit {
+		t.Fatalf("expected the cache to start over, it kept %d checks", count)
+	}
+	// Checked again once the cache starts over, the construct still does not match,
+	// and the reports, kept apart, report it no more.
 	for attempt := 0; attempt < 3; attempt++ {
 		if api.MatchConditions(unknown, nil) {
 			t.Fatal("unknown conditions matched")
@@ -474,11 +489,58 @@ func TestThePackageCheckCacheNeverClearsWholesale(t *testing.T) {
 	if got := recorded.code("condition_unsupported"); len(got) != 1 {
 		t.Fatalf("reported %d times", len(got))
 	}
+	// Objects built on every call, kept with their checks, are let go at the bound too.
+	for index := 0; index < packageChecksLimit+100; index++ {
+		api.MatchConditions(map[string]interface{}{"attribute": "country", "operator": "equals", "value": index}, nil)
+		if count := kept(); count > packageChecksLimit {
+			t.Fatalf("kept %d checks of objects", count)
+		}
+	}
+}
+
+func TestPackageReportsStartOverAtTheirBound(t *testing.T) {
+	f, api, recorded := packageConditionsInstance(t)
+	defer f.Close()
 	provider := f.dataProvider()
-	provider.packageChecksMu.RLock()
-	defer provider.packageChecksMu.RUnlock()
-	if len(provider.packageChecks) != packageChecksLimit {
-		t.Fatalf("kept %d checks", len(provider.packageChecks))
+	unknown := `{"attribute":"country","operator":"equalsIgnoringCase","value":"NL"}`
+	report := func(entry string, times int) {
+		for attempt := 0; attempt < times; attempt++ {
+			if api.MatchConditions(unknown, nil, MatchConditionsOptions{Type: "schema", Key: entry}) {
+				t.Fatal("unknown conditions matched")
+			}
+			provider.packageChecksMu.RLock()
+			count := len(provider.packageReports)
+			provider.packageChecksMu.RUnlock()
+			if count > packageReportsLimit {
+				t.Fatalf("kept %d reports", count)
+			}
+		}
+	}
+	reported := func() int { return len(recorded.code("condition_unsupported")) }
+	report("first", 3)
+	if reported() != 1 {
+		t.Fatalf("a repeated construct reported %d times", reported())
+	}
+	// Other entries fill the reports to their bound, each reporting once.
+	for index := 1; index < packageReportsLimit; index++ {
+		report(fmt.Sprintf("entry-%d", index), 2)
+	}
+	if reported() != packageReportsLimit {
+		t.Fatalf("reported %d times filling the reports", reported())
+	}
+	report("first", 3)
+	if reported() != packageReportsLimit {
+		t.Fatal("a construct reported again within its cycle")
+	}
+	// One not seen before reports past the bound, and the reports start over.
+	report("new", 3)
+	if reported() != packageReportsLimit+1 {
+		t.Fatalf("a new construct past the bound reported %d times", reported()-packageReportsLimit)
+	}
+	// So a repeated construct reports again, once in the new cycle.
+	report("first", 5)
+	if reported() != packageReportsLimit+2 {
+		t.Fatalf("a repeated construct reported %d times in a new cycle", reported()-packageReportsLimit-1)
 	}
 }
 

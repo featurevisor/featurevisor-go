@@ -258,8 +258,8 @@ type packageCheck struct {
 	found string
 	// object keeps conditions given as a map or a list alive while their check
 	// is kept, so their address names nothing else. With packageChecksLimit, the
-	// cache pins up to 4,096 such objects while a datafile is loaded, and lets
-	// them go when the next datafile is set.
+	// cache pins up to 4,096 such objects, and lets them go when it starts over
+	// or the next datafile is set.
 	object interface{}
 }
 
@@ -271,17 +271,23 @@ type packageReportKey struct {
 }
 
 // packageChecksLimit bounds the checks kept for conditions a package makes up
-// at run time. Past it, new conditions are checked on each call. Nothing is
-// ever cleared, and reports are kept apart, so no construct is reported twice.
-const packageChecksLimit = 4096
+// at run time, and packageReportsLimit the constructs kept as reported. A memory
+// that reaches its bound is cleared and starts over, as JavaScript's parse cache
+// does, so a construct reports again at most once per cycle, and one not seen
+// before always reports.
+const (
+	packageChecksLimit  = 4096
+	packageReportsLimit = 1000
+)
 
 // packageConditionsUnsupported returns the first construct in a package's
 // conditions that neither this SDK nor the package's readers know, and whether
 // to report it, which happens once per entry, reader names and construct for
-// the datafile. Conditions are checked once per set of reader names, and a
-// check costs one lookup after that. Conditions with nothing to keep a check
-// by, such as a segment key or conditions built from Go types, are checked on
-// each call, and take no lock when they hold nothing unknown.
+// the datafile, or once per cycle past packageReportsLimit. Conditions are
+// checked once per set of reader names, and a check costs one lookup after
+// that. Conditions with nothing to keep a check by, such as a segment key or
+// conditions built from Go types, are checked on each call, and take no lock
+// when they hold nothing unknown.
 func (d *instanceEvaluationDataProvider) packageConditionsUnsupported(
 	conditions interface{},
 	identity packageConditionsIdentity,
@@ -315,8 +321,9 @@ func (d *instanceEvaluationDataProvider) packageConditionsUnsupported(
 	}
 	d.packageChecksMu.Lock()
 	defer d.packageChecksMu.Unlock()
-	if _, kept := d.packageChecks[cacheKey]; cacheable && !kept && len(d.packageChecks) < packageChecksLimit {
-		if d.packageChecks == nil {
+	if _, kept := d.packageChecks[cacheKey]; cacheable && !kept {
+		if d.packageChecks == nil || len(d.packageChecks) >= packageChecksLimit {
+			// Starting over lets go of the objects kept with the checks too.
 			d.packageChecks = map[packageCheckKey]packageCheck{}
 		}
 		check := packageCheck{found: found}
@@ -332,7 +339,7 @@ func (d *instanceEvaluationDataProvider) packageConditionsUnsupported(
 	if d.packageReports[report] {
 		return found, false
 	}
-	if d.packageReports == nil {
+	if d.packageReports == nil || len(d.packageReports) >= packageReportsLimit {
 		d.packageReports = map[packageReportKey]bool{}
 	}
 	d.packageReports[report] = true
