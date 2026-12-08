@@ -150,30 +150,46 @@ func TestReadsInsideASegmentUseTheDependencySession(t *testing.T) {
 }
 
 func TestPackageReadersStayWithThePackage(t *testing.T) {
-	// A variable an input is compared with is evaluated as itself, so its own
-	// overrides, reading an attribute, are answered without the package's readers.
+	// A variable a package's conditions read is evaluated as itself. Its own override
+	// reads another variable through valueFrom, which the package's reader named
+	// "variable" would answer instead if the readers reached the variable's evaluation.
 	level := LogLevelFatal
-	seen := 0
 	f := CreateFeaturevisor(FeaturevisorOptions{
 		Datafile: `{"schemaVersion":"4","revision":"1","segments":{},"features":{},
-		 "variables":{"limit":{"type":"integer","defaultValue":10,"overrides":[{"key":"dutch","conditions":{"attribute":"country","operator":"equals","value":"nl"},"value":20}]}}}`,
+		 "variables":{
+		  "threshold":{"type":"integer","defaultValue":100},
+		  "limit":{"type":"integer","defaultValue":10,"overrides":[{"key":"big","conditions":{"attribute":"cartTotal","operator":"greaterThan","valueFrom":{"variable":"threshold"}},"value":20}]}}}`,
 		LogLevel: &level,
 	})
 	defer f.Close()
 	var api FeaturevisorModuleApi
 	f.AddModule(&FeaturevisorModule{Name: "package", Setup: func(moduleApi FeaturevisorModuleApi) { api = moduleApi }})
-	readers := map[string]ConditionReader{"input": func(path string) (interface{}, bool) {
-		seen++
-		return float64(15), true
-	}}
-	conditions := `{"input":"total","operator":"lessThan","valueFrom":{"variable":"limit"}}`
-	if api.MatchConditions(conditions, Context{"country": "de"}, MatchConditionsOptions{Readers: readers}) {
-		t.Fatal("15 is below the default 10")
+	leaked := 0
+	readers := map[string]ConditionReader{
+		"input": func(path string) (interface{}, bool) { return float64(15), true },
+		"variable": func(path string) (interface{}, bool) {
+			leaked++
+			return float64(0), true
+		},
 	}
-	if !api.MatchConditions(conditions, Context{"country": "nl"}, MatchConditionsOptions{Readers: readers}) {
-		t.Fatal("15 is below the Dutch 20")
+	conditions := `{"variable":"limit","operator":"greaterThan","valueFrom":{"input":"total"}}`
+	options := MatchConditionsOptions{Type: "schema", Key: "order", Readers: readers}
+	// A cart of 50 is not above the threshold of 100, so the limit stays 10, below 15.
+	if api.MatchConditions(conditions, Context{"cartTotal": 50}, options) {
+		t.Fatal("the variable's override read the package's reader")
 	}
-	if seen != 2 {
-		t.Fatalf("the reader read %d times", seen)
+	// A cart of 150 is, so the limit is 20, above 15.
+	if !api.MatchConditions(conditions, Context{"cartTotal": 150}, options) {
+		t.Fatal("the variable's override did not apply")
+	}
+	matched := false
+	api.Evaluate(PackageEvaluationRequest{Type: "schema", Key: "order", Context: Context{"cartTotal": 50}}, func(scope PackageEvaluationScope) {
+		matched = scope.MatchConditions(conditions, readers)
+	})
+	if matched {
+		t.Fatal("the variable's override read the package's reader in an evaluation")
+	}
+	if leaked != 0 {
+		t.Fatalf("the reader named variable was read %d times", leaked)
 	}
 }

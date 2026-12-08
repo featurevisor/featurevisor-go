@@ -106,18 +106,30 @@ func TestConditionsValueFromConformance(t *testing.T) {
 			if len(unsupported) != len(testCase.Diagnostics) {
 				t.Fatalf("expected %d condition_unsupported diagnostics, got %d: %v", len(testCase.Diagnostics), len(unsupported), unsupported)
 			}
+			// The order diagnostics arrive in is not part of the contract, so each expected one
+			// is matched with a different diagnostic that has its code, level and details.
+			used := make([]bool, len(unsupported))
 			for index, expected := range testCase.Diagnostics {
-				actual := unsupported[index]
-				if actual.Code != expected.Code || actual.Level != expected.Level {
-					t.Fatalf("diagnostic %d: expected %s at %s, got %s at %s", index, expected.Code, expected.Level, actual.Code, actual.Level)
-				}
-				for key, value := range expected.Details {
-					if !reflect.DeepEqual(actual.Details[key], value) {
-						t.Fatalf("diagnostic %d: %s expected %#v, got %#v", index, key, value, actual.Details[key])
+				found := false
+				for position, actual := range unsupported {
+					if used[position] || actual.Code != expected.Code || actual.Level != expected.Level {
+						continue
 					}
+					same := true
+					for key, value := range expected.Details {
+						if !reflect.DeepEqual(actual.Details[key], value) {
+							same = false
+							break
+						}
+					}
+					if construct, ok := actual.Details["construct"].(string); !same || !ok || construct == "" {
+						continue
+					}
+					used[position], found = true, true
+					break
 				}
-				if construct, ok := actual.Details["construct"].(string); !ok || construct == "" {
-					t.Fatalf("diagnostic %d names no construct: %v", index, actual.Details)
+				if !found {
+					t.Fatalf("diagnostic %d (%s at %s, %v) not among %v", index, expected.Code, expected.Level, expected.Details, unsupported)
 				}
 			}
 		})
