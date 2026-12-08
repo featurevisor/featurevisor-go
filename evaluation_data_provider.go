@@ -704,10 +704,18 @@ func (d *instanceEvaluationDataProvider) parseExpression(raw string) (interface{
 		d.expressionCacheMu.Unlock()
 		return cached, nil
 	}
+	// Text a package makes up at run time cannot grow the cache without bound.
+	// It only saves parsing, so it starts over, as JavaScript's does.
+	if len(d.expressionCache) >= expressionCacheLimit {
+		d.expressionCache = make(map[string]interface{})
+	}
 	d.expressionCache[raw] = value
 	d.expressionCacheMu.Unlock()
 	return value, nil
 }
+
+// expressionCacheLimit bounds the conditions text kept parsed per datafile.
+const expressionCacheLimit = 1000
 
 func (d *instanceEvaluationDataProvider) closeExpressionCache() {
 	d.expressionCacheMu.Lock()

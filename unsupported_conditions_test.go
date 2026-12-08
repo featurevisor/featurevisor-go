@@ -464,3 +464,16 @@ func TestPackageReportsAreKeptPerEntryNotPerText(t *testing.T) {
 		t.Fatalf("kept %d reports and %d checks", len(provider.packageReports), len(provider.packageChecks))
 	}
 }
+
+func TestThePackageParseCacheIsBounded(t *testing.T) {
+	f, api, _ := packageConditionsInstance(t)
+	defer f.Close()
+	for index := 0; index < expressionCacheLimit+500; index++ {
+		if !api.MatchConditions(fmt.Sprintf(`{"attribute":"country","operator":"notEquals","value":"%d"}`, index), Context{"country": "nl"}) {
+			t.Fatal("known conditions as text")
+		}
+	}
+	if count := f.dataProvider().getCachedExpressionCount(); count > expressionCacheLimit {
+		t.Fatalf("kept %d parsed texts", count)
+	}
+}
