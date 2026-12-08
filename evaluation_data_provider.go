@@ -37,6 +37,10 @@ type instanceEvaluationDataProvider struct {
 	expressionCache   map[string]interface{}
 	expressionCacheMu sync.RWMutex
 	expressionCacheOn bool
+
+	// featurevisorVersion is the release that built the datafile, which
+	// condition_unsupported names.
+	featurevisorVersion string
 }
 
 // newInstanceEvaluationDataProvider creates an evaluation data provider.
@@ -53,13 +57,20 @@ func newInstanceEvaluationDataProvider(options instanceEvaluationDataProviderOpt
 		regexCache:        make(map[string]*regexp.Regexp),
 		expressionCache:   make(map[string]interface{}),
 		expressionCacheOn: true,
+
+		featurevisorVersion: options.Datafile.FeaturevisorVersion,
 	}
 }
 
 // AllConditionsAreMatched checks whether a condition tree matches the given context.
 // It mirrors the JavaScript SDK's narrow root helper export without exposing the
-// internal evaluation data provider implementation.
+// internal evaluation data provider implementation. It reads attributes only.
+// Conditions holding a construct this SDK does not know never match, even under
+// not, as in an evaluation, where a definition is checked once instead.
 func AllConditionsAreMatched(conditions Condition, context Context) bool {
+	if findUnsupportedCondition(conditions, nil) != "" {
+		return false
+	}
 	reader := newInstanceEvaluationDataProvider(instanceEvaluationDataProviderOptions{
 		Datafile: DatafileContent{
 			SchemaVersion: "2",

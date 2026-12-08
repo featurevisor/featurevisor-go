@@ -86,22 +86,39 @@ func legacyExpression(value interface{}, features bool) interface{} {
 type entityNormalizer struct {
 	kind, key string
 	errors    []FeaturevisorDiagnostic
+	// check makes conditions holding a construct this SDK does not know
+	// invalid, remembering the first in unsupported. The dependency index reads
+	// conditions without it.
+	check       bool
+	unsupported string
 }
 
 func (n *entityNormalizer) parse(value interface{}) interface{} {
+	parsed := value
 	if raw, ok := value.(string); ok {
 		trimmed := strings.TrimSpace(raw)
 		if len(trimmed) != 0 && strings.ContainsRune("{[\"", rune(trimmed[0])) {
-			var parsed interface{}
-			if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			var decoded interface{}
+			if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
 				n.errors = append(n.errors, FeaturevisorDiagnostic{Level: LogLevelError, Code: "conditions_parse_error", Message: "Error parsing conditions", OriginalError: err,
 					Details: map[string]interface{}{"conditions": raw, "entityType": n.kind, "entityKey": n.key}})
 				return invalidSelector{}
 			}
-			return parsed
+			parsed = decoded
 		}
+	} else {
+		parsed = expressionValue(value)
 	}
-	return expressionValue(value)
+	if !n.check {
+		return parsed
+	}
+	if found := findUnsupportedCondition(parsed, nil); found != "" {
+		if n.unsupported == "" {
+			n.unsupported = found
+		}
+		return invalidSelector{}
+	}
+	return parsed
 }
 
 func (n *entityNormalizer) selectConditions(conditions, segments interface{}, required []RequiredFeature, legacy bool) interface{} {
@@ -169,8 +186,20 @@ func (n *entityNormalizer) overrideMap(entries map[string][]VariableOverride, le
 	return result
 }
 
-func normalizeEntity(kind, key string, entity interface{}, legacy bool) (interface{}, []FeaturevisorDiagnostic) {
-	n := &entityNormalizer{kind: kind, key: key}
+// normalizeEntity normalizes one definition for evaluation. Conditions holding a
+// construct this SDK does not know become invalid, so they never match, with one
+// condition_unsupported diagnostic for the definition. Diagnostics are returned
+// so callers can cache before reporting.
+func normalizeEntity(kind, key string, entity interface{}, legacy bool, featurevisorVersion string) (interface{}, []FeaturevisorDiagnostic) {
+	n := &entityNormalizer{kind: kind, key: key, check: true}
+	result := n.entity(entity, legacy)
+	if n.unsupported != "" {
+		n.errors = append(n.errors, unsupportedDiagnostic(kind, key, n.unsupported, featurevisorVersion))
+	}
+	return result, n.errors
+}
+
+func (n *entityNormalizer) entity(entity interface{}, legacy bool) interface{} {
 	var result interface{}
 	switch value := entity.(type) {
 	case Feature:
@@ -223,7 +252,7 @@ func normalizeEntity(kind, key string, entity interface{}, legacy bool) (interfa
 		}
 		result = value
 	}
-	return result, n.errors
+	return result
 }
 
 func normalizeLegacyDatafile(data DatafileContent) (DatafileContent, []FeaturevisorDiagnostic) {
@@ -233,17 +262,17 @@ func normalizeLegacyDatafile(data DatafileContent) (DatafileContent, []Featurevi
 	errors := []FeaturevisorDiagnostic{}
 	features, segments, variables := map[string]Feature{}, map[string]Segment{}, map[string]GlobalVariable{}
 	for k, v := range data.Features {
-		value, diagnostics := normalizeEntity("feature", k, v, true)
+		value, diagnostics := normalizeEntity("feature", k, v, true, data.FeaturevisorVersion)
 		features[k] = value.(Feature)
 		errors = append(errors, diagnostics...)
 	}
 	for k, v := range data.Segments {
-		value, diagnostics := normalizeEntity("segment", k, v, true)
+		value, diagnostics := normalizeEntity("segment", k, v, true, data.FeaturevisorVersion)
 		segments[k] = value.(Segment)
 		errors = append(errors, diagnostics...)
 	}
 	for k, v := range data.Variables {
-		value, diagnostics := normalizeEntity("variable", k, v, true)
+		value, diagnostics := normalizeEntity("variable", k, v, true, data.FeaturevisorVersion)
 		variables[k] = value.(GlobalVariable)
 		errors = append(errors, diagnostics...)
 	}
@@ -267,7 +296,7 @@ func (d *instanceEvaluationDataProvider) normalizedEntity(kind, key string, raw 
 	slot.mu.Lock()
 	var diagnostics []FeaturevisorDiagnostic
 	if slot.value == nil {
-		value, errors := normalizeEntity(kind, key, raw, false)
+		value, errors := normalizeEntity(kind, key, raw, false, d.featurevisorVersion)
 		diagnostics = errors
 		switch entity := value.(type) {
 		case Feature:
@@ -284,7 +313,7 @@ func (d *instanceEvaluationDataProvider) normalizedEntity(kind, key string, raw 
 	d.entities[identity] = value
 	d.entityMu.Unlock()
 	for _, diagnostic := range diagnostics {
-		d.diagnostics.Error(logMessage(diagnostic.Message), logDetails{"details": diagnostic.Details, "originalError": diagnostic.OriginalError})
+		d.diagnostics.Log(diagnostic.Level, logMessage(diagnostic.Message), logDetails{"details": diagnostic.Details, "originalError": diagnostic.OriginalError, "code": diagnostic.Code})
 	}
 	return value
 }

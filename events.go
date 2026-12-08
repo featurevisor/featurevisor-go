@@ -61,8 +61,7 @@ func collectConditionDependencies(value interface{}, segments, features, variabl
 }
 
 func featureDependencies(feature Feature) (map[string]bool, map[string]bool, map[string]bool) {
-	value, _ := normalizeEntity("feature", "", feature, false)
-	feature = value.(Feature)
+	feature = (&entityNormalizer{kind: "feature"}).entity(feature, false).(Feature)
 	segments, features, variables := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	visit := func(value interface{}) { collectConditionDependencies(value, segments, features, variables) }
 	visit(feature.Conditions)
@@ -88,8 +87,7 @@ func featureDependencies(feature Feature) (map[string]bool, map[string]bool, map
 }
 
 func variableDependencies(variable GlobalVariable) (map[string]bool, map[string]bool, map[string]bool) {
-	value, _ := normalizeEntity("variable", "", variable, false)
-	variable = value.(GlobalVariable)
+	variable = (&entityNormalizer{kind: "variable"}).entity(variable, false).(GlobalVariable)
 	segments, features, variables := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	visit := func(value interface{}) { collectConditionDependencies(value, segments, features, variables) }
 	visit(variable.Conditions)
