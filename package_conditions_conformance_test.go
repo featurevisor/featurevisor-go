@@ -39,45 +39,75 @@ func TestPackageConditionsConformance(t *testing.T) {
 		t.Fatalf("expected 46 cases, found %d", len(fixture.Cases))
 	}
 	for _, testCase := range fixture.Cases {
-		t.Run(testCase.Name, func(t *testing.T) {
-			level := LogLevelFatal
-			f := CreateFeaturevisor(FeaturevisorOptions{Datafile: string(fixture.Datafile), Context: fixture.Context, LogLevel: &level})
-			if testCase.Module != nil {
-				added := testCase.Module.Context
-				// A module whose BeforeEvaluation merges this context over every evaluation's.
-				f.AddModule(&FeaturevisorModule{Name: "context", BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
-					merged := Context{}
-					for key, value := range options.Context {
-						merged[key] = value
-					}
-					for key, value := range added {
-						merged[key] = value
-					}
-					options.Context = merged
-					return options
-				}})
+		// As written, and as JSON text, which Core writes. Conditions already written as
+		// text, or a segment key, are passed as they are.
+		text := testCase.Conditions
+		if _, written := text.(string); !written {
+			encoded, err := json.Marshal(testCase.Conditions)
+			if err != nil {
+				t.Fatal(err)
 			}
-			var api FeaturevisorModuleApi
-			f.AddModule(&FeaturevisorModule{Name: "package", Setup: func(moduleApi FeaturevisorModuleApi) { api = moduleApi }})
-			readers := map[string]ConditionReader{}
-			if testCase.Input != nil {
-				input := testCase.Input
-				// An absent key reads as nothing, which differs from null.
-				readers["input"] = func(path string) (interface{}, bool) {
-					found, ok := input[path]
-					return found, ok
-				}
-			}
-			// Twice, so a cached answer is the answer, each in a package evaluation as a package makes one.
-			for attempt := 0; attempt < 2; attempt++ {
-				var matched bool
-				api.Evaluate(PackageEvaluationRequest{Type: "schema", Key: "subject", Context: testCase.Context}, func(scope PackageEvaluationScope) {
-					matched = scope.MatchConditions(testCase.Conditions, readers)
+			text = string(encoded)
+		}
+		for _, form := range []struct {
+			name       string
+			conditions interface{}
+		}{{"as written", testCase.Conditions}, {"as text", text}} {
+			t.Run(testCase.Name+", "+form.name, func(t *testing.T) {
+				level := LogLevelWarn
+				// Any warning or error other than an unknown construct failed the case for another reason.
+				others := []string{}
+				f := CreateFeaturevisor(FeaturevisorOptions{
+					Datafile: string(fixture.Datafile),
+					Context:  fixture.Context,
+					LogLevel: &level,
+					OnDiagnostic: func(diagnostic FeaturevisorDiagnostic) {
+						if diagnostic.Code != "condition_unsupported" {
+							others = append(others, string(diagnostic.Level)+" "+diagnostic.Code+" "+diagnostic.Message)
+						}
+					},
 				})
-				if matched != testCase.Expected {
-					t.Fatalf("expected %v, got %v", testCase.Expected, matched)
+				defer f.Close()
+				if testCase.Module != nil {
+					added := testCase.Module.Context
+					// A module whose BeforeEvaluation merges this context over every evaluation's.
+					f.AddModule(&FeaturevisorModule{Name: "context", BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
+						merged := Context{}
+						for key, value := range options.Context {
+							merged[key] = value
+						}
+						for key, value := range added {
+							merged[key] = value
+						}
+						options.Context = merged
+						return options
+					}})
 				}
-			}
-		})
+				var api FeaturevisorModuleApi
+				f.AddModule(&FeaturevisorModule{Name: "package", Setup: func(moduleApi FeaturevisorModuleApi) { api = moduleApi }})
+				readers := map[string]ConditionReader{}
+				if testCase.Input != nil {
+					input := testCase.Input
+					// An absent key reads as nothing, which differs from null.
+					readers["input"] = func(path string) (interface{}, bool) {
+						found, ok := input[path]
+						return found, ok
+					}
+				}
+				// Twice, so a cached answer is the answer, each in a package evaluation as a package makes one.
+				for attempt := 0; attempt < 2; attempt++ {
+					var matched bool
+					api.Evaluate(PackageEvaluationRequest{Type: "schema", Key: "subject", Context: testCase.Context}, func(scope PackageEvaluationScope) {
+						matched = scope.MatchConditions(form.conditions, readers)
+					})
+					if matched != testCase.Expected {
+						t.Fatalf("expected %v, got %v", testCase.Expected, matched)
+					}
+				}
+				if len(others) > 0 {
+					t.Fatalf("other warnings and errors: %v", others)
+				}
+			})
+		}
 	}
 }
