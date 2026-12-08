@@ -218,10 +218,9 @@ func (i *Featurevisor) packageConditionsAreMatched(
 		identity.object = reflect.ValueOf(raw).Pointer()
 	case []interface{}:
 		identity.object, identity.length = reflect.ValueOf(raw).Pointer(), len(raw)
-	default:
-		// Conditions built in code, such as a PlainCondition, are read as JSON writes them.
-		value = expressionValue(conditions)
 	}
+	// Conditions built in code from Go types, such as a PlainCondition, are checked
+	// and matched as they are, with no JSON round trip.
 	if found, report := provider.packageConditionsUnsupported(value, identity, readers, kind, key); found != "" {
 		if report {
 			i.reportDiagnostic(unsupportedDiagnostic(kind, key, found, provider.featurevisorVersion), nil)

@@ -119,6 +119,21 @@ func findUnsupportedCondition(conditions interface{}, readers map[string]Conditi
 		return unsupportedComparison(value, readers)
 	case nil, string, bool, float64, invalidSelector, nullSelector:
 		return ""
+	// Conditions built from Go types cannot carry an unknown key or a valueFrom,
+	// so only their operators and the conditions they hold are checked.
+	case PlainCondition:
+		if !knownOperator(string(value.Operator)) {
+			return "operator " + string(value.Operator)
+		}
+		return ""
+	case AndCondition:
+		return unsupportedInConditions(value.And, readers)
+	case OrCondition:
+		return unsupportedInConditions(value.Or, readers)
+	case NotCondition:
+		return findUnsupportedCondition(value.Not, readers)
+	case []Condition:
+		return unsupportedInConditions(value, readers)
 	}
 	// Conditions built in code, such as a PlainCondition, are read as JSON writes them.
 	switch reflect.ValueOf(conditions).Kind() {
@@ -127,6 +142,16 @@ func findUnsupportedCondition(conditions interface{}, readers map[string]Conditi
 		switch converted.(type) {
 		case []interface{}, map[string]interface{}:
 			return findUnsupportedCondition(converted, readers)
+		}
+	}
+	return ""
+}
+
+// unsupportedInConditions checks a typed list without boxing it again.
+func unsupportedInConditions(conditions []Condition, readers map[string]ConditionReader) string {
+	for _, child := range conditions {
+		if found := findUnsupportedCondition(child, readers); found != "" {
+			return found
 		}
 	}
 	return ""

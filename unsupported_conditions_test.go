@@ -423,3 +423,27 @@ func TestPackageConditionChecksAreSafeAcrossGoroutines(t *testing.T) {
 		t.Fatalf("expected one report per entry, got %d", len(got))
 	}
 }
+
+func TestPackageConditionsBuiltFromGoTypesAreCheckedAsTheyAre(t *testing.T) {
+	plain := PlainCondition{Attribute: "country", Operator: OperatorEquals, Value: conditionValue("nl")}
+	group := AndCondition{And: []Condition{plain, NotCondition{Not: []Condition{plain}}}}
+	for name, conditions := range map[string]Condition{"plain": plain, "group": group} {
+		if allocations := testing.AllocsPerRun(100, func() { findUnsupportedCondition(conditions, nil) }); allocations != 0 {
+			t.Fatalf("%s: checking allocated %v times", name, allocations)
+		}
+	}
+	f, api, recorded := packageConditionsInstance(t)
+	defer f.Close()
+	if !api.MatchConditions(plain, Context{"country": "nl"}) || api.MatchConditions(plain, Context{"country": "de"}) {
+		t.Fatal("a PlainCondition")
+	}
+	unknown := NotCondition{Not: []Condition{PlainCondition{Attribute: "country", Operator: "equalsIgnoringCase", Value: conditionValue("NL")}}}
+	for attempt := 0; attempt < 3; attempt++ {
+		if api.MatchConditions(unknown, Context{"country": "de"}) {
+			t.Fatal("not around an operator this SDK does not know")
+		}
+	}
+	if got := recorded.code("condition_unsupported"); len(got) != 1 {
+		t.Fatalf("reported %d times", len(got))
+	}
+}
