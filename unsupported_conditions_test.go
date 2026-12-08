@@ -92,6 +92,154 @@ func TestFindUnsupportedConditionNamesTheSameConstructEveryTime(t *testing.T) {
 	}
 }
 
+// comparisonShapes are objects of conditions the check meets: an attribute's
+// or a reader's comparison with each mix of the keys it takes, each with an
+// extra unknown key, an unknown, a non text or an absent operator, every kind
+// of valueFrom, group and other kinds' keys beside it, and objects built in code.
+func comparisonShapes(t *testing.T) []map[string]interface{} {
+	t.Helper()
+	shapes := []map[string]interface{}{}
+	add := func(record map[string]interface{}) { shapes = append(shapes, record) }
+	sources := []interface{}{
+		nil, map[string]interface{}{"attribute": "b"}, map[string]interface{}{"variable": "b", "path": []interface{}{"c"}},
+		map[string]interface{}{"feature": "f", "variable": "b"}, map[string]interface{}{"input": "b"},
+		map[string]interface{}{"attribute": "b", "path": []interface{}{"c"}}, map[string]interface{}{"feature": "f"},
+		map[string]interface{}{"attribute": 5}, map[string]interface{}{}, "b",
+	}
+	for _, operator := range []interface{}{"equals", "exists", "matches", "equalsIgnoringCase", 5, nil, Operator("equals"), Operator("unknown")} {
+		for _, value := range []interface{}{"nl", nil} {
+			for _, from := range append([]interface{}{"absent"}, sources...) {
+				for _, flags := range []interface{}{"absent", "i"} {
+					for _, extra := range []string{"", "caseless", "and", "or", "not", "attribute", "variable", "feature", "input", "item", "path", "enabled"} {
+						for _, own := range []string{"attribute", "input"} {
+							record := map[string]interface{}{own: "a"}
+							if operator != nil {
+								record["operator"] = operator
+							}
+							if value != nil {
+								record["value"] = value
+							}
+							if from != "absent" {
+								record["valueFrom"] = from
+							}
+							if flags != "absent" {
+								record["regexFlags"] = flags
+							}
+							if extra != "" && extra != own {
+								record[extra] = "x"
+							}
+							add(record)
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, raw := range []string{
+		`{"variable":"limits","feature":"shipping","path":["free"],"operator":"equals","value":1}`,
+		`{"variable":"limits","operator":"greaterThan","valueFrom":{"attribute":"cartTotal"}}`,
+		`{"variable":"limits","operator":"greaterThan","valueFrom":{"input":"total"},"z":1}`,
+		`{"feature":"shipping","enabled":false,"variation":"control"}`,
+		`{"input":"password","operator":"equals","valueFrom":{"input":"confirm"}}`,
+		`{"input":"a","item":"b","operator":"equals","value":1}`,
+		`{"and":[{"attribute":"a","operator":"equals","value":1}]}`, `{"or":[{"variable":"v","operator":"exists"}]}`,
+		`{"not":{"attribute":"a","operator":"equals","value":1}}`, `{"and":[],"label":"x"}`, `{"segment":"dutch"}`, `{}`,
+	} {
+		add(decodedConditions(t, raw).(map[string]interface{}))
+	}
+	// Built in code, with Go types a decoder never makes.
+	add(map[string]interface{}{"attribute": AttributeKey("a"), "operator": OperatorEquals, "value": 1})
+	add(map[string]interface{}{"attribute": "a", "operator": "in", "value": []string{"nl"}, "valueFrom": map[string]interface{}{"attribute": "b"}})
+	return shapes
+}
+
+func TestTheCommonComparisonCheckAnswersAsTheFullOne(t *testing.T) {
+	read := func(string) (interface{}, bool) { return nil, false }
+	// No readers, the one reader the fast path takes, two readers, a reader named
+	// as a key conditions take, and a reader that is nil.
+	for _, with := range []map[string]ConditionReader{
+		nil, {"input": read}, {"input": read, "item": read}, {"operator": read}, {"value": read}, {"input": nil},
+	} {
+		c := newConditionsCheck(with)
+		for _, record := range comparisonShapes(t) {
+			found, attributesOnly := c.comparison(record)
+			fullFound, fullAttributesOnly := c.object(record)
+			if found != fullFound || (found == "" && attributesOnly != fullAttributesOnly) {
+				t.Errorf("%v with readers %v: %q and %v, the full check %q and %v", record, readerNames(with), found, attributesOnly, fullFound, fullAttributesOnly)
+			}
+		}
+	}
+}
+
+// attributesAlone is how a segment worked out whether its conditions read
+// attributes alone in a walk of its own, before the unknown check answered it.
+func attributesAlone(value interface{}) bool {
+	switch v := value.(type) {
+	case PlainCondition:
+		return true
+	case []interface{}:
+		for _, child := range v {
+			if !attributesAlone(child) {
+				return false
+			}
+		}
+		return true
+	case map[string]interface{}:
+		if _, attribute := v["attribute"]; attribute {
+			from, found := v["valueFrom"]
+			return !found || readsAttribute(from)
+		}
+		if _, variable := v["variable"]; variable {
+			return false
+		}
+		if _, feature := v["feature"]; feature {
+			return false
+		}
+		for _, op := range []string{"and", "or", "not"} {
+			if children, exists := v[op]; exists {
+				return attributesAlone(children)
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func TestTheCheckSaysWhetherConditionsReadAttributesAloneAsAWalkWould(t *testing.T) {
+	conditions := []interface{}{nil, "*", "dutch", true, 1.0, []interface{}{}, invalidSelector{}, nullSelector{},
+		PlainCondition{Attribute: "a", Operator: OperatorEquals}, AndCondition{And: []Condition{PlainCondition{Attribute: "a", Operator: OperatorEquals}}},
+		[]Condition{}, map[string]string{"attribute": "a"},
+	}
+	for _, record := range comparisonShapes(t) {
+		conditions = append(conditions, record, []interface{}{record}, map[string]interface{}{"not": []interface{}{record, "dutch"}},
+			[]interface{}{map[string]interface{}{"or": []interface{}{map[string]interface{}{"attribute": "a", "operator": "exists"}, record}}})
+	}
+	checked := 0
+	for _, value := range conditions {
+		found, attributesOnly := checkConditions(value, nil)
+		if found != findUnsupportedCondition(value, nil) {
+			t.Errorf("%v: the two checks differ", value)
+		}
+		if found == "" {
+			checked++
+			if want := attributesAlone(value); attributesOnly != want {
+				t.Errorf("%v: expected %v, got %v", value, want, attributesOnly)
+			}
+		}
+	}
+	if checked < 100 {
+		t.Fatalf("only %d shapes were known", checked)
+	}
+}
+
+func TestCheckingTheCommonComparisonAllocatesNothing(t *testing.T) {
+	conditions := decodedConditions(t, `[{"attribute":"country","operator":"equals","value":"nl"},{"or":[{"attribute":"device","operator":"in","value":["mobile"]},{"attribute":"a","operator":"notEquals","valueFrom":{"attribute":"b"},"regexFlags":"i"}]},{"not":[{"input":"age","operator":"lessThan","value":18}]}]`)
+	readers := map[string]ConditionReader{"input": func(string) (interface{}, bool) { return nil, false }}
+	if allocations := testing.AllocsPerRun(100, func() { checkConditions(conditions, readers) }); allocations != 0 {
+		t.Fatalf("checking allocated %v times", allocations)
+	}
+}
+
 func TestThePublicMatcherFailsClosedToo(t *testing.T) {
 	conditions := decodedConditions(t, `{"not":[{"attribute":"country","operator":"equalsIgnoringCase","value":"NL"}]}`)
 	for _, country := range []string{"nl", "de"} {

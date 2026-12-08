@@ -106,6 +106,9 @@ type entityNormalizer struct {
 	// conditions without it.
 	check       bool
 	unsupported string
+	// attributesOnly says whether the conditions parse checked last read
+	// attributes alone, worked out in the same walk, which is what a segment keeps.
+	attributesOnly bool
 }
 
 func (n *entityNormalizer) parse(value interface{}) interface{} {
@@ -127,12 +130,15 @@ func (n *entityNormalizer) parse(value interface{}) interface{} {
 	if !n.check {
 		return parsed
 	}
-	if found := findUnsupportedCondition(parsed, nil); found != "" {
+	found, attributesOnly := checkConditions(parsed, nil)
+	if found != "" {
 		if n.unsupported == "" {
 			n.unsupported = found
 		}
+		n.attributesOnly = false
 		return invalidSelector{}
 	}
+	n.attributesOnly = attributesOnly
 	return parsed
 }
 
@@ -206,10 +212,14 @@ func (n *entityNormalizer) overrideMap(entries map[string][]VariableOverride, le
 // condition_unsupported diagnostic for the definition. Diagnostics are returned
 // so callers can cache before reporting.
 func normalizeEntity(kind, key string, entity interface{}, legacy bool, featurevisorVersion string) (interface{}, []FeaturevisorDiagnostic) {
-	n := &entityNormalizer{kind: kind, key: key, check: true}
+	n := entityNormalizer{kind: kind, key: key, check: true}
+	return n.normalize(entity, legacy, featurevisorVersion)
+}
+
+func (n *entityNormalizer) normalize(entity interface{}, legacy bool, featurevisorVersion string) (interface{}, []FeaturevisorDiagnostic) {
 	result := n.entity(entity, legacy)
 	if n.unsupported != "" {
-		n.errors = append(n.errors, unsupportedDiagnostic(kind, key, n.unsupported, featurevisorVersion))
+		n.errors = append(n.errors, unsupportedDiagnostic(n.kind, n.key, n.unsupported, featurevisorVersion))
 	}
 	return result, n.errors
 }
@@ -311,13 +321,15 @@ func (d *instanceEvaluationDataProvider) normalizedEntity(kind, key string, raw 
 	slot.mu.Lock()
 	var diagnostics []FeaturevisorDiagnostic
 	if slot.value == nil {
-		value, errors := normalizeEntity(kind, key, raw, false, d.featurevisorVersion)
+		n := entityNormalizer{kind: kind, key: key, check: true}
+		value, errors := n.normalize(raw, false, d.featurevisorVersion)
 		diagnostics = errors
 		switch entity := value.(type) {
 		case Feature:
 			slot.value = &entity
 		case Segment:
-			slot.value = &evaluationSegment{Segment: entity, attributeOnly: attributeOnly(entity.Conditions)}
+			// A segment's conditions are parsed once, so the last check was theirs.
+			slot.value = &evaluationSegment{Segment: entity, attributeOnly: n.attributesOnly}
 		case GlobalVariable:
 			slot.value = &entity
 		}

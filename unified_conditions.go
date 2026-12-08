@@ -185,39 +185,6 @@ func readVariable(source map[string]interface{}, dependencies *evaluateDependenc
 	return requiredVariableValueAtPath(value, present, source["path"])
 }
 
-func attributeOnly(value interface{}) bool {
-	switch v := value.(type) {
-	case PlainCondition:
-		return true
-	case []interface{}:
-		for _, child := range v {
-			if !attributeOnly(child) {
-				return false
-			}
-		}
-		return true
-	case map[string]interface{}:
-		if _, attribute := v["attribute"]; attribute {
-			// A comparison whose other side reads a variable or a feature needs the dependency session.
-			from, found := v["valueFrom"]
-			return !found || readsAttribute(from)
-		}
-		if _, variable := v["variable"]; variable {
-			return false
-		}
-		if _, feature := v["feature"]; feature {
-			return false
-		}
-		for _, op := range []string{"and", "or", "not"} {
-			if children, exists := v[op]; exists {
-				return attributeOnly(children)
-			}
-		}
-		return true
-	}
-	return false
-}
-
 func matchedTrafficForEvaluation(traffic []Traffic, dependencies evaluateDependencies) *Traffic {
 	for _, entry := range traffic {
 		if entry.Conditions != nil && conditionsAreMatched(entry.Conditions, dependencies) {
