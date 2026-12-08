@@ -50,11 +50,20 @@ func collectConditionDependencies(value interface{}, segments, features, variabl
 			}
 		} else if feature, ok := v["feature"].(string); ok {
 			features[feature] = true
-		} else {
+		} else if _, attribute := v["attribute"]; !attribute {
 			for _, op := range []string{"and", "or", "not"} {
 				if child, ok := v[op]; ok {
 					collectConditionDependencies(child, segments, features, variables)
 				}
+			}
+			return
+		}
+		// What a comparison reads through valueFrom is a dependency too.
+		if from, ok := v["valueFrom"].(map[string]interface{}); ok {
+			if feature, ok := from["feature"].(string); ok {
+				features[feature] = true
+			} else if variable, ok := from["variable"].(string); ok {
+				variables[variable] = true
 			}
 		}
 	}
