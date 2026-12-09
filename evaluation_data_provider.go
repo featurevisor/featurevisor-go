@@ -24,8 +24,8 @@ type forceResult struct {
 // instanceEvaluationDataProvider provides functionality to read and query datafile content
 type instanceEvaluationDataProvider struct {
 	entityMu          sync.Mutex
-	entities          map[string]interface{}
-	entitySlots       map[string]*normalizedEntitySlot
+	entities          [entityKinds]map[string]interface{}
+	entitySlots       [entityKinds]map[string]*normalizedEntitySlot
 	schemaVersion     string
 	revision          string
 	segments          map[SegmentKey]Segment
@@ -37,13 +37,20 @@ type instanceEvaluationDataProvider struct {
 	expressionCache   map[string]interface{}
 	expressionCacheMu sync.RWMutex
 	expressionCacheOn bool
+
+	// featurevisorVersion is the release that built the datafile, which
+	// condition_unsupported names.
+	featurevisorVersion string
+	// What a package's conditions hold that this SDK does not know, by
+	// conditions and reader names, and the constructs already reported, by entry.
+	packageChecksMu sync.RWMutex
+	packageChecks   map[packageCheckKey]packageCheck
+	packageReports  map[packageReportKey]bool
 }
 
 // newInstanceEvaluationDataProvider creates an evaluation data provider.
 func newInstanceEvaluationDataProvider(options instanceEvaluationDataProviderOptions) *instanceEvaluationDataProvider {
 	return &instanceEvaluationDataProvider{
-		entities:          make(map[string]interface{}),
-		entitySlots:       make(map[string]*normalizedEntitySlot),
 		schemaVersion:     options.Datafile.SchemaVersion,
 		revision:          options.Datafile.Revision,
 		segments:          options.Datafile.Segments,
@@ -53,13 +60,20 @@ func newInstanceEvaluationDataProvider(options instanceEvaluationDataProviderOpt
 		regexCache:        make(map[string]*regexp.Regexp),
 		expressionCache:   make(map[string]interface{}),
 		expressionCacheOn: true,
+
+		featurevisorVersion: options.Datafile.FeaturevisorVersion,
 	}
 }
 
 // AllConditionsAreMatched checks whether a condition tree matches the given context.
 // It mirrors the JavaScript SDK's narrow root helper export without exposing the
-// internal evaluation data provider implementation.
+// internal evaluation data provider implementation. It reads attributes only.
+// Conditions holding a construct this SDK does not know never match, even under
+// not, as in an evaluation, where a definition is checked once instead.
 func AllConditionsAreMatched(conditions Condition, context Context) bool {
+	if findUnsupportedCondition(conditions, nil) != "" {
+		return false
+	}
 	reader := newInstanceEvaluationDataProvider(instanceEvaluationDataProviderOptions{
 		Datafile: DatafileContent{
 			SchemaVersion: "2",
@@ -91,7 +105,7 @@ func (d *instanceEvaluationDataProvider) GetSegment(segmentKey SegmentKey) *Segm
 		return nil
 	}
 
-	segment = *d.normalizedEntity("segment", segmentKey, segment).(*Segment)
+	segment = d.normalizedEntity(segmentEntity, segmentKey, segment).(*evaluationSegment).Segment
 	if cloned, ok := cloneMemoValue(reflect.ValueOf(segment.Conditions), 0); ok && cloned.IsValid() {
 		segment.Conditions = cloned.Interface()
 	}
@@ -99,12 +113,12 @@ func (d *instanceEvaluationDataProvider) GetSegment(segmentKey SegmentKey) *Segm
 	return &segment
 }
 
-func (d *instanceEvaluationDataProvider) getSegmentForEvaluation(segmentKey SegmentKey) *Segment {
+func (d *instanceEvaluationDataProvider) getSegmentForEvaluation(segmentKey SegmentKey) *evaluationSegment {
 	segment, exists := d.segments[segmentKey]
 	if !exists {
 		return nil
 	}
-	return d.normalizedEntity("segment", segmentKey, segment).(*Segment)
+	return d.normalizedEntity(segmentEntity, segmentKey, segment).(*evaluationSegment)
 }
 
 // GetFeatureKeys returns all feature keys
@@ -127,9 +141,8 @@ func (d *instanceEvaluationDataProvider) GetFeature(featureKey FeatureKey) *Feat
 }
 
 func (d *instanceEvaluationDataProvider) getFeatureForEvaluation(featureKey FeatureKey) *Feature {
-	identity := "feature:" + featureKey
 	d.entityMu.Lock()
-	if cached, exists := d.entities[identity]; exists {
+	if cached, exists := d.entities[featureEntity][featureKey]; exists {
 		d.entityMu.Unlock()
 		return cached.(*Feature)
 	}
@@ -139,7 +152,7 @@ func (d *instanceEvaluationDataProvider) getFeatureForEvaluation(featureKey Feat
 		return nil
 	}
 
-	return d.normalizedEntity("feature", featureKey, feature).(*Feature)
+	return d.normalizedEntity(featureEntity, featureKey, feature).(*Feature)
 }
 
 // GetGlobalVariableKeys returns all independently evaluated variable keys.
@@ -157,7 +170,7 @@ func (d *instanceEvaluationDataProvider) GetGlobalVariable(variableKey GlobalVar
 	if !exists {
 		return nil
 	}
-	variable = *d.normalizedEntity("variable", variableKey, variable).(*GlobalVariable)
+	variable = *d.normalizedEntity(variableEntity, variableKey, variable).(*GlobalVariable)
 	return &variable
 }
 
@@ -265,6 +278,20 @@ func (d *instanceEvaluationDataProvider) AllConditionsAreMatched(conditions Cond
 		// Check if it's a plain condition
 		if attribute, ok := conditionMap["attribute"].(string); ok {
 			if operator, ok := conditionMap["operator"].(string); ok {
+				// Two attributes compared. Only an attribute is read from the context alone.
+				if from, found := conditionMap["valueFrom"]; found {
+					source, _ := from.(map[string]interface{})
+					other, isAttribute := source["attribute"].(string)
+					if !isAttribute {
+						return false
+					}
+					value, present := readContext(context, attribute)
+					if !present {
+						return false
+					}
+					read, readPresent := readContext(context, other)
+					return readsAreMatched(value, present, read, readPresent, Operator(operator))
+				}
 				// Handle operators that don't have a value.
 				if operator == "exists" || operator == "notExists" || operator == "isNull" || operator == "notNull" || operator == "empty" || operator == "notEmpty" {
 					plainCondition := PlainCondition{
@@ -422,7 +449,7 @@ func (d *instanceEvaluationDataProvider) AllSegmentsAreMatched(groupSegments int
 	if segmentKey, ok := groupSegments.(string); ok {
 		segment := d.getSegmentForEvaluation(SegmentKey(segmentKey))
 		if segment != nil {
-			matched := d.SegmentIsMatched(segment, context)
+			matched := d.SegmentIsMatched(&segment.Segment, context)
 			d.diagnostics.Debug("checked single segment", logDetails{
 				"segment": segmentKey,
 				"matched": matched,
@@ -674,10 +701,18 @@ func (d *instanceEvaluationDataProvider) parseExpression(raw string) (interface{
 		d.expressionCacheMu.Unlock()
 		return cached, nil
 	}
+	// Text a package makes up at run time cannot grow the cache without bound.
+	// It only saves parsing, so it starts over, as JavaScript's does.
+	if len(d.expressionCache) >= expressionCacheLimit {
+		d.expressionCache = make(map[string]interface{})
+	}
 	d.expressionCache[raw] = value
 	d.expressionCacheMu.Unlock()
 	return value, nil
 }
+
+// expressionCacheLimit bounds the conditions text kept parsed per datafile.
+const expressionCacheLimit = 1000
 
 func (d *instanceEvaluationDataProvider) closeExpressionCache() {
 	d.expressionCacheMu.Lock()

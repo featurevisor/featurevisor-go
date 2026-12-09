@@ -25,6 +25,11 @@ type conformanceFixture struct {
 		Value    float64 `json:"value"`
 		Expected string  `json:"expected"`
 	} `json:"numericBucketKeys"`
+	BucketedNumbers []struct {
+		BucketKey      string `json:"bucketKey"`
+		Hash           uint32 `json:"hash"`
+		BucketedNumber int    `json:"bucketedNumber"`
+	} `json:"bucketedNumbers"`
 	RegularExpressions struct {
 		PortableCases []struct {
 			Pattern  string `json:"pattern"`
@@ -231,7 +236,7 @@ func loadConformanceFixture(t *testing.T) conformanceFixture {
 
 func TestSDKV3ConformanceFixture(t *testing.T) {
 	fixture := loadConformanceFixture(t)
-	if fixture.Version != 15 {
+	if fixture.Version != 16 {
 		t.Fatalf("unexpected fixture version %d", fixture.Version)
 	}
 	if len(fixture.ConditionCases) != 189 {
@@ -355,6 +360,10 @@ func TestSDKV4PortableCases(t *testing.T) {
 			}
 			instance := CreateFeaturevisor(FeaturevisorOptions{Datafile: string(testCase.Datafile)})
 			defer instance.Close()
+			// A case expecting an error must reach it in an evaluation, never through a datafile that failed to load.
+			if instance.GetRevision() == "unknown" {
+				t.Fatal("the datafile was not accepted")
+			}
 			for pass := 0; pass < 2; pass++ {
 				value := instance.GetGlobalVariable("subject", testCase.Context)
 				evaluation := instance.EvaluateGlobalVariable("subject", testCase.Context)

@@ -35,7 +35,7 @@ func matchConditions(value interface{}, dependencies *evaluateDependencies) bool
 		if _, invalid := segment.Conditions.(invalidSelector); invalid {
 			panic(selectorParseFailure{})
 		}
-		if attributeOnly(segment.Conditions) {
+		if segment.attributeOnly {
 			return d.AllConditionsAreMatched(segment.Conditions, dependencies.Context)
 		}
 		if dependencies.session == nil {
@@ -65,14 +65,28 @@ func matchConditions(value interface{}, dependencies *evaluateDependencies) bool
 		}
 		return true
 	case map[string]interface{}:
+		// Attributes first, since nothing else sits beside an attribute in a comparison.
+		if _, attribute := v["attribute"]; attribute {
+			// An attribute compared with a literal or another attribute needs no dependency session.
+			if from, found := v["valueFrom"]; found && !readsAttribute(from) {
+				return comparedReadsAreMatched(v, from, dependencies)
+			}
+			return d.AllConditionsAreMatched(v, dependencies.Context)
+		}
 		if _, variable := v["variable"]; variable {
+			if from, found := v["valueFrom"]; found {
+				return comparedReadsAreMatched(v, from, dependencies)
+			}
 			return requiredVariablesAreMatched([]RequiredVariable{v}, *dependencies)
 		}
 		if _, feature := v["feature"]; feature {
 			return requiredFeaturesAreMatched([]RequiredFeature{v}, *dependencies)
 		}
-		if _, attribute := v["attribute"]; attribute {
-			return d.AllConditionsAreMatched(v, dependencies.Context)
+		// A leaf only a package knows, such as "input", is read through the package's reader.
+		if dependencies.readers != nil {
+			if kind, reader := readerFor(v, dependencies.readers); reader != nil {
+				return readerLeafIsMatched(v, kind, reader, dependencies)
+			}
 		}
 		for _, op := range []string{"and", "or", "not"} {
 			if children, exists := v[op]; exists {
@@ -110,35 +124,65 @@ func matchConditions(value interface{}, dependencies *evaluateDependencies) bool
 	return false
 }
 
-func attributeOnly(value interface{}) bool {
-	switch v := value.(type) {
-	case PlainCondition:
-		return true
-	case []interface{}:
-		for _, child := range v {
-			if !attributeOnly(child) {
-				return false
-			}
-		}
-		return true
-	case map[string]interface{}:
-		if _, variable := v["variable"]; variable {
-			return false
-		}
-		if _, feature := v["feature"]; feature {
-			return false
-		}
-		if _, attribute := v["attribute"]; attribute {
-			return true
-		}
-		for _, op := range []string{"and", "or", "not"} {
-			if children, exists := v[op]; exists {
-				return attributeOnly(children)
-			}
-		}
-		return true
+// readsAttribute says whether a valueFrom reads an attribute, which the context
+// answers without a dependency session.
+func readsAttribute(from interface{}) bool {
+	source, _ := from.(map[string]interface{})
+	_, attribute := source["attribute"].(string)
+	return attribute
+}
+
+// comparedReadsAreMatched answers an attribute, a variable or a feature's
+// variable compared with what its valueFrom reads, with the safe rule for a
+// missing side. Nothing on the other side is read when the left side is
+// missing, since nothing can match.
+func comparedReadsAreMatched(leaf map[string]interface{}, from interface{}, dependencies *evaluateDependencies) bool {
+	operator, _ := leaf["operator"].(string)
+	var value interface{}
+	var present bool
+	if attribute, ok := leaf["attribute"].(string); ok {
+		value, present = readContext(dependencies.Context, attribute)
+	} else {
+		value, present = readVariable(leaf, dependencies)
 	}
-	return false
+	if !present {
+		return false
+	}
+	source, _ := from.(map[string]interface{})
+	other, otherPresent := readSide(source, dependencies)
+	return readsAreMatched(value, present, other, otherPresent, Operator(operator))
+}
+
+// readSide reads what a valueFrom names: an attribute from the context, a key a
+// package's reader answers, or a global or feature's variable through the
+// dependency session, with its compiled path. It says false when there is
+// nothing to read, as for a variable with no value.
+func readSide(source map[string]interface{}, dependencies *evaluateDependencies) (interface{}, bool) {
+	if attribute, ok := source["attribute"].(string); ok {
+		return readContext(dependencies.Context, attribute)
+	}
+	if dependencies.readers != nil {
+		if kind, reader := readerFor(source, dependencies.readers); reader != nil {
+			path, _ := source[kind].(string)
+			return reader(path)
+		}
+	}
+	return readVariable(source, dependencies)
+}
+
+// readVariable reads a global variable, or a feature's with "feature", as a
+// dependency, then its compiled path.
+func readVariable(source map[string]interface{}, dependencies *evaluateDependencies) (interface{}, bool) {
+	variable, ok := source["variable"].(string)
+	if !ok {
+		return nil, false
+	}
+	required := RequiredVariableOptions{Variable: variable}
+	if feature, ok := source["feature"].(string); ok {
+		required.Feature = &feature
+	}
+	value, present := evaluateRequiredVariable(required, *dependencies)
+	return requiredVariableValueAtPath(value, present, source["path"])
 }
 
 func matchedTrafficForEvaluation(traffic []Traffic, dependencies evaluateDependencies) *Traffic {

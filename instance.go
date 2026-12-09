@@ -257,31 +257,30 @@ func (i *Featurevisor) SetDatafile(datafile interface{}, replace ...bool) bool {
 	if !replaceValue && i.instanceEvaluationDataProvider != nil {
 		old := i.instanceEvaluationDataProvider
 		old.entityMu.Lock()
-		retain := func(kind, key string) {
-			identity := kind + ":" + key
-			slot := old.entitySlots[identity]
+		retain := func(kind entityKind, key string) {
+			slot := old.entitySlots[kind][key]
 			if slot == nil {
-				slot = &normalizedEntitySlot{value: old.entities[identity]}
-				old.entitySlots[identity] = slot
+				slot = &normalizedEntitySlot{value: old.entities[kind][key]}
+				old.slotsOf(kind)[key] = slot
 			}
-			newInstanceEvaluationDataProvider.entitySlots[identity] = slot
-			if value, ok := old.entities[identity]; ok {
-				newInstanceEvaluationDataProvider.entities[identity] = value
+			newInstanceEvaluationDataProvider.slotsOf(kind)[key] = slot
+			if value, ok := old.entities[kind][key]; ok {
+				newInstanceEvaluationDataProvider.entitiesOf(kind)[key] = value
 			}
 		}
 		for key := range old.features {
 			if _, incoming := datafileContent.Features[key]; !incoming {
-				retain("feature", key)
+				retain(featureEntity, key)
 			}
 		}
 		for key := range old.variables {
 			if _, incoming := datafileContent.Variables[key]; !incoming {
-				retain("variable", key)
+				retain(variableEntity, key)
 			}
 		}
 		for key := range old.segments {
 			if _, incoming := datafileContent.Segments[key]; !incoming {
-				retain("segment", key)
+				retain(segmentEntity, key)
 			}
 		}
 		old.entityMu.Unlock()

@@ -134,7 +134,7 @@ Create one instance and reuse it. On a server that handles many users, give each
 
 ### Concurrency
 
-Evaluations are safe from many goroutines once an instance is set up. Apply changes, such as `SetDatafile`, `SetContext`, `SetStickyFeatures`, `SetStickyVariables`, `AddModule`, `RemoveModule` and `Close`, from one goroutine at a time, never during evaluations. Module, event and diagnostic callbacks synchronize any state of their own.
+Evaluations are safe from many goroutines once an instance is set up. A package evaluation's scope is the exception: its conditions answer in one dependency session, so use it only on the goroutine that runs its body. Apply changes, such as `SetDatafile`, `SetContext`, `SetStickyFeatures`, `SetStickyVariables`, `AddModule`, `RemoveModule` and `Close`, from one goroutine at a time, never during evaluations. Module, event and diagnostic callbacks synchronize any state of their own.
 
 ## Context
 
@@ -526,6 +526,8 @@ f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{
 f.SetLogLevel(featurevisor.LogLevelWarn)
 ```
 
+The Go SDK does not report `condition_read_missing`, the optional `debug` diagnostic for a comparison that [reads its other side](https://featurevisor.com/docs/conditions/#compare-with-another-value) and finds nothing on one side.
+
 To send diagnostics somewhere other than the console, pass a handler:
 
 ```go
@@ -542,7 +544,11 @@ Every diagnostic has `Level`, `Code`, `Message` and a `Details` map. Values abou
 
 `conditions_parse_error` is an `error` diagnostic for malformed stringified conditions. It fires once per selector per datafile load, on first read for v4 datafiles and during `SetDatafile` for v3 datafiles. Its `Details` contain `conditions` with the raw string, `entityType` and `entityKey`.
 
+Replacing an entity, either in a full replacement or a partial merge, allows its diagnostic to fire again. Retained entities do not repeat it.
+
 The whole malformed selector evaluates to `false`, even under `not`, while other entities keep working and `SetDatafile` returns `true` for an otherwise valid datafile. A malformed root gate is unmet and reports `conditions_unmet`.
+
+`condition_unsupported` is a `warn` diagnostic for conditions written for a newer release than the SDK, such as an operator or a `valueFrom` source it does not know. Its `Details` contain `entityType`, `entityKey`, `construct`, naming what the SDK did not know, and the datafile's `featurevisorVersion`. It fires once per definition and datafile, and a package's conditions, such as a schema's, report it too. The whole conditions block that holds the construct evaluates to `false`, even under `not`, as a parse failure does. Upgrade the SDK, or keep the construct out of the datafile with [`engines`](https://featurevisor.com/docs/targets/#applications-on-older-sdks) on its target.
 
 Dependency cycles, and chains of more than 256 dependencies, fail the whole evaluation with reason `error`. SDK evaluation errors return the ordinary false or nil result, and other entities keep working.
 
@@ -689,7 +695,7 @@ f.RemoveModule("audit")
 A package, such as [schemas](#schemas), reads the datafile through the API `Setup` receives:
 
 - `GetEntry(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`. Treat it as read only. `GetEntryKeys(section)` lists a section's keys.
-- `MatchConditions(conditions, context, options)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `MatchConditionsOptions.Readers` answer leaves only the package knows, such as `input`.
+- `MatchConditions(conditions, context, options)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `MatchConditionsOptions.Readers` answer leaves only the package knows, such as `input`. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `{"input": "email"}`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered does not match and reports `condition_match_error` or `evaluation_error`, and one the SDK does not know reports `condition_unsupported`.
 - `Evaluate(PackageEvaluationRequest{Type, Key, Context}, body)` evaluates the package's own entry as a getter evaluates a flag. Every module's `BeforeEvaluation` runs first, with `Type` and `Key` naming the entry, and the conditions `body` answers with `scope.MatchConditions(conditions, readers)` read the context the modules leave, in one dependency session.
 
 Feature and variable leaves reach modules as dependencies, with `DependencyOf` naming the package's entry. A module with no evaluation callbacks, such as a package's, costs evaluations nothing.
@@ -1149,6 +1155,16 @@ Run `go test -run TestReadmeInitialization .` to compile and run the README's "C
 - Release the core SDK before the modules that depend on it. Tag core first, then make `schemas/go.mod` require that tag and drop its `replace` (the provider module's too), and only then tag `schemas/v4.x.y`.
 - Run `make verify-packages` before creating a release.
 - Create the matching releases on [GitHub](https://github.com/featurevisor/featurevisor-go/releases).
+
+### Release notes for 4.2.0
+
+Changes in 4.2.0 that an application may notice:
+
+- Conditions written for a newer release than the SDK, such as an operator, a key or a `valueFrom` source it does not know, fail closed and report `condition_unsupported`, in definitions and in a package's conditions alike.
+- A comparison can read its other side through `valueFrom`, from the context, a global variable or a feature's variable, and in a package's conditions from its readers.
+- A feature leaf whose `enabled` is text, or whose `variation` is a number, matched as if it were not there. It now does not match.
+- A feature's rules reading a variable the feature does not have failed the whole evaluation as a circular dependency. That variable now has no value, so the comparison does not match. A feature reading a variable it has from its own rules is still a cycle.
+- A comparison lint refuses, which Core never writes, does not match and never fails the evaluation: the next rule is tried, and `not` around it matches.
 
 ## License
 

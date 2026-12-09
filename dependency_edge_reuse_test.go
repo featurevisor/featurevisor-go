@@ -32,7 +32,7 @@ func TestFullRefreshKeepsDiagnosticsAndDependencyEdgesIsolated(t *testing.T) {
 					if !f.SetDatafile(raw, replace) {
 						t.Fatal("rejected identical definitions")
 					}
-					if len(f.dataProvider().entities) != 0 {
+					if entities, _ := f.dataProvider().cachedEntities(); entities != 0 {
 						t.Fatal("incoming readers were warmed")
 					}
 					f.dataProvider().GetGlobalVariable("broken")
@@ -56,7 +56,7 @@ func TestFullRefreshKeepsDiagnosticsAndDependencyEdgesIsolated(t *testing.T) {
 				if !f.SetDatafile(fmt.Sprintf(`{"schemaVersion":%q,"revision":"empty","segments":{},"features":{},"variables":{}}`, schema), true) {
 					t.Fatal("rejected removal")
 				}
-				if len(f.dependencyIndex.owners) != 0 || len(f.dependencyIndex.reverse) != 0 || len(f.dataProvider().entitySlots) != 0 {
+				if len(f.dependencyIndex.owners) != 0 || len(f.dependencyIndex.reverse) != 0 || cachedSlots(f) != 0 {
 					t.Fatal("replacement retained removed state")
 				}
 			})

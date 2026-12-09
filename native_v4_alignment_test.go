@@ -474,7 +474,7 @@ func TestMixedDependencyEventsWithoutWarmingLazyCaches(t *testing.T) {
 	if !sameStringSet(changed["features"], []string{"healthy", "dependent", "last"}) || !sameStringSet(changed["variables"], []string{"healthy", "source", "alias"}) {
 		t.Fatalf("mixed graph notifications: %#v", changed)
 	}
-	if diagnostics != 0 || len(f.dataProvider().entities) != 0 {
+	if entities, _ := f.dataProvider().cachedEntities(); diagnostics != 0 || entities != 0 {
 		t.Fatal("dependency indexing warmed lazy definitions")
 	}
 	removed := alignmentV4Data()

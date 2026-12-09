@@ -50,6 +50,22 @@ func validateSegmentReferences(key string, definitions map[string]interface{}, d
 	}
 	pending := []reference{{Kind: "segment", Key: key}}
 	seen := map[reference]bool{}
+	// read adds the variable or feature one side of a comparison reads, and says whether it read one.
+	read := func(side map[string]interface{}) bool {
+		if variable, ok := side["variable"].(string); ok {
+			if feature, ok := side["feature"].(string); ok {
+				pending = append(pending, reference{Kind: "feature", Key: feature, Variable: variable, HasVariable: true})
+			} else {
+				pending = append(pending, reference{Kind: "variable", Key: variable})
+			}
+			return true
+		}
+		if feature, ok := side["feature"].(string); ok {
+			pending = append(pending, reference{Kind: "feature", Key: feature})
+			return true
+		}
+		return false
+	}
 	var walk func(interface{}, bool) error
 	walk = func(value interface{}, legacyFeatures bool) error {
 		switch v := value.(type) {
@@ -77,20 +93,16 @@ func validateSegmentReferences(key string, definitions map[string]interface{}, d
 				}
 			}
 		case map[string]interface{}:
-			if variable, ok := v["variable"].(string); ok {
-				if feature, ok := v["feature"].(string); ok {
-					pending = append(pending, reference{Kind: "feature", Key: feature, Variable: variable, HasVariable: true})
-				} else {
-					pending = append(pending, reference{Kind: "variable", Key: variable})
-				}
-			} else if feature, ok := v["feature"].(string); ok {
-				pending = append(pending, reference{Kind: "feature", Key: feature})
-			} else {
+			if !read(v) {
 				for _, op := range []string{"and", "or", "not"} {
 					if err := walk(v[op], legacyFeatures); err != nil {
 						return err
 					}
 				}
+			}
+			// A comparison's other side can read a variable or a feature's variable too.
+			if from, ok := v["valueFrom"].(map[string]interface{}); ok {
+				read(from)
 			}
 		}
 		return nil
@@ -246,6 +258,15 @@ func segmentNeedsDatafile(key string, definitions map[string]interface{}) bool {
 			}
 			if _, exists := v["variable"]; exists {
 				return true
+			}
+			// Two attributes need nothing from the datafile, a variable on the other side does.
+			if from, ok := v["valueFrom"].(map[string]interface{}); ok {
+				if _, exists := from["feature"]; exists {
+					return true
+				}
+				if _, exists := from["variable"]; exists {
+					return true
+				}
 			}
 			for _, op := range []string{"and", "or", "not"} {
 				if expression(v[op]) {

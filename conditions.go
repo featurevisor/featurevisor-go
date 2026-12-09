@@ -227,56 +227,37 @@ func conditionValueIsNull(value interface{}) bool {
 
 type getRegex func(regexString string, regexFlags string) *regexp.Regexp
 
+// readContext reads an attribute from the context, with dots into objects, and
+// says whether it is there, so one walk tells a missing attribute from null.
+func readContext(context map[string]interface{}, path string) (interface{}, bool) {
+	for {
+		dot := strings.IndexByte(path, '.')
+		if dot < 0 {
+			value, exists := context[path]
+			return value, exists
+		}
+		next, exists := context[path[:dot]]
+		if !exists {
+			return nil, false
+		}
+		object, isObject := next.(map[string]interface{})
+		if !isObject {
+			return nil, false
+		}
+		context, path = object, path[dot+1:]
+	}
+}
+
 // pathExists checks if a path exists in a context object
 func pathExists(obj map[string]interface{}, path string) bool {
-	if !strings.Contains(path, ".") {
-		_, exists := obj[path]
-		return exists
-	}
-
-	parts := strings.Split(path, ".")
-	var current interface{} = obj
-
-	for _, part := range parts {
-		if current == nil {
-			return false
-		}
-
-		if mapValue, ok := current.(map[string]interface{}); ok {
-			if _, exists := mapValue[part]; !exists {
-				return false
-			}
-			current = mapValue[part]
-		} else {
-			return false
-		}
-	}
-
-	return true
+	_, exists := readContext(obj, path)
+	return exists
 }
 
 // getValueFromContext extracts a value from a context object using a dot-separated path
 func getValueFromContext(obj map[string]interface{}, path string) interface{} {
-	if !strings.Contains(path, ".") {
-		return obj[path]
-	}
-
-	parts := strings.Split(path, ".")
-	var current interface{} = obj
-
-	for _, part := range parts {
-		if current == nil {
-			return nil
-		}
-
-		if mapValue, ok := current.(map[string]interface{}); ok {
-			current = mapValue[part]
-		} else {
-			return nil
-		}
-	}
-
-	return current
+	value, _ := readContext(obj, path)
+	return value
 }
 
 // conditionIsMatched checks if a condition is matched given a context
@@ -285,39 +266,81 @@ func conditionIsMatched(
 	context Context,
 	getRegex getRegex,
 ) bool {
-	attribute := string(condition.Attribute)
-	contextValueFromPath := getValueFromContext(context, attribute)
-	attributeExists := pathExists(context, attribute)
-	if condition.Operator == OperatorIsNull {
+	value, exists := readContext(context, string(condition.Attribute))
+	return valueIsMatched(value, exists, condition.Operator, condition.Value, condition.RegexFlags, getRegex)
+}
+
+// Operators that match when only the other side of a comparison is missing.
+func negativeOperator(operator Operator) bool {
+	switch operator {
+	case OperatorNotEquals, OperatorNotIn, OperatorNotIncludes, OperatorNotIncludesAny, OperatorNotContains, OperatorSemverNotEquals:
+		return true
+	}
+	return false
+}
+
+// readsAreMatched compares two reads, the left side and what valueFrom reads.
+// A missing side follows one safe rule: no operator matches a missing left
+// side, and with only the other side missing, each negative operator matches as
+// the complement of its positive one. Patterns are never read, and operators
+// that take no value never compare with a read.
+func readsAreMatched(value interface{}, present bool, other interface{}, otherPresent bool, operator Operator) bool {
+	if !present {
+		return false
+	}
+	switch operator {
+	case OperatorMatches, OperatorNotMatches, OperatorExists, OperatorNotExists, OperatorIsNull, OperatorNotNull, OperatorEmpty, OperatorNotEmpty:
+		return false
+	}
+	if !otherPresent {
+		return negativeOperator(operator)
+	}
+	// Patterns returned above, so no regular expression is asked for.
+	compared := ConditionValue(other)
+	return valueIsMatched(value, true, operator, &compared, nil, nil)
+}
+
+// valueIsMatched compares what a comparison read, which exists when it is
+// there, null included, with its operator and value. Shared by attributes,
+// evaluated variables, a package's reads and two reads compared.
+func valueIsMatched(
+	contextValueFromPath interface{},
+	attributeExists bool,
+	operator Operator,
+	conditionValue *ConditionValue,
+	regexFlags *string,
+	getRegex getRegex,
+) bool {
+	if operator == OperatorIsNull {
 		return attributeExists && conditionValueIsNull(contextValueFromPath)
 	}
-	if condition.Operator == OperatorNotNull {
+	if operator == OperatorNotNull {
 		return attributeExists && !conditionValueIsNull(contextValueFromPath)
 	}
-	if condition.Operator == OperatorEmpty || condition.Operator == OperatorNotEmpty {
+	if operator == OperatorEmpty || operator == OperatorNotEmpty {
 		isEmpty, supported := conditionValueIsEmpty(contextValueFromPath)
 		if !attributeExists || !supported {
 			return false
 		}
-		if condition.Operator == OperatorEmpty {
+		if operator == OperatorEmpty {
 			return isEmpty
 		}
 		return !isEmpty
 	}
 
 	// Handle nil values
-	if condition.Value == nil {
-		if condition.Operator == OperatorExists {
+	if conditionValue == nil {
+		if operator == OperatorExists {
 			return attributeExists
-		} else if condition.Operator == OperatorNotExists {
+		} else if operator == OperatorNotExists {
 			return !attributeExists
 		}
 		return false
 	}
 
-	value := *condition.Value
+	value := *conditionValue
 
-	if condition.Operator == OperatorIncludesAny || condition.Operator == OperatorNotIncludesAny {
+	if operator == OperatorIncludesAny || operator == OperatorNotIncludesAny {
 		actual, actualOK := conditionArray(contextValueFromPath)
 		candidates, candidatesOK := conditionArray(value)
 		if !attributeExists || !actualOK || !candidatesOK {
@@ -332,29 +355,29 @@ func conditionIsMatched(
 			candidate := candidates.Index(index).Interface()
 			for item := 0; item < actual.Len(); item++ {
 				if strictPrimitiveEqual(actual.Index(item).Interface(), candidate) {
-					return condition.Operator == OperatorIncludesAny
+					return operator == OperatorIncludesAny
 				}
 			}
 		}
-		return condition.Operator == OperatorNotIncludesAny
+		return operator == OperatorNotIncludesAny
 	}
 
 	// equals / notEquals
-	if condition.Operator == OperatorEquals {
+	if operator == OperatorEquals {
 		return attributeExists && strictPrimitiveEqual(contextValueFromPath, value)
-	} else if condition.Operator == OperatorNotEquals {
+	} else if operator == OperatorNotEquals {
 		return !attributeExists || !strictPrimitiveEqual(contextValueFromPath, value)
 	}
 
 	// before / after (date comparisons)
-	if condition.Operator == OperatorBefore || condition.Operator == OperatorAfter {
+	if operator == OperatorBefore || operator == OperatorAfter {
 		dateInContext, contextOK := parsePortableDate(contextValueFromPath)
 		dateInCondition, conditionOK := parsePortableDate(value)
 		if !contextOK || !conditionOK {
 			return false
 		}
 
-		if condition.Operator == OperatorBefore {
+		if operator == OperatorBefore {
 			return dateInContext.Before(dateInCondition)
 		} else {
 			return dateInContext.After(dateInCondition)
@@ -375,9 +398,9 @@ func conditionIsMatched(
 				break
 			}
 		}
-		if condition.Operator == OperatorIn {
+		if operator == OperatorIn {
 			return matched
-		} else if condition.Operator == OperatorNotIn {
+		} else if operator == OperatorNotIn {
 			return !matched
 		}
 	}
@@ -385,7 +408,7 @@ func conditionIsMatched(
 	// String operations
 	if contextValueStr, ok := contextValueFromPath.(string); ok {
 		if valueStr, ok := value.(string); ok {
-			switch condition.Operator {
+			switch operator {
 			case OperatorContains:
 				return strings.Contains(contextValueStr, valueStr)
 			case OperatorNotContains:
@@ -431,18 +454,18 @@ func conditionIsMatched(
 				}
 				return result <= 0
 			case OperatorMatches:
-				regexFlags := ""
-				if condition.RegexFlags != nil {
-					regexFlags = *condition.RegexFlags
+				flags := ""
+				if regexFlags != nil {
+					flags = *regexFlags
 				}
-				regex := getRegex(valueStr, regexFlags)
+				regex := getRegex(valueStr, flags)
 				return regex.MatchString(contextValueStr)
 			case OperatorNotMatches:
-				regexFlags := ""
-				if condition.RegexFlags != nil {
-					regexFlags = *condition.RegexFlags
+				flags := ""
+				if regexFlags != nil {
+					flags = *regexFlags
 				}
-				regex := getRegex(valueStr, regexFlags)
+				regex := getRegex(valueStr, flags)
 				return !regex.MatchString(contextValueStr)
 			}
 		}
@@ -451,7 +474,7 @@ func conditionIsMatched(
 	// Numeric operations use the same cross-number comparison for every native Go number type.
 	if contextValueNumber, contextIsNumber := numericValue(contextValueFromPath); contextIsNumber {
 		if conditionValueNumber, conditionIsNumber := numericValue(value); conditionIsNumber {
-			switch condition.Operator {
+			switch operator {
 			case OperatorGreaterThan:
 				return contextValueNumber > conditionValueNumber
 			case OperatorGreaterThanOrEquals:
@@ -465,16 +488,16 @@ func conditionIsMatched(
 	}
 
 	// exists / notExists
-	if condition.Operator == OperatorExists {
+	if operator == OperatorExists {
 		return attributeExists
-	} else if condition.Operator == OperatorNotExists {
+	} else if operator == OperatorNotExists {
 		return !attributeExists
 	}
 
 	// includes / notIncludes (where context value is an array)
 	if contextValueArray, ok := primitiveSliceValues(contextValueFromPath); ok {
 		if isConditionPrimitive(value) {
-			switch condition.Operator {
+			switch operator {
 			case OperatorIncludes:
 				for _, item := range contextValueArray {
 					if strictPrimitiveEqual(item, value) {

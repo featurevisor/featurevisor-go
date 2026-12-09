@@ -800,7 +800,7 @@ func TestInstanceEvaluationDataProviderCachesStringifiedExpressionsPerGeneration
 			t.Fatal("expected cached segment condition to match")
 		}
 	}
-	if count := len(reader.entities); count != 1 {
+	if count, _ := reader.cachedEntities(); count != 1 {
 		t.Fatalf("expected one normalized segment entity, got %d", count)
 	}
 
@@ -985,4 +985,18 @@ func TestInstanceEvaluationDataProviderErrorHandling(t *testing.T) {
 			t.Error("Should preserve original invalid JSON string")
 		}
 	})
+}
+
+// cachedEntities counts the normalized definitions and the slots kept for them, every kind together.
+func (d *instanceEvaluationDataProvider) cachedEntities() (entities, slots int) {
+	for kind := range d.entities {
+		entities += len(d.entities[kind])
+		slots += len(d.entitySlots[kind])
+	}
+	return entities, slots
+}
+
+func cachedSlots(f *Featurevisor) int {
+	_, slots := f.dataProvider().cachedEntities()
+	return slots
 }

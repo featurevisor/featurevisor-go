@@ -145,7 +145,7 @@ func TestIncrementalIndexExtractsOnlyIncomingOwners(t *testing.T) {
 				if got, want := f.dependencyIndex.extractions, uint64(2*size+1+n+1); got != want {
 					t.Fatalf("extractions %d, want %d", got, want)
 				}
-				if len(f.dataProvider().entities) != 0 {
+				if entities, _ := f.dataProvider().cachedEntities(); entities != 0 {
 					t.Fatal("index warmed evaluation cache")
 				}
 			}

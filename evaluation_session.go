@@ -82,6 +82,7 @@ func publicModuleOptions(options EvaluateOptions) EvaluateOptions {
 	options.stickyFeatures = nil
 	options.stickyVariables = nil
 	options.session = nil
+	options.readers = nil
 	options.stateVersion = nil
 	options.refreshState = nil
 	options.refreshStickyVariables = nil
@@ -101,6 +102,7 @@ func restoreModuleInternals(options *EvaluateOptions, previous EvaluateOptions) 
 	options.stickyFeatures = previous.stickyFeatures
 	options.stickyVariables = previous.stickyVariables
 	options.session = previous.session
+	options.readers = previous.readers
 	options.stateVersion = previous.stateVersion
 	options.refreshState = previous.refreshState
 	options.refreshStickyVariables = previous.refreshStickyVariables
