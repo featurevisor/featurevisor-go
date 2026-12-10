@@ -1172,7 +1172,7 @@ Run `go test -run TestReadmeInitialization .` to compile and run the README's "C
 
 - Tag the core SDK as `v4.x.y`.
 - Tag the provider module separately as `openfeature/v4.x.y`, and the schemas module as `schemas/v4.x.y`.
-- Release the core SDK before the modules that depend on it. Tag core first, then make `schemas/go.mod` require that tag and drop its `replace` (the provider module's too), and only then tag `schemas/v4.x.y`.
+- Release the core SDK before the modules that depend on it. Make `schemas/go.mod` require the new core version, tag core, wait until the module proxy serves it, and only then tag `schemas/v4.x.y`. The `replace => ../` stays for development, since Go ignores a dependency's `replace` for its consumers. The provider module follows the same steps when it changed.
 - Schemas from 4.3.0 need the SDK's `Read` and answering `Evaluate`, so `schemas/go.mod` must require `v4.3.0` of the SDK or later before `schemas/v4.3.0` is tagged.
 - Run `make verify-packages` before creating a release.
 - Create the matching releases on [GitHub](https://github.com/featurevisor/featurevisor-go/releases).
