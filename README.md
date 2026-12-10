@@ -674,13 +674,17 @@ Every evaluation runs four phases, once each: every module's `BeforeEvaluation` 
 
 The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
 
+`ObserveEvaluation` is read when a module is added, so one set on the module afterwards never runs: remove the module and add it again instead. The other hooks are read from the module on every evaluation, so set every hook before adding it.
+
+A panic in a module's code fails the evaluation in any phase, whatever it carries. Only what Go cannot recover passes through, such as `runtime.Goexit` and a fatal runtime error.
+
 If `Setup` panics, the module is not registered. The SDK removes the diagnostic subscriptions it made, reports `module_setup_error`, and calls its `Close` if it has one.
 
 ### Dependency evaluations
 
 [Conditions](https://featurevisor.com/docs/conditions/) and [composition members](https://featurevisor.com/docs/variables/#compose-values) are evaluated through modules too. Their options include `DependencyOf`, naming the requesting evaluation by `Type`, `FeatureKey` and `VariableKey`. `DependencyPurpose` is `condition` for an eligibility check and `composition` for a consumed member value. Direct calls have neither.
 
-When tracking consumed evaluations, skip eligibility checks, not every read with `DependencyOf`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs and purpose are memoized, so callbacks can run fewer times than there are reads. Return the same result for the same input during one evaluation, and pass values that change through the context. A context of more than 10,000 values, or one holding a value the SDK cannot copy, such as a function, is not memoized, so its repeated reads run every phase each time.
+When tracking consumed evaluations, skip eligibility checks, not every read with `DependencyOf`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs and purpose are memoized, so callbacks can run fewer times than there are reads. Return the same result for the same input during one evaluation, and pass values that change through the context. A context of more than 10,000 values, or one holding a value the SDK cannot copy, such as a function, is not memoized, so its repeated reads run every phase each time. It is not memoized either when the datafile, the context or the sticky values change while a read is evaluated, on another goroutine or from a callback such as a module's. A dependency is then evaluated, and so seen by modules, twice. The answers are always right.
 
 A dependency is observed as an evaluation of its own, with `EvaluationSourceDependency`, before the evaluation that asked for it, and once for each evaluation that reads it, since a module may answer it differently for each. One that fails is not observed, since its failure fails the evaluation that asked for it.
 
@@ -1184,8 +1188,8 @@ Changes in 4.3.0 that an application may notice:
 - A dependency read twice in one evaluation is evaluated, and so seen by modules, once, whatever numbers or times the context holds, a nil context included, unless it holds more than 10,000 values or a value the SDK cannot copy.
 - A panic with nil fails an evaluation as any panic does, even with `GODEBUG` set to `panicnil=1`.
 - A schema validation whose condition fails, such as one reading a dependency cycle, fails the value closed with a `refineError`, where that condition only failed itself before.
-- A package evaluation's `evaluation_error` reaches the diagnostic handlers of the module that asked too.
-- An evaluation that fails while evaluating, such as when a module's `BucketKey` panics, no longer reaches `AfterEvaluation`, and keeps the call's default. A variation or a feature's variable whose flag failed so fails too, with the flag's error and reason `error` where it answered `disabled`, and one read reports one `evaluation_error`.
+- A package evaluation's `evaluation_error` is reported from the instance to every diagnostic handler, the module that asked's own included, which it used to skip.
+- An evaluation that fails while evaluating, such as when a module's `BucketKey` panics, no longer reaches `AfterEvaluation`, and keeps the call's default. A variation or a feature's variable whose flag failed so fails too, with the flag's error and reason `error` where it answered `disabled`, or a variable's `disabledValue`, and one read reports one `evaluation_error`.
 - A `BeforeEvaluation` that returns the zero `EvaluateOptions` fails the evaluation, naming the module, and a new evaluation an `AfterEvaluation` returns without a `Key` gets the evaluation's before anything sees it.
 - An `Evaluation` written as JSON gives its `error` as the error's message, and reads back.
 - A module whose name another module is setting up, on another goroutine or in its own `Setup`, is a duplicate at once, and its `Setup` never runs.
