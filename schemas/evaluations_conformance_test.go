@@ -59,7 +59,10 @@ func TestSchemasEvaluationsConformance(t *testing.T) {
 	for index, testCase := range fixture.Cases {
 		modules := raw.Cases[index].Modules
 		t.Run(testCase.Name, func(t *testing.T) {
-			for _, module := range modules {
+			for index, module := range modules {
+				if len(module) == 0 {
+					t.Fatalf("module %d names no phase", index)
+				}
 				for phase, parts := range module {
 					if phase != "afterEvaluation" {
 						t.Fatalf("unknown module phase %s", phase)
@@ -71,7 +74,10 @@ func TestSchemasEvaluationsConformance(t *testing.T) {
 					}
 				}
 			}
-			for _, module := range testCase.Modules {
+			for index, module := range testCase.Modules {
+				if module.AfterEvaluation == nil || module.AfterEvaluation.Type == "" || module.AfterEvaluation.Set == nil {
+					t.Fatalf("module %d gives no afterEvaluation type and set", index)
+				}
 				for field := range module.AfterEvaluation.Set {
 					if field != "reason" {
 						t.Fatalf("the runner cannot set %s", field)

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"reflect"
-	"sort"
 	"sync"
 	"testing"
 )
@@ -389,7 +388,7 @@ func observationsGetterCall(t *testing.T, f *Featurevisor, method string, args [
 				keys = append(keys, key.(string))
 			}
 		}
-		sort.Strings(keys)
+		// In the order the call gives them.
 		return context, keys
 	}
 	if child != nil {

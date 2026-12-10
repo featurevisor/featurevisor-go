@@ -1297,3 +1297,55 @@ func TestTheObserverFailureRecordHoldsNoRemovedModule(t *testing.T) {
 		t.Fatalf("expected a new datafile to clear the record, %d left", failures())
 	}
 }
+
+// Every public getter, on an instance and a child, is observed once as application.
+func TestEveryPublicGetterIsObservedOnceAsApplication(t *testing.T) {
+	recorder := &contractRecorder{}
+	f, _, _ := contractSetup(t, &FeaturevisorModule{Name: "audit", ObserveEvaluation: recorder.observe})
+	c := f.Spawn(Context{"userId": "user-2"})
+	defer c.Close()
+	var into map[string]interface{}
+	var list []string
+	calls := map[string]func(){
+		"EvaluateFlag":                      func() { f.EvaluateFlag("paid") },
+		"IsEnabled":                         func() { f.IsEnabled("paid") },
+		"EvaluateVariation":                 func() { f.EvaluateVariation("plain") },
+		"GetVariation":                      func() { f.GetVariation("plain") },
+		"EvaluateVariable":                  func() { f.EvaluateVariable("plain", "limit") },
+		"GetVariable":                       func() { f.GetVariable("plain", "limit") },
+		"GetVariableInteger":                func() { f.GetVariableInteger("plain", "limit") },
+		"GetVariableDouble":                 func() { f.GetVariableDouble("plain", "limit") },
+		"GetVariableString":                 func() { f.GetVariableString("plain", "limit") },
+		"GetVariableBoolean":                func() { f.GetVariableBoolean("plain", "limit") },
+		"GetVariableArray":                  func() { f.GetVariableArray("plain", "limit") },
+		"GetVariableObject":                 func() { f.GetVariableObject("plain", "limit") },
+		"GetVariableJSON":                   func() { f.GetVariableJSON("plain", "limit") },
+		"GetVariableObjectInto":             func() { _ = f.GetVariableObjectInto("plain", "limit", &into) },
+		"GetVariableArrayInto":              func() { _ = f.GetVariableArrayInto("plain", "limit", &list) },
+		"EvaluateGlobalVariable":            func() { f.EvaluateGlobalVariable("theme") },
+		"GetGlobalVariable":                 func() { f.GetGlobalVariable("theme") },
+		"GetGlobalVariableString":           func() { f.GetGlobalVariableString("theme") },
+		"GetGlobalVariableObjectInto":       func() { _ = f.GetGlobalVariableObjectInto("theme", &into) },
+		"GetGlobalVariableArrayInto":        func() { _ = f.GetGlobalVariableArrayInto("theme", &list) },
+		"child.IsEnabled":                   func() { c.IsEnabled("paid") },
+		"child.GetVariation":                func() { c.GetVariation("plain") },
+		"child.GetVariable":                 func() { c.GetVariable("plain", "limit") },
+		"child.GetVariableInteger":          func() { c.GetVariableInteger("plain", "limit") },
+		"child.GetVariableObjectInto":       func() { _ = c.GetVariableObjectInto("plain", "limit", &into) },
+		"child.GetGlobalVariable":           func() { c.GetGlobalVariable("theme") },
+		"child.GetGlobalVariableString":     func() { c.GetGlobalVariableString("theme") },
+		"child.GetGlobalVariableObjectInto": func() { _ = c.GetGlobalVariableObjectInto("theme", &into) },
+		"child.EvaluateFlag":                func() { c.EvaluateFlag("paid") },
+		"child.EvaluateVariable":            func() { c.EvaluateVariable("plain", "limit") },
+	}
+	for name, call := range calls {
+		recorder.mu.Lock()
+		recorder.seen = nil
+		recorder.mu.Unlock()
+		call()
+		seen := recorder.list()
+		if len(seen) != 1 || !strings.HasSuffix(seen[0], " application") {
+			t.Errorf("%s observed %q", name, seen)
+		}
+	}
+}
