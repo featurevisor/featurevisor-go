@@ -1904,3 +1904,47 @@ func TestAFailedVariationOrVariableGivesTheCallsDefaultWhateverFailed(t *testing
 		})
 	}
 }
+
+// A getter's own recovery returns the call's default, as JavaScript's getter
+// catch does. No datafile or module can make the evaluation panic past its own
+// recovery, so the test builds an instance with only its diagnostics, which
+// panics in the getter outside the evaluation.
+func TestGetterRecoveryReturnsTheCallsDefault(t *testing.T) {
+	real, _, _ := contractSetup(t)
+	broken := &Featurevisor{diagnostics: real.diagnostics}
+	child := &FeaturevisorChild{parent: broken}
+	variation := VariationValue("fallback")
+	options := OverrideOptions{
+		DefaultVariationValue:   &variation,
+		DefaultVariableValue:    "fallback-value",
+		DefaultVariableValueSet: true,
+	}
+
+	for name, getters := range map[string]struct {
+		variation func() *string
+		variable  func() VariableValue
+	}{
+		"instance": {
+			func() *string { return broken.GetVariation("plain", options) },
+			func() VariableValue { return broken.GetVariable("plain", "limit", options) },
+		},
+		"child": {
+			func() *string { return child.GetVariation("plain", options) },
+			func() VariableValue { return child.GetVariable("plain", "limit", options) },
+		},
+	} {
+		if got := getters.variation(); got == nil || *got != "fallback" {
+			t.Errorf("%s GetVariation = %v, want the default", name, got)
+		}
+		if got := getters.variable(); got != "fallback-value" {
+			t.Errorf("%s GetVariable = %v, want the default", name, got)
+		}
+	}
+
+	if got := broken.GetVariation("plain"); got != nil {
+		t.Errorf("GetVariation without a default = %v, want nil", *got)
+	}
+	if got := broken.GetVariable("plain", "limit"); got != nil {
+		t.Errorf("GetVariable without a default = %v, want nil", got)
+	}
+}

@@ -452,16 +452,7 @@ func (c *FeaturevisorChild) EvaluateVariation(featureKey string, args ...interfa
 }
 
 // GetVariation gets a feature variation
-func (c *FeaturevisorChild) GetVariation(featureKey string, args ...interface{}) *string {
-	defer func() {
-		if r := recover(); r != nil {
-			c.parent.diagnostics.Error("getVariation", logDetails{
-				"featureKey": featureKey,
-				"error":      r,
-			})
-		}
-	}()
-
+func (c *FeaturevisorChild) GetVariation(featureKey string, args ...interface{}) (result *string) {
 	// Default values
 	contextValue := Context{}
 	optionsValue := OverrideOptions{}
@@ -475,6 +466,16 @@ func (c *FeaturevisorChild) GetVariation(featureKey string, args ...interface{})
 			optionsValue = v
 		}
 	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			c.parent.diagnostics.Error("getVariation", logDetails{
+				"featureKey": featureKey,
+				"error":      r,
+			})
+			result = defaultVariationString(optionsValue.DefaultVariationValue)
+		}
+	}()
 
 	evaluation := c.evaluateVariation(featureKey, contextValue, optionsValue)
 
@@ -521,17 +522,7 @@ func (c *FeaturevisorChild) EvaluateVariable(featureKey string, variableKey stri
 }
 
 // GetVariable gets a feature variable
-func (c *FeaturevisorChild) GetVariable(featureKey string, variableKey string, args ...interface{}) VariableValue {
-	defer func() {
-		if r := recover(); r != nil {
-			c.parent.diagnostics.Error("getVariable failed", logDetails{
-				"featureKey":  featureKey,
-				"variableKey": variableKey,
-				"error":       r,
-			})
-		}
-	}()
-
+func (c *FeaturevisorChild) GetVariable(featureKey string, variableKey string, args ...interface{}) (result VariableValue) {
 	// Default values
 	contextValue := Context{}
 	optionsValue := OverrideOptions{}
@@ -545,6 +536,17 @@ func (c *FeaturevisorChild) GetVariable(featureKey string, variableKey string, a
 			optionsValue = v
 		}
 	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			c.parent.diagnostics.Error("getVariable failed", logDetails{
+				"featureKey":  featureKey,
+				"variableKey": variableKey,
+				"error":       r,
+			})
+			result = defaultVariableResult(optionsValue)
+		}
+	}()
 
 	evaluation := c.evaluateVariable(featureKey, VariableKey(variableKey), contextValue, optionsValue)
 

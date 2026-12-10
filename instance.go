@@ -1067,18 +1067,38 @@ func (i *Featurevisor) evaluateVariation(featureKey string, context Context, opt
 	})
 }
 
+// defaultVariationString is the call's default variation, which a getter
+// returns when its own recovery catches a panic.
+func defaultVariationString(value *VariationValue) *string {
+	if value == nil {
+		return nil
+	}
+	variation := string(*value)
+	return &variation
+}
+
+// defaultVariableResult is the call's default variable value, which a getter
+// returns when its own recovery catches a panic.
+func defaultVariableResult(options OverrideOptions) VariableValue {
+	if options.DefaultVariableValueSet || options.DefaultVariableValue != nil {
+		return options.DefaultVariableValue
+	}
+	return nil
+}
+
 // GetVariation gets a feature variation
-func (i *Featurevisor) GetVariation(featureKey string, args ...interface{}) *string {
+func (i *Featurevisor) GetVariation(featureKey string, args ...interface{}) (result *string) {
+	context, options := parseEvaluationArgs(args)
 	defer func() {
 		if r := recover(); r != nil {
 			i.diagnostics.Error("getVariation", logDetails{
 				"featureKey": featureKey,
 				"error":      r,
 			})
+			result = defaultVariationString(options.DefaultVariationValue)
 		}
 	}()
 
-	context, options := parseEvaluationArgs(args)
 	evaluation := i.evaluateVariation(featureKey, context, options)
 
 	if evaluation.VariationValue != nil {
@@ -1114,7 +1134,8 @@ func (i *Featurevisor) evaluateVariable(featureKey string, variableKey VariableK
 }
 
 // GetVariable gets a feature variable
-func (i *Featurevisor) GetVariable(featureKey string, variableKey string, args ...interface{}) VariableValue {
+func (i *Featurevisor) GetVariable(featureKey string, variableKey string, args ...interface{}) (result VariableValue) {
+	context, options := parseEvaluationArgs(args)
 	defer func() {
 		if r := recover(); r != nil {
 			i.diagnostics.Error("getVariable failed", logDetails{
@@ -1122,10 +1143,10 @@ func (i *Featurevisor) GetVariable(featureKey string, variableKey string, args .
 				"variableKey": variableKey,
 				"error":       r,
 			})
+			result = defaultVariableResult(options)
 		}
 	}()
 
-	context, options := parseEvaluationArgs(args)
 	evaluation := i.evaluateVariable(featureKey, VariableKey(variableKey), context, options)
 	return normalizedGetterValue(evaluation, i.diagnostics)
 }
