@@ -126,12 +126,15 @@ func (i *Featurevisor) matchPackageConditions(
 }
 
 // packageEvaluation is one package evaluation, Evaluate's or Read's: the
+// request's type and key, which name it whatever a module's options say, the
 // options after every BeforeEvaluation, whose dependencies its conditions read
 // with, its one session, and in Evaluate, which answers, the first failure,
 // which fails every condition after it and the answer.
 type packageEvaluation struct {
 	instance *Featurevisor
 	module   *FeaturevisorModule
+	kind     EvaluationType
+	key      string
 	options  EvaluateOptions
 	answers  bool
 	failure  error
@@ -151,6 +154,8 @@ func (i *Featurevisor) beginPackageEvaluation(request PackageEvaluationRequest, 
 	p := &packageEvaluation{
 		instance: i,
 		module:   module,
+		kind:     kind,
+		key:      request.Key,
 		answers:  answers,
 		options: EvaluateOptions{
 			evaluateParams:       evaluateParams{Type: kind, Key: request.Key},
@@ -180,9 +185,9 @@ func (p *packageEvaluation) scope() PackageEvaluationScope {
 // report reports one evaluation_error naming the package's entry, to every
 // diagnostic subscriber, the calling module's own included.
 func (p *packageEvaluation) report(message string, failure interface{}) {
-	details := logDetails{"type": string(p.options.Type)}
-	if p.options.Key != "" {
-		details["key"] = p.options.Key
+	details := logDetails{"type": string(p.kind)}
+	if p.key != "" {
+		details["key"] = p.key
 	}
 	p.instance.reportDiagnostic(FeaturevisorDiagnostic{
 		Level:         LogLevelError,
@@ -214,7 +219,7 @@ func (p *packageEvaluation) match(conditions interface{}, readers map[string]Con
 		}
 	}()
 	current := p.options.evaluateDependencies
-	return p.instance.packageConditionsAreMatched(conditions, &current, readers, string(p.options.Type), p.options.Key)
+	return p.instance.packageConditionsAreMatched(conditions, &current, readers, string(p.kind), p.key)
 }
 
 // readPackage reads a package's own entry for FeaturevisorModuleApi.Read: the
@@ -237,11 +242,11 @@ func (i *Featurevisor) evaluatePackage(request PackageEvaluationRequest, callbac
 	}
 	if p.failure == nil {
 		// A new evaluation, built whole, rather than the callback's answer with fields added.
-		evaluation = Evaluation{Type: p.options.Type, Key: p.options.Key, Reason: answer.Reason, Details: answer.Details}
+		evaluation = Evaluation{Type: p.kind, Key: p.key, Reason: answer.Reason, Details: answer.Details}
 		p.after(&evaluation)
 	}
 	if p.failure != nil {
-		evaluation = Evaluation{Type: p.options.Type, Key: p.options.Key, Reason: EvaluationReasonError, Error: p.failure}
+		evaluation = Evaluation{Type: p.kind, Key: p.key, Reason: EvaluationReasonError, Error: p.failure}
 		p.report("Package evaluation failed", p.failure)
 	}
 	// A package's own read is the application's, with the context the modules left.
@@ -268,9 +273,9 @@ func (p *packageEvaluation) answer(callback func(scope PackageEvaluationScope) (
 	if err != nil {
 		p.failure = err
 	} else if answer.Reason == "" {
-		p.failure = fmt.Errorf("the callback of Evaluate for %s %q answered no reason: answer a reason with its details, or use Read for a result that is not an answer", p.options.Type, p.options.Key)
+		p.failure = fmt.Errorf("the callback of Evaluate for %s %q answered no reason: answer a reason with its details, or use Read for a result that is not an answer", p.kind, p.key)
 	} else if answer.Reason == EvaluationReasonError {
-		p.failure = fmt.Errorf("the callback of Evaluate for %s %q answered error: return the error instead", p.options.Type, p.options.Key)
+		p.failure = fmt.Errorf("the callback of Evaluate for %s %q answered error: return the error instead", p.kind, p.key)
 	}
 	return answer
 }

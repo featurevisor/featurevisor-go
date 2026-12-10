@@ -605,14 +605,18 @@ func TestEvaluateAnswersThroughEveryPhase(t *testing.T) {
 }
 
 // A module that builds options of its own, rather than changing those it got,
-// cannot take the instance's own state from an evaluation.
+// cannot take the instance's own state from an evaluation, nor the name the
+// request gave it.
 func TestEvaluateKeepsTheInstancesStateWhenAModuleBuildsItsOwnOptions(t *testing.T) {
 	recorder := &contractRecorder{}
 	_, api, _ := contractSetup(t,
 		&FeaturevisorModule{Name: "fresh", BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
 			fresh := EvaluateOptions{}
-			fresh.Type, fresh.Key, fresh.FeatureKey = options.Type, options.Key, options.FeatureKey
+			fresh.FeatureKey = options.FeatureKey
 			fresh.Context = options.Context
+			if options.FeatureKey != "" {
+				fresh.Type = options.Type
+			}
 			return fresh
 		}},
 		&FeaturevisorModule{Name: "audit", ObserveEvaluation: recorder.observe},
@@ -622,10 +626,47 @@ func TestEvaluateKeepsTheInstancesStateWhenAModuleBuildsItsOwnOptions(t *testing
 		return PackageAnswer{Reason: "answered", Details: scope.MatchConditions([]interface{}{map[string]interface{}{"feature": "paid"}}, nil)}, nil
 	})
 
-	if evaluation.Reason != "answered" || evaluation.Details != true {
-		t.Fatalf("expected an answer, got %+v", evaluation)
+	if evaluation.Type != "test" || evaluation.Key != "first" || evaluation.Reason != "answered" || evaluation.Details != true {
+		t.Fatalf("expected an answer named by the request, got %+v", evaluation)
 	}
 	expectList(t, "observed", recorder.list(), "flag paid rule dependency", "test first answered application")
+}
+
+// A package's evaluation is named by its request, as JavaScript names it, so a
+// module that changes Key or Type in BeforeEvaluation renames nothing: not the
+// evaluation, its diagnostic or what its conditions' dependencies see.
+func TestAPackageEvaluationIsNamedByItsRequest(t *testing.T) {
+	recorder := &contractRecorder{}
+	requesters := []string{}
+	var mu sync.Mutex
+	_, api, _ := contractSetup(t,
+		&FeaturevisorModule{Name: "rename", BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
+			if options.DependencyOf != nil {
+				mu.Lock()
+				requesters = append(requesters, string(options.DependencyOf.Type)+" "+options.DependencyOf.Key)
+				mu.Unlock()
+			}
+			if options.Type == "test" {
+				options.Type, options.Key = "renamed", "other"
+			}
+			return options
+		}},
+		&FeaturevisorModule{Name: "audit", ObserveEvaluation: recorder.observe},
+	)
+
+	answered := api.Evaluate(PackageEvaluationRequest{Type: "test", Key: "first"}, func(scope PackageEvaluationScope) (PackageAnswer, error) {
+		return PackageAnswer{Reason: "answered", Details: scope.MatchConditions([]interface{}{map[string]interface{}{"feature": "paid"}}, nil)}, nil
+	})
+	failed := api.Evaluate(PackageEvaluationRequest{Type: "test", Key: "first"}, func(PackageEvaluationScope) (PackageAnswer, error) {
+		return PackageAnswer{}, nil
+	})
+
+	if answered.Type != "test" || answered.Key != "first" || failed.Type != "test" || failed.Key != "first" ||
+		!strings.Contains(failed.Error.Error(), `test "first"`) {
+		t.Fatalf("expected both named by the request, got %+v and %+v", answered, failed)
+	}
+	expectList(t, "observed", recorder.list(), "flag paid rule dependency", "test first answered application", "test first error application")
+	expectList(t, "requesters", requesters, "test first")
 }
 
 func TestEvaluateFailsOnceAFailedDependencyFailedItEvenWhenTheCallbackGoesOn(t *testing.T) {
