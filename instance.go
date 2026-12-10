@@ -1273,10 +1273,12 @@ func (i *Featurevisor) GetFeatureEvaluations(context Context, featureKeys []stri
 	// Its reads are its own, which observers see as bulk.
 	options.bulk = true
 
+	// The datafile, read once for the whole call.
+	provider := i.dataProvider()
 	keys := featureKeys
 	if len(keys) == 0 {
 		// Get all feature keys
-		allKeys := i.dataProvider().GetFeatureKeys()
+		allKeys := provider.GetFeatureKeys()
 		keys = make([]string, len(allKeys))
 		for j, key := range allKeys {
 			keys[j] = string(key)
@@ -1290,7 +1292,7 @@ func (i *Featurevisor) GetFeatureEvaluations(context Context, featureKeys []stri
 		}
 
 		// variation
-		if i.dataProvider().HasVariations(FeatureKey(featureKey)) {
+		if provider.HasVariations(FeatureKey(featureKey)) {
 			variation := i.GetVariation(featureKey, context, options)
 			if variation != nil {
 				evaluatedFeature.Variation = variation
@@ -1298,7 +1300,7 @@ func (i *Featurevisor) GetFeatureEvaluations(context Context, featureKeys []stri
 		}
 
 		// variables
-		variableKeys := i.dataProvider().GetVariableKeys(FeatureKey(featureKey))
+		variableKeys := provider.GetVariableKeys(FeatureKey(featureKey))
 		if len(variableKeys) > 0 {
 			evaluatedFeature.Variables = make(map[VariableKey]VariableValue)
 			for _, variableKey := range variableKeys {

@@ -698,10 +698,12 @@ func (c *FeaturevisorChild) GetFeatureEvaluations(context Context, featureKeys [
 	// Its reads are its own, which observers see as bulk.
 	options.bulk = true
 
+	// The parent's datafile, read once through its lock, which SetDatafile replaces under it.
+	provider := c.parent.dataProvider()
 	keys := featureKeys
 	if len(keys) == 0 {
 		// Get all feature keys from parent
-		allKeys := c.parent.instanceEvaluationDataProvider.GetFeatureKeys()
+		allKeys := provider.GetFeatureKeys()
 		keys = make([]string, len(allKeys))
 		for j, key := range allKeys {
 			keys[j] = string(key)
@@ -715,7 +717,7 @@ func (c *FeaturevisorChild) GetFeatureEvaluations(context Context, featureKeys [
 		}
 
 		// variation
-		if c.parent.instanceEvaluationDataProvider.HasVariations(FeatureKey(featureKey)) {
+		if provider.HasVariations(FeatureKey(featureKey)) {
 			variation := c.GetVariation(featureKey, context, options)
 			if variation != nil {
 				evaluatedFeature.Variation = variation
@@ -723,7 +725,7 @@ func (c *FeaturevisorChild) GetFeatureEvaluations(context Context, featureKeys [
 		}
 
 		// variables
-		variableKeys := c.parent.instanceEvaluationDataProvider.GetVariableKeys(FeatureKey(featureKey))
+		variableKeys := provider.GetVariableKeys(FeatureKey(featureKey))
 		if len(variableKeys) > 0 {
 			evaluatedFeature.Variables = make(map[VariableKey]VariableValue)
 			for _, variableKey := range variableKeys {

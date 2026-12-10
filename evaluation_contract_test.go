@@ -879,45 +879,90 @@ func TestAnUnclosedInstanceIsCollectedWhileItsModuleLivesOn(t *testing.T) {
 	t.Fatal("the instance was kept alive")
 }
 
-// Observers, AfterEvaluation and getters from many goroutines while modules come
-// and go, for the race detector.
-func TestObserversAreSafeWhileModulesChange(t *testing.T) {
-	var observed atomic.Int64
-	f, api, _ := contractSetup(t, &FeaturevisorModule{Name: "audit", ObserveEvaluation: func(Evaluation, ObserveEvaluationOptions) { observed.Add(1) }})
+// Getters, bulk reads, children, package evaluations, modules that come and go
+// with panicking observers and diagnostic subscriptions, datafile and context
+// changes, all at once, for the race detector. Every application read is
+// observed once, and no goroutine is left behind.
+func TestEverythingAtOnceObservesEveryApplicationReadOnce(t *testing.T) {
+	var observedApplication, applicationCalls atomic.Int64
+	f, api, _ := contractSetup(t, &FeaturevisorModule{
+		Name: "counter",
+		ObserveEvaluation: func(evaluation Evaluation, options ObserveEvaluationOptions) {
+			if options.Source == EvaluationSourceApplication && evaluation.Type == EvaluationTypeFlag && evaluation.Key == "both" {
+				observedApplication.Add(1)
+			}
+		},
+	})
+	goroutines := runtime.NumGoroutine()
 	stop := make(chan struct{})
 	var group sync.WaitGroup
-	group.Add(1)
-	go func() {
-		defer group.Done()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
+	run := func(work func(round int)) {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for round := 0; ; round++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				work(round)
 			}
-			remove := f.AddModule(&FeaturevisorModule{Name: "passing", ObserveEvaluation: func(Evaluation, ObserveEvaluationOptions) {}})
+		}()
+	}
+	for worker := 0; worker < 4; worker++ {
+		run(func(round int) {
+			f.IsEnabled("both", Context{"n": round})
+			applicationCalls.Add(1)
+		})
+	}
+	run(func(int) { f.GetFeatureEvaluations(Context{}, nil, OverrideOptions{}) })
+	run(func(int) { f.GetVariableEvaluations(Context{}, nil, OverrideOptions{}) })
+	run(func(round int) {
+		child := f.Spawn(Context{"userId": "user-" + strings.Repeat("x", round%3)})
+		child.IsEnabled("checkout")
+		child.GetFeatureEvaluations(Context{}, []string{"paid", "plain"}, OverrideOptions{})
+		child.GetFeatureEvaluations(Context{}, nil, OverrideOptions{})
+		child.Close()
+	})
+	run(func(int) {
+		api.Evaluate(PackageEvaluationRequest{Type: "test", Key: "first"}, func(scope PackageEvaluationScope) (PackageAnswer, error) {
+			return PackageAnswer{Reason: "answered", Details: scope.MatchConditions([]interface{}{map[string]interface{}{"feature": "checkout"}}, nil)}, nil
+		})
+	})
+	run(func(round int) {
+		remove := f.AddModule(&FeaturevisorModule{
+			Name:              "churn-" + strings.Repeat("x", round%3),
+			BeforeEvaluation:  func(options EvaluateOptions) EvaluateOptions { return options },
+			AfterEvaluation:   func(evaluation Evaluation, _ EvaluateOptions) Evaluation { return evaluation },
+			ObserveEvaluation: func(Evaluation, ObserveEvaluationOptions) { panic("observer failed") },
+			Setup: func(api FeaturevisorModuleApi) {
+				api.OnDiagnostic(func(FeaturevisorDiagnostic) {})
+			},
+		})
+		if remove != nil {
 			remove()
 		}
-	}()
-	var readers sync.WaitGroup
-	for worker := 0; worker < 4; worker++ {
-		readers.Add(1)
-		go func(worker int) {
-			defer readers.Done()
-			for read := 0; read < 200; read++ {
-				f.IsEnabled("checkout")
-				f.GetFeatureEvaluations(Context{}, []string{"paid", "plain"}, OverrideOptions{})
-				api.Evaluate(PackageEvaluationRequest{Type: "test", Key: "first"}, func(scope PackageEvaluationScope) (PackageAnswer, error) {
-					return PackageAnswer{Reason: "answered", Details: scope.MatchConditions([]interface{}{map[string]interface{}{"feature": "paid"}}, nil)}, nil
-				})
-			}
-		}(worker)
-	}
-	readers.Wait()
+	})
+	run(func(round int) {
+		f.SetDatafile(contractDatafile("r"+strings.Repeat("x", round%5)), true)
+		time.Sleep(time.Millisecond)
+	})
+	run(func(round int) {
+		f.SetContext(Context{"userId": "user-1", "round": round})
+		time.Sleep(100 * time.Microsecond)
+	})
+	time.Sleep(time.Second)
 	close(stop)
 	group.Wait()
-	if observed.Load() == 0 {
-		t.Fatal("nothing was observed")
+
+	if observed, made := observedApplication.Load(), applicationCalls.Load(); observed != made || made == 0 {
+		t.Fatalf("observed %d application reads of both, made %d", observed, made)
+	}
+	runtime.GC()
+	time.Sleep(50 * time.Millisecond)
+	if after := runtime.NumGoroutine(); after > goroutines+2 {
+		t.Fatalf("goroutines grew from %d to %d", goroutines, after)
 	}
 }
 
