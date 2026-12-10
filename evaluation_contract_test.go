@@ -1583,6 +1583,63 @@ func TestADependencyIsObservedOnceForEachEvaluationThatReadsIt(t *testing.T) {
 	)
 }
 
+// Observing reads the observers when it begins, so a module a diagnostic handler
+// adds while an evaluation is in progress, even after its AfterEvaluation
+// failed, observes that evaluation.
+func TestAModuleAddedByADiagnosticHandlerObservesTheEvaluationInProgress(t *testing.T) {
+	recorder := &contractRecorder{}
+	var f *Featurevisor
+	added := false
+	level := LogLevelError
+	f = CreateFeaturevisor(FeaturevisorOptions{
+		Datafile: contractDatafile("1"),
+		Context:  Context{"userId": "user-1"},
+		LogLevel: &level,
+		OnDiagnostic: func(diagnostic FeaturevisorDiagnostic) {
+			if diagnostic.Code == "evaluation_error" && !added {
+				added = true
+				f.AddModule(&FeaturevisorModule{Name: "late", ObserveEvaluation: recorder.observe})
+			}
+		},
+	})
+	defer f.Close()
+	f.AddModule(&FeaturevisorModule{Name: "broken", AfterEvaluation: func(Evaluation, EvaluateOptions) Evaluation { panic("after failed") }})
+
+	f.IsEnabled("paid")
+
+	expectList(t, "observed", recorder.list(), "flag paid error application")
+}
+
+// A failure of a package's Read, a condition's or a module's, and of the module
+// API's MatchConditions, reaches every diagnostic subscriber, the calling
+// module's own included, as Evaluate's does.
+func TestReadFailuresReachTheCallingModuleToo(t *testing.T) {
+	var api FeaturevisorModuleApi
+	codes := []string{}
+	contractSetup(t,
+		&FeaturevisorModule{Name: "broken", BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
+			if options.Type == "test" && options.Key == "broken" {
+				panic("before failed")
+			}
+			return options
+		}},
+		&FeaturevisorModule{Name: "package", Setup: func(moduleApi FeaturevisorModuleApi) {
+			api = moduleApi
+			moduleApi.OnDiagnostic(func(diagnostic FeaturevisorDiagnostic) {
+				codes = append(codes, diagnostic.Code)
+			}, FeaturevisorModuleDiagnosticOptions{LogLevel: LogLevelError})
+		}},
+	)
+
+	api.Read(PackageEvaluationRequest{Type: "test", Key: "first"}, func(scope PackageEvaluationScope) {
+		scope.MatchConditions([]interface{}{map[string]interface{}{"feature": "loop"}}, nil)
+	})
+	api.Read(PackageEvaluationRequest{Type: "test", Key: "broken"}, func(PackageEvaluationScope) {})
+	api.MatchConditions([]interface{}{map[string]interface{}{"feature": "loop"}}, nil)
+
+	expectList(t, "the package's own diagnostics", codes, "evaluation_error", "evaluation_error", "evaluation_error")
+}
+
 // Modules of one name added from many goroutines at once: one is added, and
 // every other is a duplicate whose Setup never runs, since the name is held
 // while the first sets up. A Setup that adds its own name is a duplicate too.
@@ -1653,5 +1710,107 @@ func TestAnEvaluationWritesItsErrorAsItsMessage(t *testing.T) {
 	variable, _ := json.Marshal(f.EvaluateVariable("plain", "limit"))
 	if !strings.Contains(string(variable), `"variableSchema":{`) || strings.Contains(string(variable), `"error"`) {
 		t.Fatalf("expected a feature's fields at the top level and no error, got %s", variable)
+	}
+}
+
+// A composition that cannot be read, such as one composing a reserved key, is a
+// dependency failure: the variable composing it fails with one evaluation_error
+// and the inner one is not observed. A module's own panic in a nested
+// evaluation is not: that evaluation is observed as a failed dependency, and
+// the variable composing it reads no value, as in JavaScript.
+func TestANestedCompositionThatCannotBeReadFailsTheCallOnce(t *testing.T) {
+	recorder := &contractRecorder{}
+	level := LogLevelError
+	failures := 0
+	f := CreateFeaturevisor(FeaturevisorOptions{
+		Datafile: `{"schemaVersion": "4", "revision": "1", "segments": {}, "features": {}, "variables": {
+			"theme": {"type": "string", "defaultValue": "light"},
+			"reserved": {"type": "object", "compose": [{"key": "__proto__", "variable": "theme"}]},
+			"outer": {"type": "object", "compose": [{"key": "nested", "variable": "reserved"}]},
+			"guarded": {"type": "object", "compose": [{"key": "theme", "variable": "theme"}]},
+			"around": {"type": "object", "compose": [{"key": "nested", "variable": "guarded"}]}
+		}}`,
+		LogLevel: &level,
+		OnDiagnostic: func(diagnostic FeaturevisorDiagnostic) {
+			if diagnostic.Code == "evaluation_error" {
+				failures++
+			}
+		},
+	})
+	defer f.Close()
+	f.AddModule(&FeaturevisorModule{Name: "guard", BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
+		if options.VariableKey != nil && *options.VariableKey == "guarded" {
+			panic("guard failed")
+		}
+		return options
+	}})
+	f.AddModule(&FeaturevisorModule{Name: "audit", ObserveEvaluation: recorder.observe})
+
+	outer := f.EvaluateGlobalVariable("outer")
+	if outer.Reason != EvaluationReasonError || failures != 1 {
+		t.Fatalf("expected the outer variable to fail once, got %+v and %d", outer, failures)
+	}
+	around := f.GetGlobalVariable("around")
+	if !reflect.DeepEqual(around, map[string]interface{}{"nested": nil}) || failures != 2 {
+		t.Fatalf("expected the nested member without a value and one more evaluation_error, got %v and %d", around, failures)
+	}
+	expectList(t, "observed", recorder.list(),
+		"variable outer error application",
+		"variable guarded error dependency",
+		"variable around variable_composed application",
+	)
+}
+
+// A diagnostic handler that panics while an observer's failure is reported, an
+// instance's, a module's or an error event listener's, neither escapes the
+// getter nor stops the observers after the one that failed.
+func TestAHandlerThatPanicsWhileAnObserverFailureIsReportedStopsNothing(t *testing.T) {
+	recorder := &contractRecorder{}
+	level := LogLevelError
+	f := CreateFeaturevisor(FeaturevisorOptions{
+		Datafile:     contractDatafile("1"),
+		Context:      Context{"userId": "user-1"},
+		LogLevel:     &level,
+		OnDiagnostic: func(FeaturevisorDiagnostic) { panic("handler failed") },
+	})
+	defer f.Close()
+	f.On(EventNameError, func(EventDetails) { panic("listener failed") })
+	f.AddModule(&FeaturevisorModule{Name: "broken", ObserveEvaluation: func(Evaluation, ObserveEvaluationOptions) { panic("observer failed") }, Setup: func(api FeaturevisorModuleApi) {
+		api.OnDiagnostic(func(FeaturevisorDiagnostic) { panic(nil) }, FeaturevisorModuleDiagnosticOptions{LogLevel: LogLevelError})
+	}})
+	f.AddModule(&FeaturevisorModule{Name: "audit", ObserveEvaluation: recorder.observe})
+
+	if !f.IsEnabled("paid") {
+		t.Fatal("paid is enabled")
+	}
+
+	expectList(t, "observed", recorder.list(), "flag paid rule application")
+}
+
+// contractPlan is an application's own named type, as an enum often is.
+type contractPlan string
+
+// The memo holds for every collection and common value type conditions read
+// from a context, typed lists and maps, named types, a UUID's array and a
+// struct of exported fields, so a dependency read twice is observed once.
+func TestADependencyReadTwiceIsObservedOnceWhateverCollectionTheContextHolds(t *testing.T) {
+	values := map[string]interface{}{
+		"strings":   []string{"nl", "de"},
+		"numbers":   []int{1, 2, 3},
+		"labels":    map[string]string{"tier": "gold"},
+		"nested":    map[string][]float64{"scores": {0.5, math.NaN()}},
+		"named":     contractPlan("pro"),
+		"uuid":      [16]byte{1, 2, 3, 4},
+		"structure": struct{ Plan string }{Plan: "pro"},
+	}
+	for name, value := range values {
+		t.Run(name, func(t *testing.T) {
+			recorder := &contractRecorder{}
+			f, _, _ := contractSetup(t, &FeaturevisorModule{Name: "audit", ObserveEvaluation: recorder.observe})
+
+			f.IsEnabled("twice", Context{"value": value})
+
+			expectList(t, "observed", recorder.list(), "flag paid rule dependency", "flag twice rule application")
+		})
 	}
 }
