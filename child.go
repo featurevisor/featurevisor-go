@@ -241,7 +241,7 @@ func (c *FeaturevisorChild) getEvaluationDependencies(context Context, options O
 		}
 		nextContext := c.GetContext(nil)
 		c.stateMu.RLock()
-		mergeChangedStoredContext(current.Context, current.storedContextSnapshot, nextContext, context)
+		current.Context = mergeChangedStoredContext(current.Context, current.storedContextSnapshot, nextContext, context)
 		current.storedContextSnapshot = copyContext(nextContext)
 		if options.stickyFeatures == nil {
 			current.stickyFeatures = c.stickyFeatures

@@ -96,7 +96,9 @@ type PackageEvaluationRequest struct {
 // from the goroutine running its callback. Separate package evaluations are safe
 // from many goroutines.
 type PackageEvaluationScope struct {
-	// Context is the context after every module's BeforeEvaluation, as a getter's conditions see it.
+	// Context is the context after every module's BeforeEvaluation, as a getter's
+	// conditions see it. It is shared with the evaluation and never changed by the
+	// SDK, so read it and never change it.
 	Context    Context
 	evaluation *packageEvaluation
 }
@@ -153,7 +155,10 @@ const (
 type ObserveEvaluationOptions struct {
 	// Source says where the evaluation came from.
 	Source EvaluationSource
-	// Context is the context after every module's BeforeEvaluation. Read it, never change it.
+	// Context is the context after every module's BeforeEvaluation. It is the
+	// evaluation's own map, shared and never changed by the SDK once observed, so
+	// an observer may keep it, and read it from any goroutine, but must never
+	// change it.
 	Context Context
 }
 

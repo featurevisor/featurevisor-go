@@ -15,8 +15,8 @@ import (
 
 // contractDatafile is the evaluation contract's datafile: flags, a variation, a
 // feature's and a global variable, dependencies through a feature and a
-// variable leaf, a feature read twice by two rules, a cycle, and a section a
-// package reads.
+// variable leaf, a feature read twice by two rules, one reading two
+// dependencies, a cycle, and a section a package reads.
 func contractDatafile(revision string) string {
 	return `{
 		"schemaVersion": "4",
@@ -32,6 +32,7 @@ func contractDatafile(revision string) string {
 			"twice": {"hash": "f6", "bucketBy": "userId", "traffic": [
 				{"key": "dutch", "conditions": [{"feature": "paid"}, {"attribute": "country", "operator": "equals", "value": "nl"}], "percentage": 100000},
 				{"key": "paying", "conditions": [{"feature": "paid"}], "percentage": 100000}]},
+			"both": {"hash": "f7", "bucketBy": "userId", "traffic": [{"key": "two", "conditions": [{"feature": "paid"}, {"feature": "checkout"}], "percentage": 100000}]},
 			"loop": {"hash": "f5", "bucketBy": "userId", "traffic": [{"key": "self", "conditions": [{"feature": "loop"}], "percentage": 100000}]}
 		},
 		"variables": {"theme": {"type": "string", "defaultValue": "light"}},
@@ -938,4 +939,77 @@ func TestAFailedPackageEvaluationIsReportedToTheCallingModuleToo(t *testing.T) {
 	})
 
 	expectList(t, "the package's own diagnostics", codes, "evaluation_error")
+}
+
+// The context an observer gets is never changed after it returns: a session
+// that sees the instance's context change merges the change into a copy.
+func TestAnObservedContextNeverChangesAfterTheObserverReturns(t *testing.T) {
+	var kept Context
+	var f *Featurevisor
+	f, _, _ = contractSetup(t, &FeaturevisorModule{
+		Name: "tracker",
+		ObserveEvaluation: func(evaluation Evaluation, options ObserveEvaluationOptions) {
+			if evaluation.Key == "paid" && options.Source == EvaluationSourceDependency && kept == nil {
+				kept = options.Context
+				// The instance's context changes before the next dependency is read.
+				f.SetContext(Context{"plan": "pro"})
+			}
+		},
+	})
+
+	f.IsEnabled("both")
+
+	if _, changed := kept["plan"]; changed || kept["userId"] != "user-1" {
+		t.Fatalf("the context an observer kept changed after it returned: %v", kept)
+	}
+}
+
+// A tracker that hands a kept context to another goroutine reads a map nothing
+// writes any more, for the race detector: Go cannot recover from a concurrent
+// map write.
+func TestAKeptContextIsSafeToReadFromAnotherGoroutine(t *testing.T) {
+	var f *Featurevisor
+	var readers sync.WaitGroup
+	var once sync.Once
+	f, _, _ = contractSetup(t, &FeaturevisorModule{
+		Name: "tracker",
+		ObserveEvaluation: func(evaluation Evaluation, options ObserveEvaluationOptions) {
+			if evaluation.Key != "paid" || options.Source != EvaluationSourceDependency {
+				return
+			}
+			once.Do(func() {
+				context := options.Context
+				started := make(chan struct{})
+				readers.Add(1)
+				go func() {
+					defer readers.Done()
+					close(started)
+					for read := 0; read < 100000; read++ {
+						_ = context["plan"]
+					}
+				}()
+				<-started
+				f.SetContext(Context{"plan": "pro"})
+			})
+		},
+	})
+
+	f.IsEnabled("both")
+	readers.Wait()
+}
+
+// A package's scope keeps its context while the dependencies its conditions read
+// see the instance's context change.
+func TestAScopesContextNeverChangesDuringItsCallback(t *testing.T) {
+	f, api, _ := contractSetup(t)
+	var during, after interface{}
+	api.Evaluate(PackageEvaluationRequest{Type: "test", Key: "first"}, func(scope PackageEvaluationScope) (PackageAnswer, error) {
+		f.SetContext(Context{"plan": "pro"})
+		matched := scope.MatchConditions([]interface{}{map[string]interface{}{"feature": "checkout"}}, nil)
+		during, after = scope.Context["plan"], scope.Context["userId"]
+		return PackageAnswer{Reason: "answered", Details: matched}, nil
+	})
+	if during != nil || after != "user-1" {
+		t.Fatalf("the scope's context changed during its callback: plan %v, userId %v", during, after)
+	}
 }

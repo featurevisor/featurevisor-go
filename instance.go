@@ -891,7 +891,7 @@ func (i *Featurevisor) getEvaluationDependencies(context Context, options Overri
 		defer i.stateMu.RUnlock()
 		version = i.stateGeneration.Load()
 		newStored := copyContext(i.context)
-		mergeChangedStoredContext(current.Context, current.storedContextSnapshot, newStored, context)
+		current.Context = mergeChangedStoredContext(current.Context, current.storedContextSnapshot, newStored, context)
 		current.storedContextSnapshot = newStored
 		if options.stickyFeatures == nil {
 			current.stickyFeatures = i.stickyFeatures

@@ -624,7 +624,23 @@ func cloneMemoValue(value reflect.Value, depth int) (reflect.Value, bool) {
 	}
 }
 
-func mergeChangedStoredContext(effective Context, previous Context, current Context, callContext Context) {
+// mergeChangedStoredContext gives the effective context with what changed in the
+// instance's stored context since the previous snapshot, keeping what the call
+// and modules set. It never changes the map it is given, which an observer or a
+// package's scope may hold, and copies it only when something changed.
+func mergeChangedStoredContext(effective Context, previous Context, current Context, callContext Context) Context {
+	merged := effective
+	copied := false
+	write := func(key string, value interface{}, remove bool) {
+		if !copied {
+			merged, copied = copyContext(effective), true
+		}
+		if remove {
+			delete(merged, key)
+		} else {
+			merged[key] = value
+		}
+	}
 	for key, oldValue := range previous {
 		if _, overridden := callContext[key]; overridden {
 			continue
@@ -634,11 +650,7 @@ func mergeChangedStoredContext(effective Context, previous Context, current Cont
 			continue
 		}
 		if reflect.DeepEqual(effective[key], oldValue) {
-			if exists {
-				effective[key] = newValue
-			} else {
-				delete(effective, key)
-			}
+			write(key, newValue, !exists)
 		}
 	}
 	for key, newValue := range current {
@@ -647,10 +659,11 @@ func mergeChangedStoredContext(effective Context, previous Context, current Cont
 		}
 		if _, overridden := callContext[key]; !overridden {
 			if _, present := effective[key]; !present {
-				effective[key] = newValue
+				write(key, newValue, false)
 			}
 		}
 	}
+	return merged
 }
 
 func copyContext(context Context) Context {
