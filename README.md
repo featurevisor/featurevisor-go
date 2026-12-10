@@ -1188,7 +1188,7 @@ Changes in 4.3.0 that an application may notice:
 - A dependency read twice in one evaluation is evaluated, and so seen by modules, once, whatever numbers or times the context holds, a nil context included, unless it holds more than 10,000 values or a value the SDK cannot copy.
 - A panic with nil fails an evaluation as any panic does, even with `GODEBUG` set to `panicnil=1`.
 - A schema validation whose condition fails, such as one reading a dependency cycle, fails the value closed with a `refineError`, where that condition only failed itself before.
-- A package evaluation's `evaluation_error` is reported from the instance to every diagnostic handler, the module that asked's own included, which it used to skip.
+- A package evaluation's `evaluation_error` is reported from the instance to every diagnostic handler, the module that asked's own included, which it used to skip. Its `Module` is now empty rather than the calling module's name, as it is in the JavaScript SDK.
 - An evaluation that fails while evaluating, such as when a module's `BucketKey` panics, no longer reaches `AfterEvaluation`, and keeps the call's default. A variation or a feature's variable whose flag failed so fails too, with the flag's error and reason `error` where it answered `disabled`, or a variable's `disabledValue`, and one read reports one `evaluation_error`.
 - A `BeforeEvaluation` that returns the zero `EvaluateOptions` fails the evaluation, naming the module, and a new evaluation an `AfterEvaluation` returns without a `Key` gets the evaluation's before anything sees it.
 - An `Evaluation` written as JSON gives its `error` as the error's message, and reads back.

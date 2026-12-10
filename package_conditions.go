@@ -120,7 +120,6 @@ func (i *Featurevisor) matchPackageConditions(
 				Message:       "matchConditions failed",
 				OriginalError: fmt.Errorf("%v", recovered),
 				Details:       details,
-				Module:        getModuleName(module),
 			}, nil)
 			matched = false
 		}
@@ -212,10 +211,9 @@ func (p *packageEvaluation) reportModule(message string, failure interface{}, fa
 		Message:       message,
 		OriginalError: failure,
 		Details:       details,
-		Module:        getModuleName(p.module),
 	}
 	if failed != nil {
-		diagnostic.Module, diagnostic.ModuleName = "", failed.Name
+		diagnostic.ModuleName = failed.Name
 	}
 	p.instance.reportDiagnostic(diagnostic, nil)
 }

@@ -1013,10 +1013,12 @@ func TestEverythingAtOnceObservesEveryApplicationReadOnce(t *testing.T) {
 func TestAFailedPackageEvaluationIsReportedToTheCallingModuleToo(t *testing.T) {
 	var api FeaturevisorModuleApi
 	codes := []string{}
+	modules := []string{}
 	contractSetup(t, &FeaturevisorModule{Name: "package", Setup: func(moduleApi FeaturevisorModuleApi) {
 		api = moduleApi
 		moduleApi.OnDiagnostic(func(diagnostic FeaturevisorDiagnostic) {
 			codes = append(codes, diagnostic.Code)
+			modules = append(modules, diagnostic.Module)
 		}, FeaturevisorModuleDiagnosticOptions{LogLevel: LogLevelError})
 	}})
 
@@ -1024,8 +1026,12 @@ func TestAFailedPackageEvaluationIsReportedToTheCallingModuleToo(t *testing.T) {
 		scope.MatchConditions([]interface{}{map[string]interface{}{"feature": "loop"}}, nil)
 		return PackageAnswer{Reason: "answered"}, nil
 	})
+	// The module API's MatchConditions reports a failed condition the same way.
+	api.MatchConditions([]interface{}{map[string]interface{}{"feature": "loop"}}, nil, MatchConditionsOptions{Type: "test", Key: "second"})
 
-	expectList(t, "the package's own diagnostics", codes, "evaluation_error")
+	expectList(t, "the package's own diagnostics", codes, "evaluation_error", "evaluation_error")
+	// The instance reports it, as JavaScript does, so it names no calling module.
+	expectList(t, "the diagnostics' modules", modules, "", "")
 }
 
 // The context an observer gets is never changed after it returns: a session
