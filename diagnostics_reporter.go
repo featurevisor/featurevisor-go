@@ -210,13 +210,19 @@ func (l *diagnosticReporter) Debug(message logMessage, details logDetails) {
 	l.Log(LogLevelDebug, message, details)
 }
 
+// receivesDebug reports whether a debug diagnostic reaches anyone, so one is
+// built only when something receives it.
+func (l *diagnosticReporter) receivesDebug() bool {
+	if l.filter {
+		return l.shouldHandle(LogLevelDebug)
+	}
+	return l.shouldHandleOverride == nil || l.shouldHandleOverride(LogLevelDebug)
+}
+
 // debugEvaluation avoids constructing evaluator metadata when no live
 // diagnostic audience can observe debug diagnostics.
 func (l *diagnosticReporter) debugEvaluation(message logMessage, evaluation Evaluation) {
-	if l.filter && !l.shouldHandle(LogLevelDebug) {
-		return
-	}
-	if !l.filter && l.shouldHandleOverride != nil && !l.shouldHandleOverride(LogLevelDebug) {
+	if !l.receivesDebug() {
 		return
 	}
 	l.Log(LogLevelDebug, message, logDetails{"evaluation": evaluation})

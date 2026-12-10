@@ -167,7 +167,7 @@ func TestEvaluateRunsTheModulesForTheEntryAsAGetterDoesAndAnswersInOneSession(t 
 	api, _ := moduleConditionsSetup(t, geo)
 
 	result := map[string]interface{}{}
-	api.Evaluate(PackageEvaluationRequest{Type: "schema", Key: "signUp", Context: Context{"country": "de"}}, func(scope PackageEvaluationScope) {
+	api.Read(PackageEvaluationRequest{Type: "schema", Key: "signUp", Context: Context{"country": "de"}}, func(scope PackageEvaluationScope) {
 		result["country"] = scope.Context["country"]
 		result["dutch"] = scope.MatchConditions("dutch", nil)
 		result["paid"] = scope.MatchConditions([]interface{}{map[string]interface{}{"feature": "paid"}}, nil)

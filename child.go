@@ -219,6 +219,7 @@ func (c *FeaturevisorChild) getEvaluationDependencies(context Context, options O
 		DefaultVariationValue:   options.DefaultVariationValue,
 		DefaultVariableValue:    options.DefaultVariableValue,
 		DefaultVariableValueSet: options.DefaultVariableValueSet,
+		bulk:                    options.bulk,
 	}
 	c.stateMu.RUnlock()
 	version := func() uint64 { return c.parent.stateGeneration.Load()*0x9e3779b97f4a7c15 ^ c.stateGeneration.Load() }
@@ -240,7 +241,7 @@ func (c *FeaturevisorChild) getEvaluationDependencies(context Context, options O
 		}
 		nextContext := c.GetContext(nil)
 		c.stateMu.RLock()
-		mergeChangedStoredContext(current.Context, current.storedContextSnapshot, nextContext, context)
+		current.Context = mergeChangedStoredContext(current.Context, current.storedContextSnapshot, nextContext, context)
 		current.storedContextSnapshot = copyContext(nextContext)
 		if options.stickyFeatures == nil {
 			current.stickyFeatures = c.stickyFeatures
@@ -352,6 +353,8 @@ func (c *FeaturevisorChild) GetGlobalVariableObjectInto(variableKey string, args
 // GetVariableEvaluations evaluates a global variable snapshot on the child.
 func (c *FeaturevisorChild) GetVariableEvaluations(context Context, variableKeys []string, options OverrideOptions) EvaluatedVariables {
 	result := EvaluatedVariables{}
+	// Its reads are its own, which observers see as bulk.
+	options.bulk = true
 	keys := variableKeys
 	if len(keys) == 0 {
 		keys = c.parent.GetGlobalVariableKeys()
@@ -449,16 +452,7 @@ func (c *FeaturevisorChild) EvaluateVariation(featureKey string, args ...interfa
 }
 
 // GetVariation gets a feature variation
-func (c *FeaturevisorChild) GetVariation(featureKey string, args ...interface{}) *string {
-	defer func() {
-		if r := recover(); r != nil {
-			c.parent.diagnostics.Error("getVariation", logDetails{
-				"featureKey": featureKey,
-				"error":      r,
-			})
-		}
-	}()
-
+func (c *FeaturevisorChild) GetVariation(featureKey string, args ...interface{}) (result *string) {
 	// Default values
 	contextValue := Context{}
 	optionsValue := OverrideOptions{}
@@ -472,6 +466,16 @@ func (c *FeaturevisorChild) GetVariation(featureKey string, args ...interface{})
 			optionsValue = v
 		}
 	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			c.parent.diagnostics.Error("getVariation", logDetails{
+				"featureKey": featureKey,
+				"error":      r,
+			})
+			result = defaultVariationString(optionsValue.DefaultVariationValue)
+		}
+	}()
 
 	evaluation := c.evaluateVariation(featureKey, contextValue, optionsValue)
 
@@ -518,17 +522,7 @@ func (c *FeaturevisorChild) EvaluateVariable(featureKey string, variableKey stri
 }
 
 // GetVariable gets a feature variable
-func (c *FeaturevisorChild) GetVariable(featureKey string, variableKey string, args ...interface{}) VariableValue {
-	defer func() {
-		if r := recover(); r != nil {
-			c.parent.diagnostics.Error("getVariable failed", logDetails{
-				"featureKey":  featureKey,
-				"variableKey": variableKey,
-				"error":       r,
-			})
-		}
-	}()
-
+func (c *FeaturevisorChild) GetVariable(featureKey string, variableKey string, args ...interface{}) (result VariableValue) {
 	// Default values
 	contextValue := Context{}
 	optionsValue := OverrideOptions{}
@@ -542,6 +536,17 @@ func (c *FeaturevisorChild) GetVariable(featureKey string, variableKey string, a
 			optionsValue = v
 		}
 	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			c.parent.diagnostics.Error("getVariable failed", logDetails{
+				"featureKey":  featureKey,
+				"variableKey": variableKey,
+				"error":       r,
+			})
+			result = defaultVariableResult(optionsValue)
+		}
+	}()
 
 	evaluation := c.evaluateVariable(featureKey, VariableKey(variableKey), contextValue, optionsValue)
 
@@ -692,11 +697,15 @@ func (c *FeaturevisorChild) GetVariableObjectInto(featureKey string, variableKey
 // GetFeatureEvaluations evaluates a feature snapshot on the child.
 func (c *FeaturevisorChild) GetFeatureEvaluations(context Context, featureKeys []string, options OverrideOptions) EvaluatedFeatures {
 	result := EvaluatedFeatures{}
+	// Its reads are its own, which observers see as bulk.
+	options.bulk = true
 
+	// The parent's datafile, read once through its lock, which SetDatafile replaces under it.
+	provider := c.parent.dataProvider()
 	keys := featureKeys
 	if len(keys) == 0 {
 		// Get all feature keys from parent
-		allKeys := c.parent.instanceEvaluationDataProvider.GetFeatureKeys()
+		allKeys := provider.GetFeatureKeys()
 		keys = make([]string, len(allKeys))
 		for j, key := range allKeys {
 			keys[j] = string(key)
@@ -710,7 +719,7 @@ func (c *FeaturevisorChild) GetFeatureEvaluations(context Context, featureKeys [
 		}
 
 		// variation
-		if c.parent.instanceEvaluationDataProvider.HasVariations(FeatureKey(featureKey)) {
+		if provider.HasVariations(FeatureKey(featureKey)) {
 			variation := c.GetVariation(featureKey, context, options)
 			if variation != nil {
 				evaluatedFeature.Variation = variation
@@ -718,7 +727,7 @@ func (c *FeaturevisorChild) GetFeatureEvaluations(context Context, featureKeys [
 		}
 
 		// variables
-		variableKeys := c.parent.instanceEvaluationDataProvider.GetVariableKeys(FeatureKey(featureKey))
+		variableKeys := provider.GetVariableKeys(FeatureKey(featureKey))
 		if len(variableKeys) > 0 {
 			evaluatedFeature.Variables = make(map[VariableKey]VariableValue)
 			for _, variableKey := range variableKeys {

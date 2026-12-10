@@ -34,6 +34,44 @@ const (
 	CodeSchemaNotFound       Code = "schemaNotFound"
 )
 
+// EvaluationType is the Type of a schema validation's evaluation, as modules see
+// it in AfterEvaluation and ObserveEvaluation, with the schema's key as its Key.
+const EvaluationType featurevisor.EvaluationType = "schema"
+
+// Why a schema's evaluation answered as it did: its rules passed, failed, or the
+// datafile has no such schema. An evaluation that failed, such as one whose
+// mutation's conditions read a dependency cycle, answers "error".
+const (
+	ReasonValid          featurevisor.EvaluationReason = "valid"
+	ReasonInvalid        featurevisor.EvaluationReason = "invalid"
+	ReasonSchemaNotFound featurevisor.EvaluationReason = "schema_not_found"
+)
+
+// EvaluationDetails is what a schema's evaluation tells modules about a
+// validation of its rules, in the evaluation's Details: never a value and never
+// a message, since either can carry what people typed. Checks in code run after
+// the evaluation, so they are not in it. Every valid validation of a schema
+// shares one, so read it and never change it.
+type EvaluationDetails struct {
+	Valid bool `json:"valid"`
+	// Hash names the rules that answered, so versions of a schema can be compared. Empty for a missing schema.
+	Hash string `json:"hash,omitempty"`
+	// Issues are each issue by its path, its code and the mutation that set its rule.
+	Issues []EvaluationIssue `json:"issues"`
+}
+
+// EvaluationIssue is an issue as a schema's evaluation tells modules about it.
+type EvaluationIssue struct {
+	// Path is the issue's own path, keys as strings and list indexes as ints.
+	Path []any `json:"path"`
+	Code Code  `json:"code"`
+	// Mutation is the key of the mutation that set or changed the rule, or empty when none did.
+	Mutation string `json:"mutation,omitempty"`
+}
+
+// noIssues is the issues of every valid answer, which has none to list.
+var noIssues = []EvaluationIssue{}
+
 // Issue is one problem with a value, with what an application needs to word it.
 type Issue struct {
 	// Message comes from the form's, the schema's or the application's messages, or the default.

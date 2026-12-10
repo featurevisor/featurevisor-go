@@ -19,6 +19,12 @@ type variableRequirementInputError struct{ message string }
 func (e variableRequirementInputError) Error() string { return e.message }
 
 func evaluationPanicError(recovered interface{}) error {
+	if failed, ok := recovered.(failedFlag); ok {
+		return failed.err
+	}
+	if err, ok := recovered.(moduleResultError); ok {
+		return err
+	}
 	if err, ok := recovered.(error); ok {
 		var dependency dependencyError
 		if errors.As(err, &dependency) {
@@ -92,6 +98,11 @@ type evaluateDependencies struct {
 
 	// readers answer the leaves only a package knows, such as "input", in its conditions.
 	readers map[string]ConditionReader
+	// bulk marks the reads GetFeatureEvaluations and GetVariableEvaluations make
+	// themselves, which observers see as bulk. It goes down the call in the
+	// options, never on the instance, so another goroutine's read, and one an
+	// observer or a module makes meanwhile, stays its own.
+	bulk bool
 }
 
 // EvaluateOptions contains all options for evaluation
@@ -101,22 +112,145 @@ type EvaluateOptions struct {
 }
 
 // beforeModules runs every module's BeforeEvaluation in registration order, as a
-// getter and a package evaluation do, keeping what each module's options would
-// otherwise lose.
-func beforeModules(opts EvaluateOptions, modules []*FeaturevisorModule) EvaluateOptions {
-	options := opts
-	for _, module := range modules {
-		if module.BeforeEvaluation != nil {
-			previous := options
-			options = module.BeforeEvaluation(publicModuleOptions(options))
-			restoreModuleInternals(&options, previous)
-		}
-	}
-	return options
+// getter and a package evaluation do. The phase runs on one copy of the options,
+// with the SDK's own fields left out, and what the modules set is written back
+// only once every module has returned, so the phase applies whole or not at all:
+// a module that panics leaves the options as they were.
+func beforeModules(options *EvaluateOptions, modules []*FeaturevisorModule) {
+	beforeModulesRunning(options, modules, nil)
 }
 
-// evaluateWithModules evaluates a feature with modules.
-func evaluateWithModules(opts EvaluateOptions) (evaluation Evaluation) {
+// beforeModulesRunning runs the phase as beforeModules does, keeping the module
+// it is running in running, when given, so a panic can be told whose it was.
+func beforeModulesRunning(options *EvaluateOptions, modules []*FeaturevisorModule, running **FeaturevisorModule) {
+	var public EvaluateOptions
+	ran := false
+	for _, module := range modules {
+		if module.BeforeEvaluation == nil {
+			continue
+		}
+		if running != nil {
+			*running = module
+		}
+		if !ran {
+			public = publicModuleOptions(*options)
+			ran = true
+		}
+		// How the evaluation was reached is the SDK's to say, so each module sees it as it was.
+		dependencyOf, purpose := public.DependencyOf, public.DependencyPurpose
+		public = module.BeforeEvaluation(public)
+		if noOptions(&public) {
+			panic(moduleResultError{message: "beforeEvaluation of " + moduleNameOr(module) + " returned no options"})
+		}
+		public.DependencyOf, public.DependencyPurpose = dependencyOf, purpose
+	}
+	if ran {
+		restoreModuleInternals(&public, options)
+		*options = public
+	}
+}
+
+// noOptions reports whether a module's BeforeEvaluation returned no options,
+// the zero EvaluateOptions, which a Go hook returns where a JavaScript one
+// returns nothing. Options a module builds of its own, with a context or a
+// name, are options. Only options without a Type are looked at further.
+func noOptions(options *EvaluateOptions) bool {
+	return options.Type == "" && options.Key == "" && options.FeatureKey == "" && options.VariableKey == nil &&
+		!options.GlobalVariable && options.Context == nil && options.DependencyOf == nil && options.DependencyPurpose == "" &&
+		options.DefaultVariationValue == nil && options.DefaultVariableValue == nil && !options.DefaultVariableValueSet
+}
+
+// moduleResultError fails an evaluation whose module returned nothing from a
+// hook, as the SDK says rather than as a panic of the module's.
+type moduleResultError struct{ message string }
+
+func (e moduleResultError) Error() string { return e.message }
+
+// afterModules runs every module's AfterEvaluation in registration order, the
+// membership read when the phase starts, each given the same options without
+// the SDK's own fields. A module that returns no evaluation, one without a Type,
+// fails the evaluation as a panic does, rather than reaching the caller as
+// nothing. A new evaluation without a Key gets the evaluation's key before
+// anything else sees it.
+func afterModules(evaluation *Evaluation, options *EvaluateOptions, modules []*FeaturevisorModule) {
+	var public EvaluateOptions
+	ran := false
+	key := evaluation.Key
+	for _, module := range modules {
+		if module.AfterEvaluation == nil {
+			continue
+		}
+		if !ran {
+			public = publicModuleOptions(*options)
+			ran = true
+		}
+		*evaluation = module.AfterEvaluation(*evaluation, public)
+		if evaluation.Type == "" {
+			panic(moduleResultError{message: "afterEvaluation of " + moduleNameOr(module) + " returned no evaluation"})
+		}
+		if evaluation.Key == "" {
+			evaluation.Key = key
+		}
+	}
+}
+
+// moduleNameOr names a module in an error, or says it has no name.
+func moduleNameOr(module *FeaturevisorModule) string {
+	if module.Name != "" {
+		return module.Name
+	}
+	return "a module"
+}
+
+// evaluationSeen is what an evaluation tells its observers: whether it is one
+// they see, which a dependency the session remembered is not, and the context
+// and names after every BeforeEvaluation, or as asked when that phase failed.
+type evaluationSeen struct {
+	observable bool
+	named      evaluateParams
+	context    Context
+}
+
+// evaluationKey names the datafile entry an evaluation reads: a global
+// variable's own key, or the feature's.
+func evaluationKey(params evaluateParams) string {
+	if params.GlobalVariable {
+		if params.VariableKey != nil {
+			return *params.VariableKey
+		}
+		return ""
+	}
+	return string(params.FeatureKey)
+}
+
+// evaluateWithModules evaluates a feature, a feature's variable or a global
+// variable through every module phase, then, once its dependency session has
+// ended, hands what the caller gets to the observing modules. A dependency the
+// session remembered was observed when it was evaluated, and one that failed is
+// seen through the error of the evaluation that asked for it.
+func evaluateWithModules(opts EvaluateOptions) Evaluation {
+	var seen evaluationSeen
+	evaluation := evaluateInSession(opts, &seen)
+	if !seen.observable {
+		return evaluation
+	}
+	if observers := opts.modulesManager.observers(); len(observers) > 0 {
+		// The source comes from the options the call began with, which no module's options replace.
+		source := EvaluationSourceApplication
+		if opts.DependencyOf != nil {
+			if evaluation.Reason == EvaluationReasonError && isDependencyFailure(evaluation.Error) {
+				return evaluation
+			}
+			source = EvaluationSourceDependency
+		} else if opts.bulk {
+			source = EvaluationSourceBulk
+		}
+		opts.modulesManager.observe(observers, &evaluation, source, seen.context, opts.instanceEvaluationDataProvider.generation)
+	}
+	return evaluation
+}
+
+func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation Evaluation) {
 	if opts.session == nil {
 		opts.session = &evaluationSession{}
 	}
@@ -133,6 +267,7 @@ func evaluateWithModules(opts EvaluateOptions) (evaluation Evaluation) {
 			opts.session.stickyFeatures = nil
 			opts.session.stickyVariables = nil
 			opts.session.contextSnapshot = nil
+			opts.session.snapshotTaken = false
 		}()
 	}
 	if opts.DependencyOf != nil && opts.refreshState != nil {
@@ -147,27 +282,35 @@ func evaluateWithModules(opts EvaluateOptions) (evaluation Evaluation) {
 			Reason: EvaluationReasonError, Error: errVariableRequirementCycle}
 	}
 	cacheKey, cacheable := opts.session.key(opts)
+	// remembered says the context has a snapshot, which a nil context has too, as nil.
 	var contextSnapshot Context
+	remembered := false
 	if cacheable {
-		if opts.session.contextSnapshot != nil && sameContext(opts.session.contextSnapshot, opts.Context) {
-			contextSnapshot = opts.session.contextSnapshot
+		if opts.session.snapshotTaken && sameContext(opts.session.contextSnapshot, opts.Context) {
+			contextSnapshot, remembered = opts.session.contextSnapshot, true
 		} else if snapshot, okay := snapshotContext(opts.Context); okay {
-			contextSnapshot = snapshot
-			opts.session.contextSnapshot = snapshot
+			contextSnapshot, remembered = snapshot, true
+			opts.session.contextSnapshot, opts.session.snapshotTaken = snapshot, true
 		}
 	}
 	startVersion := cacheKey.version
 	if !cacheable && opts.stateVersion != nil {
 		startVersion = opts.stateVersion()
 	}
-	if contextSnapshot != nil && opts.session.memo != nil {
+	if remembered && opts.session.memo != nil {
 		for _, cached := range opts.session.memo[cacheKey] {
-			if sameContext(cached.context, opts.Context) {
+			// The snapshot was just compared with the context, so an entry kept with it needs no walk.
+			if sameSnapshot(cached.context, contextSnapshot) || sameContext(cached.context, opts.Context) {
 				// The snapshot is private to prerequisite comparisons.
 				return cached.value
 			}
 		}
 	}
+	// From here on the evaluation is one of its own, named as asked until every
+	// BeforeEvaluation has run, since that phase applies whole or not at all.
+	seen.observable = true
+	seen.named = opts.evaluateParams
+	seen.context = opts.Context
 	rootFrame := opts.session.depth == 0
 	if rootFrame {
 		opts.session.rootFrames[0] = originalFrame
@@ -191,16 +334,27 @@ func evaluateWithModules(opts EvaluateOptions) (evaluation Evaluation) {
 			delete(opts.session.frames, originalFrame)
 		}
 	}()
+	// completed tells a return from a panic, a nil one included, which recover
+	// cannot tell apart from no panic when GODEBUG has panicnil=1.
+	completed := false
+	// options is the evaluation's options once BeforeEvaluation has run, and the
+	// caller's until then, so a failure in that phase gives the caller's defaults.
+	options := opts
 	defer func() {
-		if r := recover(); r != nil {
+		if !completed {
+			r := recover()
 			// Return error evaluation when panic occurs (matching TypeScript behavior)
+			// A failed evaluation is named as a successful one would be.
 			evaluation = Evaluation{
-				Type:        opts.Type,
-				FeatureKey:  opts.FeatureKey,
-				VariableKey: opts.VariableKey,
+				Type:        seen.named.Type,
+				Key:         evaluationKey(seen.named),
+				FeatureKey:  seen.named.FeatureKey,
+				VariableKey: seen.named.VariableKey,
 				Reason:      EvaluationReasonError,
 				Error:       evaluationPanicError(r),
 			}
+			// The call's default applies whatever failed.
+			applyCallDefaults(&evaluation, options)
 			if !isDependencyFailure(evaluation.Error) {
 				opts.diagnosticReporter.Error("panic during evaluation", logDetails{
 					"error": r,
@@ -212,10 +366,10 @@ func evaluateWithModules(opts EvaluateOptions) (evaluation Evaluation) {
 				"error": evaluation.Error,
 			})
 		}
-		var inputError variableRequirementInputError
-		var dependency dependencyError
 		stateStable := opts.stateVersion == nil || opts.stateVersion() == startVersion
-		if cacheable && contextSnapshot != nil && stateStable && sameContext(contextSnapshot, opts.Context) && !errors.As(evaluation.Error, &dependency) && !errors.As(evaluation.Error, &inputError) {
+		// A failure the whole call shares is never remembered. Checked only for an error,
+		// since the check's targets would be allocated on every evaluation otherwise.
+		if cacheable && remembered && stateStable && sameContext(contextSnapshot, opts.Context) && (evaluation.Error == nil || !isDependencyFailure(evaluation.Error)) {
 			if opts.session.memo == nil {
 				opts.session.memo = make(map[evaluationMemoKey][]evaluationMemoEntry)
 			}
@@ -228,7 +382,9 @@ func evaluateWithModules(opts EvaluateOptions) (evaluation Evaluation) {
 	modulesManager := opts.modulesManager
 	modules := modulesManager.GetAll()
 
-	options := beforeModules(opts, modules)
+	beforeModules(&options, modules)
+	seen.named = options.evaluateParams
+	seen.context = options.Context
 	transformedFrame := frameIdentity(options)
 	if transformedFrame != originalFrame {
 		if rootFrame {
@@ -261,6 +417,40 @@ func evaluateWithModules(opts EvaluateOptions) (evaluation Evaluation) {
 		evaluation = evaluate(options)
 	}
 
+	evaluation.Key = evaluationKey(options.evaluateParams)
+
+	// A dependency that failed fails the evaluation that asked for it, so this
+	// one did not complete: no AfterEvaluation, and the call's default as for
+	// every failure.
+	if evaluation.Reason == EvaluationReasonError && isDependencyFailure(evaluation.Error) {
+		applyCallDefaults(&evaluation, options)
+		completed = true
+		return evaluation
+	}
+
+	applyCallDefaults(&evaluation, options)
+
+	// Only an evaluation that completes goes to AfterEvaluation. One that failed
+	// while evaluating, such as when a module's BucketKey panicked, keeps the
+	// call's default and is seen by observers alone, as every failure is.
+	if evaluation.Reason == EvaluationReasonError {
+		completed = true
+		return evaluation
+	}
+
+	// run after modules
+	afterModules(&evaluation, &options, modulesManager.GetAll())
+	if options.DependencyOf != nil && evaluation.Type == EvaluationTypeVariable {
+		evaluation.VariableValue = normalizedGetterValue(evaluation, options.diagnosticReporter)
+		evaluation.getterValueNormalized = true
+	}
+	completed = true
+	return evaluation
+}
+
+// applyCallDefaults gives a variation or a variable with no value the call's
+// default, one that failed wherever it failed or one with nothing to serve.
+func applyCallDefaults(evaluation *Evaluation, options EvaluateOptions) {
 	// default: variation
 	if options.DefaultVariationValue != nil &&
 		evaluation.Type == EvaluationTypeVariation &&
@@ -275,18 +465,6 @@ func evaluateWithModules(opts EvaluateOptions) (evaluation Evaluation) {
 		evaluation.VariableValue = options.DefaultVariableValue
 		evaluation.variableValueSet = true
 	}
-
-	// run after modules
-	for _, module := range modulesManager.GetAll() {
-		if module.AfterEvaluation != nil {
-			evaluation = module.AfterEvaluation(evaluation, publicModuleOptions(options))
-		}
-	}
-	if options.DependencyOf != nil && evaluation.Type == EvaluationTypeVariable {
-		evaluation.VariableValue = normalizedGetterValue(evaluation, options.diagnosticReporter)
-		evaluation.getterValueNormalized = true
-	}
-	return evaluation
 }
 
 func cleanRequiredFeatureDependencies(dependencies evaluateDependencies) evaluateDependencies {
@@ -772,10 +950,26 @@ func evaluateGlobalVariable(options EvaluateOptions) Evaluation {
 	return base
 }
 
-// evaluate evaluates a feature
-func evaluate(options EvaluateOptions) (evaluation Evaluation) {
+// evaluate evaluates a feature, and answers error for a panic in its
+// evaluation, such as a module's bucket hooks', a nil one included, reported
+// once.
+func evaluate(options EvaluateOptions) Evaluation {
+	return evaluateReporting(options, true)
+}
+
+// failedFlag carries the failure of the flag a variation or a variable reads
+// first, which fails that evaluation, so it is reported once, by that
+// evaluation, and keeps its own error.
+type failedFlag struct{ err error }
+
+// evaluateReporting evaluates a feature as evaluate does, reporting a failure
+// only when report is set. The flag a variation or a variable reads first is
+// not reported, since its failure fails that evaluation, which reports it.
+func evaluateReporting(options EvaluateOptions, report bool) (evaluation Evaluation) {
+	completed := false
 	defer func() {
-		if r := recover(); r != nil {
+		if !completed {
+			r := recover()
 			// Return an error evaluation. evaluateWithModules reports dependency
 			// failures once, for the public call.
 			evaluation = Evaluation{
@@ -785,14 +979,23 @@ func evaluate(options EvaluateOptions) (evaluation Evaluation) {
 				Reason:      EvaluationReasonError,
 				Error:       evaluationPanicError(r),
 			}
-			if !isDependencyFailure(evaluation.Error) {
+			if report && !isDependencyFailure(evaluation.Error) {
+				if failed, isFlag := r.(failedFlag); isFlag {
+					r = failed.err
+				}
 				options.diagnosticReporter.Error("panic in evaluate", logDetails{
 					"panic": r,
 				})
 			}
 		}
 	}()
+	evaluation = evaluateFeature(options)
+	completed = true
+	return evaluation
+}
 
+// evaluateFeature evaluates a feature, its variation or one of its variables.
+func evaluateFeature(options EvaluateOptions) (evaluation Evaluation) {
 	// feature not found
 	feature := options.instanceEvaluationDataProvider.getFeatureForEvaluation(options.FeatureKey)
 	if feature == nil {
@@ -822,14 +1025,17 @@ func evaluate(options EvaluateOptions) (evaluation Evaluation) {
 	var flag Evaluation
 	if options.Type != EvaluationTypeFlag {
 		// needed by variation and variable evaluations
-		flag = evaluate(EvaluateOptions{
+		flag = evaluateReporting(EvaluateOptions{
 			evaluateParams: evaluateParams{
 				Type:       EvaluationTypeFlag,
 				FeatureKey: options.FeatureKey,
 			},
 			evaluateDependencies: options.evaluateDependencies,
-		})
-		propagateRequirementError(flag)
+		}, false)
+		// A flag that failed fails this evaluation, which reports it once.
+		if flag.Reason == EvaluationReasonError {
+			panic(failedFlag{err: flag.Error})
+		}
 
 		if flag.Enabled == nil || !*flag.Enabled {
 			evaluation = Evaluation{
@@ -1238,14 +1444,16 @@ func evaluate(options EvaluateOptions) (evaluation Evaluation) {
 						startRange := currentWeight * 100000 / totalWeight
 						endRange := (currentWeight + weightInt) * 100000 / totalWeight
 
-						options.diagnosticReporter.Debug("checking variation weight range", logDetails{
-							"variationValue": vw.value,
-							"weight":         weightInt,
-							"startRange":     startRange,
-							"endRange":       endRange,
-							"bucketValue":    bucketValue,
-							"totalWeight":    totalWeight,
-						})
+						if options.diagnosticReporter.receivesDebug() {
+							options.diagnosticReporter.Debug("checking variation weight range", logDetails{
+								"variationValue": vw.value,
+								"weight":         weightInt,
+								"startRange":     startRange,
+								"endRange":       endRange,
+								"bucketValue":    bucketValue,
+								"totalWeight":    totalWeight,
+							})
+						}
 
 						if bucketValue >= startRange && bucketValue < endRange {
 							// Find the variation object

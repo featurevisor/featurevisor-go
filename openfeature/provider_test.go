@@ -425,6 +425,25 @@ func TestProviderMapsRequiredFeatureReasonToDisabled(t *testing.T) {
 	}
 }
 
+// A reason a module gives as text the SDK does not know, as a package's are,
+// resolves with OpenFeature's default reason and keeps its text in the metadata.
+func TestProviderKeepsAModulesTextReason(t *testing.T) {
+	p := newTestProvider(func(options *Options) {
+		options.FeaturevisorOptions.Modules = []*featurevisor.FeaturevisorModule{{
+			Name: "reason",
+			AfterEvaluation: func(evaluation featurevisor.Evaluation, _ featurevisor.EvaluateOptions) featurevisor.Evaluation {
+				evaluation.Reason = "audited"
+				return evaluation
+			},
+		}}
+	})
+	defer p.Shutdown()
+	result := p.BooleanEvaluation(context.Background(), "checkout", false, of.FlattenedContext{of.TargetingKey: "forced-user"})
+	if !result.Value || result.Reason != of.DefaultReason || result.Error() != nil || result.FlagMetadata["featurevisorReason"] != "audited" {
+		t.Fatalf("unexpected result with a text reason: %#v", result)
+	}
+}
+
 func TestIntegerResolutionRejectsInvalidNumbersAndPreservesMetadata(t *testing.T) {
 	values := []struct {
 		name  string

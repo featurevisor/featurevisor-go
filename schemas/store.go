@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"runtime/debug"
 	"sort"
 	"sync"
 
@@ -55,6 +56,9 @@ type store struct {
 type compiledNode struct {
 	node     node
 	validate validator
+	// valid is what a valid validation answers modules, for a schema's root, which
+	// has a hash: built once and shared by every valid validation of the entry.
+	valid any
 }
 
 type mutatedNode struct {
@@ -89,9 +93,15 @@ func newStore(f *featurevisor.Featurevisor) *store {
 		s.holdsName = false
 		s.removeModule = f.AddModule(&featurevisor.FeaturevisorModule{Setup: setup})
 	}
-	if api == nil || api.GetEntry == nil || api.Evaluate == nil {
+	if api == nil || api.GetEntry == nil {
 		s.close()
 		panic("schemas need a featurevisor-go whose modules can read datafile sections")
+	}
+	// Validations answer through every module phase since the evaluation
+	// contract, which renamed the earlier Evaluate to Read.
+	if api.Read == nil || api.Evaluate == nil {
+		s.close()
+		panic("schemas need a featurevisor-go whose modules answer package evaluations, the release published with this one or later")
 	}
 	s.api = *api
 	s.forget = f.On(featurevisor.EventNameDatafileSet, func(featurevisor.EventDetails) {
@@ -164,9 +174,15 @@ func (s *store) node(key string) node {
 // changes a schema holds a new object for it, which compiles again, and a view's nodes are the same
 // objects for the same mutations, so they compile once. References resolve when a value is validated.
 func (s *store) compile(value any) validator {
+	return s.compiledNode(value).validate
+}
+
+// compiledNode gives a node's validator as compile does, with the node, and for a schema's root what a
+// valid validation of it answers.
+func (s *store) compiledNode(value any) compiledNode {
 	object := asMap(value)
 	if object == nil {
-		return noValidator
+		return compiledNode{validate: noValidator}
 	}
 	address := identity(object)
 	s.mu.Lock()
@@ -178,13 +194,16 @@ func (s *store) compile(value any) validator {
 	}
 	s.mu.Unlock()
 	if found {
-		return cached.validate
+		return cached
 	}
-	validate := compileNode(object, s)
+	compiled := compiledNode{node: object, validate: compileNode(object, s)}
+	if hash, isText := object["hash"].(string); isText {
+		compiled.valid = EvaluationDetails{Valid: true, Hash: hash, Issues: noIssues}
+	}
 	s.mu.Lock()
-	s.compiled[address] = compiledNode{node: object, validate: validate}
+	s.compiled[address] = compiled
 	s.mu.Unlock()
-	return validate
+	return compiled
 }
 
 // rules gives a node's rules with the mutations an id names applied, the same map for the same node and id.
@@ -214,22 +233,98 @@ func (s *store) rules(object node, id string) (node, error) {
 // resolve gives the schema's node and validator, compiled once per entry. Compiling reads only the
 // nodes of the schemas it references, so a schema that references itself compiles.
 func (s *store) resolve(key string) (node, validator, bool) {
-	object := s.entry(key)
-	if object == nil {
-		return nil, nil, false
-	}
-	return object, s.compile(object), true
+	root, found := s.resolveRoot(key)
+	return root.node, root.validate, found
 }
 
-// evaluate runs the body in the schema's package evaluation, so modules see it as
-// they see a getter, and its conditions read the context they leave. Conditions
-// read through the SDK, so a segment means in a schema what it means in a flag.
-func (s *store) evaluate(schema string, context featurevisor.Context, body func(context featurevisor.Context, match matcher)) {
-	s.api.Evaluate(featurevisor.PackageEvaluationRequest{Type: "schema", Key: schema, Context: context}, func(scope featurevisor.PackageEvaluationScope) {
-		body(scope.Context, func(conditions any, input featurevisor.ConditionReader) bool {
-			return scope.MatchConditions(conditions, map[string]featurevisor.ConditionReader{"input": input})
-		})
+// resolveRoot gives the schema's root compiled, with what a valid validation of it answers.
+func (s *store) resolveRoot(key string) (compiledNode, bool) {
+	object := s.entry(key)
+	if object == nil {
+		return compiledNode{}, false
+	}
+	return s.compiledNode(object), true
+}
+
+// read runs the body in a read of the schema, so modules' BeforeEvaluation sees it as it sees a getter,
+// and its conditions read the context they leave. Conditions read through the SDK, so a segment means in
+// a schema what it means in a flag. Nothing is observed, for what answers nothing on its own, such as a
+// field's description.
+func (s *store) read(schema string, context featurevisor.Context, body func(context featurevisor.Context, match matcher)) {
+	s.api.Read(featurevisor.PackageEvaluationRequest{Type: "schema", Key: schema, Context: context}, func(scope featurevisor.PackageEvaluationScope) {
+		body(scope.Context, matcherOf(scope))
 	})
+}
+
+// evaluate runs the body in the schema's evaluation, through every module phase, as read does and then
+// AfterEvaluation and ObserveEvaluation, so modules see the validation. The body answers the reason and
+// details, and the reason modules leave is returned. A condition that fails, such as one reading a
+// dependency cycle, makes the answer error, and the scope's Err tells the body so, which stops wording
+// issues then. A panic of the application's own code in the body, such as a translator's, fails the
+// evaluation and reaches the caller once modules have seen it fail, unless a condition had already failed it.
+func (s *store) evaluate(schema string, context featurevisor.Context, body func(scope featurevisor.PackageEvaluationScope, match matcher) featurevisor.PackageAnswer) featurevisor.EvaluationReason {
+	// thrown is the application's own panic, if one is to reach the caller: one variable, so the
+	// callback captures no more than it must.
+	var thrown *applicationPanic
+	evaluation := s.api.Evaluate(featurevisor.PackageEvaluationRequest{Type: string(EvaluationType), Key: schema, Context: context}, func(scope featurevisor.PackageEvaluationScope) (answer featurevisor.PackageAnswer, err error) {
+		// A panic with nil is a panic too, which recover reports as nothing when GODEBUG has panicnil=1.
+		completed := false
+		defer func() {
+			if completed {
+				return
+			}
+			// The stack it was raised on, still below this function, for whoever logs the evaluation's error.
+			failure := &applicationPanic{value: recover(), stack: debug.Stack()}
+			if scope.Err() == nil {
+				thrown = failure
+			}
+			err = failure
+		}()
+		answer = body(scope, matcherOf(scope))
+		completed = true
+		return answer, nil
+	})
+	if thrown != nil {
+		panic(thrown.value)
+	}
+	return evaluation.Reason
+}
+
+// applicationPanic is a panic of the application's own code during a
+// validation, as the schema's evaluation fails with it: the value, which the
+// caller recovers as it was, and the stack it was raised on, which %+v prints
+// after the message.
+type applicationPanic struct {
+	value any
+	stack []byte
+}
+
+func (p *applicationPanic) Error() string {
+	if p.value == nil {
+		return "panic with nil"
+	}
+	return fmt.Sprint(p.value)
+}
+
+// Unwrap gives the error the application panicked with, if it was one.
+func (p *applicationPanic) Unwrap() error {
+	err, _ := p.value.(error)
+	return err
+}
+
+func (p *applicationPanic) Format(state fmt.State, verb rune) {
+	if verb == 'v' && state.Flag('+') {
+		fmt.Fprintf(state, "%s\n%s", p.Error(), p.stack)
+		return
+	}
+	fmt.Fprint(state, p.Error())
+}
+
+// matcherOf answers a schema's conditions in a package evaluation, with input leaves reading the value at the node.
+func matcherOf(scope featurevisor.PackageEvaluationScope) matcher {
+	return func(conditions any, input featurevisor.ConditionReader) bool {
+		return scope.MatchConditions(conditions, map[string]featurevisor.ConditionReader{"input": input})
+	}
 }
 
 // contextVersion gives a number that changes when the instance's context or sticky values do, which a

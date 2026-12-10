@@ -4,7 +4,13 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"time"
 )
+
+// timeType is a context value conditions read as a timestamp, which holds
+// fields a snapshot cannot copy one by one and a monotonic clock reading the
+// conditions never read.
+var timeType = reflect.TypeOf(time.Time{})
 
 // EvaluationDependency identifies the immediate evaluation which requested a prerequisite.
 type EvaluationDependency struct {
@@ -20,6 +26,8 @@ type evaluationSession struct {
 	depth           int
 	memo            map[evaluationMemoKey][]evaluationMemoEntry
 	contextSnapshot Context
+	// snapshotTaken says contextSnapshot holds a snapshot, which is nil for a nil context.
+	snapshotTaken   bool
 	active          map[variableRequirementIdentity]bool
 	frames          map[evaluationFrameIdentity]int
 	rootFrames      [2]evaluationFrameIdentity
@@ -93,7 +101,7 @@ func publicModuleOptions(options EvaluateOptions) EvaluateOptions {
 	return options
 }
 
-func restoreModuleInternals(options *EvaluateOptions, previous EvaluateOptions) {
+func restoreModuleInternals(options *EvaluateOptions, previous *EvaluateOptions) {
 	options.DependencyOf = previous.DependencyOf
 	options.DependencyPurpose = previous.DependencyPurpose
 	options.diagnosticReporter = previous.diagnosticReporter
@@ -150,14 +158,102 @@ func (s *evaluationSession) key(options EvaluateOptions) (evaluationMemoKey, boo
 }
 
 // Context snapshots are owned by the request. Unsupported or cyclic host
-// values bypass memoization, matching the existing fingerprint policy.
+// values bypass memoization, matching the existing fingerprint policy, and so
+// does a context of more than 10,000 values, whose walks would cost more than
+// the memo saves.
 func snapshotContext(context Context) (Context, bool) {
 	budget := 10000
-	value, ok := cloneContextValue(reflect.ValueOf(context), 0, &budget, map[uintptr]bool{})
+	cloned, ok := cloneContextMap(context, 0, &budget, nil)
 	if !ok {
 		return nil, false
 	}
-	return value.Interface().(Context), true
+	return cloned, true
+}
+
+// cloneContextMap copies a context's map, and every map and list in it, so the
+// snapshot is the request's own. Values nothing changes in place, such as text,
+// numbers and times, are shared as they are, which copies them without
+// allocating. Other values go through reflection.
+func cloneContextMap(context map[string]interface{}, depth int, budget *int, ancestors []uintptr) (map[string]interface{}, bool) {
+	if context == nil {
+		return nil, true
+	}
+	if len(context) > *budget {
+		return nil, false
+	}
+	pointer := reflect.ValueOf(context).Pointer()
+	for _, ancestor := range ancestors {
+		if ancestor == pointer {
+			return nil, false
+		}
+	}
+	ancestors = append(ancestors, pointer)
+	cloned := make(map[string]interface{}, len(context))
+	for key, value := range context {
+		copied, ok := cloneContextItem(value, depth+1, budget, ancestors)
+		if !ok {
+			return nil, false
+		}
+		cloned[key] = copied
+	}
+	return cloned, true
+}
+
+func cloneContextItem(value interface{}, depth int, budget *int, ancestors []uintptr) (interface{}, bool) {
+	*budget -= 1
+	if depth > 64 || *budget < 0 {
+		return nil, false
+	}
+	switch typed := value.(type) {
+	case nil, string, bool, float64, float32, int, int64, int32, int16, int8, uint, uint64, uint32, uint16, uint8, time.Time:
+		return value, true
+	case map[string]interface{}:
+		cloned, ok := cloneContextMap(typed, depth, budget, ancestors)
+		if !ok || cloned == nil {
+			return typed, ok
+		}
+		return cloned, true
+	case Context:
+		cloned, ok := cloneContextMap(typed, depth, budget, ancestors)
+		if !ok || cloned == nil {
+			return typed, ok
+		}
+		return Context(cloned), true
+	case []interface{}:
+		if typed == nil {
+			return typed, true
+		}
+		if len(typed) > *budget {
+			return nil, false
+		}
+		pointer := reflect.ValueOf(typed).Pointer()
+		for _, ancestor := range ancestors {
+			if ancestor == pointer {
+				return nil, false
+			}
+		}
+		ancestors = append(ancestors, pointer)
+		cloned := make([]interface{}, len(typed))
+		for index, item := range typed {
+			copied, ok := cloneContextItem(item, depth+1, budget, ancestors)
+			if !ok {
+				return nil, false
+			}
+			cloned[index] = copied
+		}
+		return cloned, true
+	}
+	// The reflection walk counts this value itself again.
+	*budget += 1
+	seen := map[uintptr]bool{}
+	for _, ancestor := range ancestors {
+		seen[ancestor] = true
+	}
+	cloned, ok := cloneContextValue(reflect.ValueOf(value), depth, budget, seen)
+	if !ok || !cloned.IsValid() {
+		return nil, ok
+	}
+	return cloned.Interface(), true
 }
 
 func cloneContextValue(value reflect.Value, depth int, budget *int, ancestors map[uintptr]bool) (reflect.Value, bool) {
@@ -167,6 +263,10 @@ func cloneContextValue(value reflect.Value, depth int, budget *int, ancestors ma
 	*budget -= 1
 	if depth > 64 || *budget < 0 {
 		return reflect.Value{}, false
+	}
+	if value.Type() == timeType {
+		// A time is a value nothing changes in place.
+		return value, true
 	}
 	switch value.Kind() {
 	case reflect.Interface, reflect.Pointer:
@@ -262,12 +362,7 @@ func cloneContextValue(value reflect.Value, depth int, budget *int, ancestors ma
 			result.Field(index).Set(child)
 		}
 		return result, true
-	case reflect.Float32, reflect.Float64:
-		if math.IsNaN(value.Float()) || math.IsInf(value.Float(), 0) {
-			return reflect.Value{}, false
-		}
-		return value, true
-	case reflect.String, reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+	case reflect.String, reflect.Bool, reflect.Float32, reflect.Float64, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		return value, true
 	default:
@@ -275,9 +370,72 @@ func cloneContextValue(value reflect.Value, depth int, budget *int, ancestors ma
 	}
 }
 
+// sameSnapshot reports whether two snapshots are one, which a session shares
+// between the reads of one context and never changes.
+func sameSnapshot(first, second Context) bool {
+	return reflect.ValueOf(first).Pointer() == reflect.ValueOf(second).Pointer()
+}
+
 func sameContext(snapshot, current Context) bool {
 	budget := 10000
-	return sameContextValue(reflect.ValueOf(snapshot), reflect.ValueOf(current), 0, &budget)
+	return sameContextMap(snapshot, current, 0, &budget)
+}
+
+// sameContextMap compares a snapshot with a context by what they hold: maps by
+// key, lists in order, numbers by their bits, so NaN is the NaN it was and -0
+// is not 0, and times by the instant and offset conditions read. Common values
+// compare without reflection.
+func sameContextMap(snapshot, current map[string]interface{}, depth int, budget *int) bool {
+	if (snapshot == nil) != (current == nil) || len(snapshot) != len(current) || len(snapshot) > *budget {
+		return false
+	}
+	for key, value := range snapshot {
+		other, present := current[key]
+		if !present || !sameContextItem(value, other, depth+1, budget) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameContextItem(a, b interface{}, depth int, budget *int) bool {
+	*budget -= 1
+	if depth > 64 || *budget < 0 {
+		return false
+	}
+	switch first := a.(type) {
+	case nil:
+		return b == nil
+	case string:
+		second, ok := b.(string)
+		return ok && first == second
+	case bool:
+		second, ok := b.(bool)
+		return ok && first == second
+	case float64:
+		second, ok := b.(float64)
+		return ok && math.Float64bits(first) == math.Float64bits(second)
+	case map[string]interface{}:
+		second, ok := b.(map[string]interface{})
+		return ok && sameContextMap(first, second, depth, budget)
+	case Context:
+		second, ok := b.(Context)
+		return ok && sameContextMap(first, second, depth, budget)
+	case []interface{}:
+		second, ok := b.([]interface{})
+		if !ok || (first == nil) != (second == nil) || len(first) != len(second) || len(first) > *budget {
+			return false
+		}
+		for index := range first {
+			if !sameContextItem(first[index], second[index], depth+1, budget) {
+				return false
+			}
+		}
+		return true
+	}
+	// The reflection walk counts this value itself again.
+	*budget += 1
+	return sameContextValue(reflect.ValueOf(a), reflect.ValueOf(b), depth, budget)
 }
 
 func sameContextValue(a, b reflect.Value, depth int, budget *int) bool {
@@ -287,6 +445,13 @@ func sameContextValue(a, b reflect.Value, depth int, budget *int) bool {
 	}
 	if a.Type() != b.Type() {
 		return false
+	}
+	if a.Type() == timeType {
+		// The instant and the offset conditions read, never the monotonic clock reading.
+		first, second := a.Interface().(time.Time), b.Interface().(time.Time)
+		_, firstOffset := first.Zone()
+		_, secondOffset := second.Zone()
+		return first.Equal(second) && firstOffset == secondOffset
 	}
 	switch a.Kind() {
 	case reflect.Interface, reflect.Pointer:
@@ -461,7 +626,23 @@ func cloneMemoValue(value reflect.Value, depth int) (reflect.Value, bool) {
 	}
 }
 
-func mergeChangedStoredContext(effective Context, previous Context, current Context, callContext Context) {
+// mergeChangedStoredContext gives the effective context with what changed in the
+// instance's stored context since the previous snapshot, keeping what the call
+// and modules set. It never changes the map it is given, which an observer or a
+// package's scope may hold, and copies it only when something changed.
+func mergeChangedStoredContext(effective Context, previous Context, current Context, callContext Context) Context {
+	merged := effective
+	copied := false
+	write := func(key string, value interface{}, remove bool) {
+		if !copied {
+			merged, copied = copyContext(effective), true
+		}
+		if remove {
+			delete(merged, key)
+		} else {
+			merged[key] = value
+		}
+	}
 	for key, oldValue := range previous {
 		if _, overridden := callContext[key]; overridden {
 			continue
@@ -471,11 +652,7 @@ func mergeChangedStoredContext(effective Context, previous Context, current Cont
 			continue
 		}
 		if reflect.DeepEqual(effective[key], oldValue) {
-			if exists {
-				effective[key] = newValue
-			} else {
-				delete(effective, key)
-			}
+			write(key, newValue, !exists)
 		}
 	}
 	for key, newValue := range current {
@@ -484,10 +661,11 @@ func mergeChangedStoredContext(effective Context, previous Context, current Cont
 		}
 		if _, overridden := callContext[key]; !overridden {
 			if _, present := effective[key]; !present {
-				effective[key] = newValue
+				write(key, newValue, false)
 			}
 		}
 	}
+	return merged
 }
 
 func copyContext(context Context) Context {

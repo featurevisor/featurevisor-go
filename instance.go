@@ -11,6 +11,8 @@ import (
 type OverrideOptions struct {
 	stickyFeatures  *StickyFeatures
 	stickyVariables *StickyVariables
+	// bulk marks a bulk getter's own reads, which observers see as bulk.
+	bulk bool
 
 	DefaultVariationValue   *VariationValue
 	DefaultVariableValue    VariableValue
@@ -57,11 +59,17 @@ type Featurevisor struct {
 	datafile                       DatafileContent
 	instanceEvaluationDataProvider *instanceEvaluationDataProvider
 	modulesManager                 *modulesManager
-	moduleDiagnosticSubscriptions  []moduleDiagnosticSubscription
-	nextModuleDiagnosticID         int
-	emitter                        *emitter
-	closed                         bool
-	stateGeneration                atomic.Uint64
+	// moduleDiagnosticSubscriptions are the modules' diagnostic handlers, a list
+	// nothing changes once published, read without a lock as evaluations report,
+	// and replaced under moduleDiagnosticMu.
+	moduleDiagnosticSubscriptions atomic.Pointer[[]moduleDiagnosticSubscription]
+	moduleDiagnosticMu            sync.Mutex
+	nextModuleDiagnosticID        int
+	emitter                       *emitter
+	closed                        bool
+	stateGeneration               atomic.Uint64
+	// datafiles counts the datafiles set, which names each data provider's generation.
+	datafiles uint64
 }
 
 // CreateFeaturevisor creates a new Featurevisor instance.
@@ -113,6 +121,14 @@ func CreateFeaturevisor(options FeaturevisorOptions) *Featurevisor {
 			delete(details, "code")
 		}
 		if evaluation, ok := details["evaluation"].(Evaluation); ok {
+			// An evaluation reported while it is built has its key from the names it has.
+			if evaluation.Key == "" {
+				if evaluation.FeatureKey != "" {
+					evaluation.Key = string(evaluation.FeatureKey)
+				} else if evaluation.VariableKey != nil {
+					evaluation.Key = *evaluation.VariableKey
+				}
+			}
 			code = string(evaluation.Reason)
 			details = logDetails{
 				"featureKey":  evaluation.FeatureKey,
@@ -307,9 +323,12 @@ func (i *Featurevisor) SetDatafile(datafile interface{}, replace ...bool) bool {
 	}
 
 	i.datafile = storedDatafile
+	i.datafiles++
+	newInstanceEvaluationDataProvider.generation = i.datafiles
 	i.instanceEvaluationDataProvider = newInstanceEvaluationDataProvider
 	i.stateGeneration.Add(1)
 	i.stateMu.Unlock()
+	i.modulesManager.datafileSet(newInstanceEvaluationDataProvider.generation)
 
 	for _, diagnostic := range normalizationErrors {
 		i.reportDiagnostic(diagnostic, nil)
@@ -525,7 +544,7 @@ func (i *Featurevisor) Close() {
 	provider := i.instanceEvaluationDataProvider
 	i.stateMu.Unlock()
 	i.modulesManager.CloseAll()
-	i.moduleDiagnosticSubscriptions = nil
+	i.changeModuleDiagnosticSubscriptions(func([]moduleDiagnosticSubscription) []moduleDiagnosticSubscription { return nil })
 	provider.closeExpressionCache()
 	i.emitter.ClearAll()
 }
@@ -536,12 +555,33 @@ func (i *Featurevisor) receivesDiagnostic(level LogLevel) bool {
 	if shouldLogDiagnostic(i.logLevel, level) {
 		return true
 	}
-	for _, subscription := range i.moduleDiagnosticSubscriptions {
+	for _, subscription := range i.diagnosticSubscriptions() {
 		if shouldLogDiagnostic(subscription.logLevel, level) {
 			return true
 		}
 	}
 	return false
+}
+
+// diagnosticSubscriptions gives the modules' diagnostic handlers as a list nothing changes.
+func (i *Featurevisor) diagnosticSubscriptions() []moduleDiagnosticSubscription {
+	if subscriptions := i.moduleDiagnosticSubscriptions.Load(); subscriptions != nil {
+		return *subscriptions
+	}
+	return nil
+}
+
+// setModuleDiagnosticSubscriptions publishes a new list of the modules' diagnostic handlers.
+func (i *Featurevisor) setModuleDiagnosticSubscriptions(subscriptions []moduleDiagnosticSubscription) {
+	i.moduleDiagnosticSubscriptions.Store(&subscriptions)
+}
+
+// changeModuleDiagnosticSubscriptions replaces the modules' diagnostic handlers with
+// what change makes of them, one change at a time.
+func (i *Featurevisor) changeModuleDiagnosticSubscriptions(change func(current []moduleDiagnosticSubscription) []moduleDiagnosticSubscription) {
+	i.moduleDiagnosticMu.Lock()
+	defer i.moduleDiagnosticMu.Unlock()
+	i.setModuleDiagnosticSubscriptions(change(i.diagnosticSubscriptions()))
 }
 
 func (i *Featurevisor) reportDiagnostic(
@@ -552,7 +592,7 @@ func (i *Featurevisor) reportDiagnostic(
 		diagnostic.Details = map[string]interface{}{}
 	}
 
-	for _, subscription := range append([]moduleDiagnosticSubscription{}, i.moduleDiagnosticSubscriptions...) {
+	for _, subscription := range i.diagnosticSubscriptions() {
 		if subscription.module == sourceModule {
 			continue
 		}
@@ -611,7 +651,7 @@ func (i *Featurevisor) shouldReportDiagnostic(level LogLevel) bool {
 	if level == LogLevelError || shouldLogDiagnostic(i.logLevel, level) {
 		return true
 	}
-	for _, subscription := range i.moduleDiagnosticSubscriptions {
+	for _, subscription := range i.diagnosticSubscriptions() {
 		if shouldLogDiagnostic(subscription.logLevel, level) {
 			return true
 		}
@@ -633,25 +673,25 @@ func (i *Featurevisor) getModuleApi(module *FeaturevisorModule) FeaturevisorModu
 				logLevel = options[0].LogLevel
 			}
 
-			subscription := moduleDiagnosticSubscription{
-				id:       i.nextModuleDiagnosticID,
-				module:   module,
-				handler:  handler,
-				logLevel: logLevel,
-			}
-			i.nextModuleDiagnosticID++
-
-			i.moduleDiagnosticSubscriptions = append(i.moduleDiagnosticSubscriptions, subscription)
-			subscriptionID := subscription.id
+			var subscriptionID int
+			i.changeModuleDiagnosticSubscriptions(func(current []moduleDiagnosticSubscription) []moduleDiagnosticSubscription {
+				subscriptionID = i.nextModuleDiagnosticID
+				i.nextModuleDiagnosticID++
+				next := make([]moduleDiagnosticSubscription, len(current), len(current)+1)
+				copy(next, current)
+				return append(next, moduleDiagnosticSubscription{id: subscriptionID, module: module, handler: handler, logLevel: logLevel})
+			})
 
 			return func() {
-				filtered := []moduleDiagnosticSubscription{}
-				for _, currentSubscription := range i.moduleDiagnosticSubscriptions {
-					if currentSubscription.id != subscriptionID {
-						filtered = append(filtered, currentSubscription)
+				i.changeModuleDiagnosticSubscriptions(func(current []moduleDiagnosticSubscription) []moduleDiagnosticSubscription {
+					filtered := []moduleDiagnosticSubscription{}
+					for _, currentSubscription := range current {
+						if currentSubscription.id != subscriptionID {
+							filtered = append(filtered, currentSubscription)
+						}
 					}
-				}
-				i.moduleDiagnosticSubscriptions = filtered
+					return filtered
+				})
 			}
 		},
 		ReportDiagnostic: func(diagnostic FeaturevisorModuleReportedDiagnostic) {
@@ -676,8 +716,11 @@ func (i *Featurevisor) getModuleApi(module *FeaturevisorModule) FeaturevisorModu
 			}
 			return keys
 		},
-		Evaluate: func(request PackageEvaluationRequest, body func(scope PackageEvaluationScope)) {
-			i.evaluatePackage(request, body, module)
+		Evaluate: func(request PackageEvaluationRequest, callback func(scope PackageEvaluationScope) (PackageAnswer, error)) Evaluation {
+			return i.evaluatePackage(request, callback, module)
+		},
+		Read: func(request PackageEvaluationRequest, body func(scope PackageEvaluationScope)) {
+			i.readPackage(request, body, module)
 		},
 		MatchConditions: func(conditions interface{}, context Context, options ...MatchConditionsOptions) bool {
 			matchOptions := MatchConditionsOptions{}
@@ -690,13 +733,15 @@ func (i *Featurevisor) getModuleApi(module *FeaturevisorModule) FeaturevisorModu
 }
 
 func (i *Featurevisor) clearModuleDiagnosticSubscriptions(module *FeaturevisorModule) {
-	filtered := []moduleDiagnosticSubscription{}
-	for _, subscription := range i.moduleDiagnosticSubscriptions {
-		if subscription.module != module {
-			filtered = append(filtered, subscription)
+	i.changeModuleDiagnosticSubscriptions(func(current []moduleDiagnosticSubscription) []moduleDiagnosticSubscription {
+		filtered := []moduleDiagnosticSubscription{}
+		for _, subscription := range current {
+			if subscription.module != module {
+				filtered = append(filtered, subscription)
+			}
 		}
-	}
-	i.moduleDiagnosticSubscriptions = filtered
+		return filtered
+	})
 }
 
 // SetContext sets the context
@@ -824,6 +869,7 @@ func (i *Featurevisor) getEvaluationDependencies(context Context, options Overri
 		DefaultVariationValue:   options.DefaultVariationValue,
 		DefaultVariableValue:    options.DefaultVariableValue,
 		DefaultVariableValueSet: options.DefaultVariableValueSet,
+		bulk:                    options.bulk,
 	}
 	dependencies.seenStateVersion = i.stateGeneration.Load()
 	i.stateMu.RUnlock()
@@ -846,7 +892,7 @@ func (i *Featurevisor) getEvaluationDependencies(context Context, options Overri
 		defer i.stateMu.RUnlock()
 		version = i.stateGeneration.Load()
 		newStored := copyContext(i.context)
-		mergeChangedStoredContext(current.Context, current.storedContextSnapshot, newStored, context)
+		current.Context = mergeChangedStoredContext(current.Context, current.storedContextSnapshot, newStored, context)
 		current.storedContextSnapshot = newStored
 		if options.stickyFeatures == nil {
 			current.stickyFeatures = i.stickyFeatures
@@ -1021,18 +1067,38 @@ func (i *Featurevisor) evaluateVariation(featureKey string, context Context, opt
 	})
 }
 
+// defaultVariationString is the call's default variation, which a getter
+// returns when its own recovery catches a panic.
+func defaultVariationString(value *VariationValue) *string {
+	if value == nil {
+		return nil
+	}
+	variation := string(*value)
+	return &variation
+}
+
+// defaultVariableResult is the call's default variable value, which a getter
+// returns when its own recovery catches a panic.
+func defaultVariableResult(options OverrideOptions) VariableValue {
+	if options.DefaultVariableValueSet || options.DefaultVariableValue != nil {
+		return options.DefaultVariableValue
+	}
+	return nil
+}
+
 // GetVariation gets a feature variation
-func (i *Featurevisor) GetVariation(featureKey string, args ...interface{}) *string {
+func (i *Featurevisor) GetVariation(featureKey string, args ...interface{}) (result *string) {
+	context, options := parseEvaluationArgs(args)
 	defer func() {
 		if r := recover(); r != nil {
 			i.diagnostics.Error("getVariation", logDetails{
 				"featureKey": featureKey,
 				"error":      r,
 			})
+			result = defaultVariationString(options.DefaultVariationValue)
 		}
 	}()
 
-	context, options := parseEvaluationArgs(args)
 	evaluation := i.evaluateVariation(featureKey, context, options)
 
 	if evaluation.VariationValue != nil {
@@ -1068,7 +1134,8 @@ func (i *Featurevisor) evaluateVariable(featureKey string, variableKey VariableK
 }
 
 // GetVariable gets a feature variable
-func (i *Featurevisor) GetVariable(featureKey string, variableKey string, args ...interface{}) VariableValue {
+func (i *Featurevisor) GetVariable(featureKey string, variableKey string, args ...interface{}) (result VariableValue) {
+	context, options := parseEvaluationArgs(args)
 	defer func() {
 		if r := recover(); r != nil {
 			i.diagnostics.Error("getVariable failed", logDetails{
@@ -1076,10 +1143,10 @@ func (i *Featurevisor) GetVariable(featureKey string, variableKey string, args .
 				"variableKey": variableKey,
 				"error":       r,
 			})
+			result = defaultVariableResult(options)
 		}
 	}()
 
-	context, options := parseEvaluationArgs(args)
 	evaluation := i.evaluateVariable(featureKey, VariableKey(variableKey), context, options)
 	return normalizedGetterValue(evaluation, i.diagnostics)
 }
@@ -1225,11 +1292,15 @@ func (i *Featurevisor) GetVariableObjectInto(featureKey string, variableKey stri
 // GetFeatureEvaluations evaluates a feature snapshot.
 func (i *Featurevisor) GetFeatureEvaluations(context Context, featureKeys []string, options OverrideOptions) EvaluatedFeatures {
 	result := EvaluatedFeatures{}
+	// Its reads are its own, which observers see as bulk.
+	options.bulk = true
 
+	// The datafile, read once for the whole call.
+	provider := i.dataProvider()
 	keys := featureKeys
 	if len(keys) == 0 {
 		// Get all feature keys
-		allKeys := i.dataProvider().GetFeatureKeys()
+		allKeys := provider.GetFeatureKeys()
 		keys = make([]string, len(allKeys))
 		for j, key := range allKeys {
 			keys[j] = string(key)
@@ -1243,7 +1314,7 @@ func (i *Featurevisor) GetFeatureEvaluations(context Context, featureKeys []stri
 		}
 
 		// variation
-		if i.dataProvider().HasVariations(FeatureKey(featureKey)) {
+		if provider.HasVariations(FeatureKey(featureKey)) {
 			variation := i.GetVariation(featureKey, context, options)
 			if variation != nil {
 				evaluatedFeature.Variation = variation
@@ -1251,7 +1322,7 @@ func (i *Featurevisor) GetFeatureEvaluations(context Context, featureKeys []stri
 		}
 
 		// variables
-		variableKeys := i.dataProvider().GetVariableKeys(FeatureKey(featureKey))
+		variableKeys := provider.GetVariableKeys(FeatureKey(featureKey))
 		if len(variableKeys) > 0 {
 			evaluatedFeature.Variables = make(map[VariableKey]VariableValue)
 			for _, variableKey := range variableKeys {
@@ -1273,6 +1344,8 @@ func (i *Featurevisor) GetFeatureEvaluations(context Context, featureKeys []stri
 // GetVariableEvaluations evaluates a global variable snapshot.
 func (i *Featurevisor) GetVariableEvaluations(context Context, variableKeys []string, options OverrideOptions) EvaluatedVariables {
 	result := EvaluatedVariables{}
+	// Its reads are its own, which observers see as bulk.
+	options.bulk = true
 	keys := variableKeys
 	if len(keys) == 0 {
 		keys = i.GetGlobalVariableKeys()

@@ -279,6 +279,8 @@ label := f.GetVariable("buyButton", "label", context, featurevisor.OverrideOptio
 
 `DefaultVariableValueSet` says a default is given, so `""`, `0`, `false` and `nil` are all valid defaults. `DefaultVariationValue` is a pointer, so any non nil value counts.
 
+A failed variation or variable gives the default too, whatever failed. The detailed evaluation carries it with reason `error`.
+
 ## Evaluate everything at once
 
 `GetFeatureEvaluations` evaluates every loaded feature, or only the keys you pass:
@@ -568,6 +570,7 @@ For `user-4`, `EvaluateFlag` returns an `Evaluation` with these fields set:
 | Field         | Value               |
 | ------------- | ------------------- |
 | `Type`        | `"flag"`            |
+| `Key`         | `"checkout"`        |
 | `FeatureKey`  | `"checkout"`        |
 | `Reason`      | `"rule"`            |
 | `BucketKey`   | `"user-4.checkout"` |
@@ -575,7 +578,7 @@ For `user-4`, `EvaluateFlag` returns an `Evaluation` with these fields set:
 | `RuleKey`     | `"netherlands"`     |
 | `Enabled`     | `true`              |
 
-Every evaluation has a `Type` and a `Reason`. The others are set only when they apply, and nil otherwise:
+Every evaluation has a `Type`, a `Key` and a `Reason`. `Key` names what was read: the feature's key for flags, variations and a feature's variables, the feature a [module](#modules) redirected to when it changed `FeatureKey`, and a global variable's own key. The others are set only when they apply, and nil otherwise:
 
 - `FeatureKey`, an empty string for global variables
 - `BucketKey` and `BucketValue`, from 0 to 100,000, and the `RuleKey` that matched
@@ -586,6 +589,7 @@ Every evaluation has a `Type` and a `Reason`. The others are set only when they 
 - `Conditions` when a [root gate](https://featurevisor.com/docs/conditions/) stopped the evaluation, and `Force` with `ForceIndex` when a force entry decided it
 - `StickyFeature` when a sticky value supplied the result
 - `Error` when evaluation failed
+- `Details`, a package's own answer, in an evaluation whose `Type` is the package's, such as a [schema](#schemas) validation's
 
 ### Evaluation reasons
 
@@ -613,7 +617,7 @@ Every evaluation has a `Type` and a `Reason`. The others are set only when they 
 
 ## Modules
 
-A module hooks into evaluation. It can change the context before an evaluation, change the result after it, or decide how users are bucketed. Every part is optional:
+A module hooks into evaluation. It can change the context before an evaluation, change the result after it, see every result the caller gets, or decide how users are bucketed. Every part is optional:
 
 ```go
 auditModule := &featurevisor.FeaturevisorModule{
@@ -639,10 +643,14 @@ auditModule := &featurevisor.FeaturevisorModule{
     },
 
     AfterEvaluation: func(evaluation featurevisor.Evaluation, options featurevisor.EvaluateOptions) featurevisor.Evaluation {
-        if evaluation.Reason == "error" {
-            // log the error
+        if evaluation.Type == featurevisor.EvaluationTypeFlag && evaluation.Reason == "rule" {
+            // change the result
         }
         return evaluation
+    },
+
+    ObserveEvaluation: func(evaluation featurevisor.Evaluation, options featurevisor.ObserveEvaluationOptions) {
+        // count evaluation.Type, Key and Reason, and options.Source
     },
 
     BucketKey: func(options featurevisor.ConfigureBucketKeyOptions) featurevisor.BucketKey {
@@ -660,11 +668,17 @@ auditModule := &featurevisor.FeaturevisorModule{
 }
 ```
 
-`BeforeEvaluation` and `AfterEvaluation` run for flags, variations and both kinds of variable, every module in registration order. A variable evaluation without a `FeatureKey` is a global one.
+Every evaluation runs four phases, once each: every module's `BeforeEvaluation` in registration order, the evaluation itself, every module's `AfterEvaluation`, then every module's `ObserveEvaluation`. That holds for flags, variations, both kinds of variable and a package's evaluations, such as a [schema](#schemas) validation, whose `Type` is `schema` and whose `Key` is the schema's, with no `FeatureKey`. A variable evaluation without a `FeatureKey` is a global one. Check `Type` before reading or changing the rest.
 
-`BeforeEvaluation` also runs when a [schema](#schemas) validates, with `Type` `schema` and the schema's `Key` instead of a `FeatureKey`, so context it adds reaches the schema's conditions too. `AfterEvaluation` does not run then, since a validation's result is not an evaluation. Check `Type` before reading the keys.
+- `BeforeEvaluation` can change the options by returning them changed, with a new `Context` map when it changes the context, as above, never by writing into the map it gets: one call's evaluations may share a context. When one module panics, none of the phase's changes apply, and the evaluation fails with reason `error`, named as asked. One that returns no options, the zero `EvaluateOptions`, fails the evaluation as a panic does, naming the module.
+- `AfterEvaluation` can replace the result by returning a changed copy, never by writing into the maps or slices of the one it gets, since a package may share its `Details` between evaluations. A new evaluation without a `Key` gets the evaluation's. It runs only for an evaluation that completes, so it never gets one that failed, in a module's phase or while evaluating, such as when a module's `BucketKey` panics, though the call's default still applies to that one. One that returns the zero `Evaluation` fails the evaluation.
+- `ObserveEvaluation` sees what the caller gets, errors included, once the evaluation and its dependencies are done. `options.Source` is `EvaluationSourceApplication`, `EvaluationSourceDependency` for a read another evaluation asked for, or `EvaluationSourceBulk` for the reads `GetFeatureEvaluations` and `GetVariableEvaluations` make, and `options.Context` is the context after every `BeforeEvaluation`. The evaluation and the context are the caller's own and shared: keep them, and read them from any goroutine, but never change them. A panic in it changes nothing and is reported once per module and datafile as `module_observer_error`, at `error`. Set it before adding the module. An observer that calls a getter observes that read too, so guard against reading again from inside it.
 
 The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
+
+`ObserveEvaluation` is read when a module is added, so one set on the module afterwards never runs: remove the module and add it again instead. The other hooks are read from the module on every evaluation, so set every hook before adding it.
+
+A panic in a module's code fails the evaluation in any phase, whatever it carries. Only what Go cannot recover passes through, such as `runtime.Goexit` and a fatal runtime error.
 
 If `Setup` panics, the module is not registered. The SDK removes the diagnostic subscriptions it made, reports `module_setup_error`, and calls its `Close` if it has one.
 
@@ -672,7 +686,9 @@ If `Setup` panics, the module is not registered. The SDK removes the diagnostic 
 
 [Conditions](https://featurevisor.com/docs/conditions/) and [composition members](https://featurevisor.com/docs/variables/#compose-values) are evaluated through modules too. Their options include `DependencyOf`, naming the requesting evaluation by `Type`, `FeatureKey` and `VariableKey`. `DependencyPurpose` is `condition` for an eligibility check and `composition` for a consumed member value. Direct calls have neither.
 
-When tracking consumed evaluations, skip eligibility checks, not every read with `DependencyOf`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs and purpose are memoized, so callbacks can run fewer times than there are reads. Return the same result for the same input during one evaluation, and pass values that change through the context.
+When tracking consumed evaluations, skip eligibility checks, not every read with `DependencyOf`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs and purpose are memoized, so callbacks can run fewer times than there are reads. Return the same result for the same input during one evaluation, and pass values that change through the context. A context of more than 10,000 values, or one holding a value the SDK cannot copy, such as a function, is not memoized, so its repeated reads run every phase each time. It is not memoized either when the datafile, the context or the sticky values change while a read is evaluated, on another goroutine or from a callback such as a module's. A dependency is then evaluated, and so seen by modules, twice. The answers are always right.
+
+A dependency is observed as an evaluation of its own, with `EvaluationSourceDependency`, before the evaluation that asked for it, and once for each evaluation that reads it, since a module may answer it differently for each. One that fails is not observed, since its failure fails the evaluation that asked for it.
 
 ### Register a module
 
@@ -696,9 +712,13 @@ A package, such as [schemas](#schemas), reads the datafile through the API `Setu
 
 - `GetEntry(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`. Treat it as read only. `GetEntryKeys(section)` lists a section's keys.
 - `MatchConditions(conditions, context, options)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `MatchConditionsOptions.Readers` answer leaves only the package knows, such as `input`. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `{"input": "email"}`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered does not match and reports `condition_match_error` or `evaluation_error`, and one the SDK does not know reports `condition_unsupported`.
-- `Evaluate(PackageEvaluationRequest{Type, Key, Context}, body)` evaluates the package's own entry as a getter evaluates a flag. Every module's `BeforeEvaluation` runs first, with `Type` and `Key` naming the entry, and the conditions `body` answers with `scope.MatchConditions(conditions, readers)` read the context the modules leave, in one dependency session.
+- `Evaluate(PackageEvaluationRequest{Type, Key, Context}, callback)` answers for the package's own entry as a getter answers for a flag, through every phase. Every module's `BeforeEvaluation` runs first, with `Type` and `Key` naming the entry, and the conditions the callback answers with `scope.MatchConditions(conditions, readers)` read the context the modules leave, in one dependency session. The callback returns a `PackageAnswer{Reason, Details}`, or an error to fail. The SDK builds an `Evaluation` named by the request's `Type` and `Key`, whatever a module's options say, runs `AfterEvaluation` on it, hands it to observers and returns it, so build the package's result from what comes back. `scope.Context` is shared with the evaluation, so never change it.
+- A panic in any phase, an error the callback returns, or a condition that cannot be answered, such as a dependency cycle, answers reason `error` with the `Error` and one `evaluation_error` [diagnostic](#diagnostics). Once a condition has failed, every later one does not match and `scope.Err()` returns the failure, so the callback can stop. The answer is `error` whatever it returns then, and so is one with no reason, or one answering `error` instead of returning the error.
+- `Read(PackageEvaluationRequest{Type, Key, Context}, body)` reads the entry without answering for it, such as describing a form field: `BeforeEvaluation` and the scope as `Evaluate` has them, but no `AfterEvaluation` and nothing observed. A condition that fails there fails only itself. `Read` is what `Evaluate` was before 4.3.0.
 
 Feature and variable leaves reach modules as dependencies, with `DependencyOf` naming the package's entry. A module with no evaluation callbacks, such as a package's, costs evaluations nothing.
+
+Package evaluations are experimental, so this API may change in a minor release.
 
 ## Schemas
 
@@ -747,7 +767,7 @@ if !result.Valid() {
 - `s.IsValid(key, value)` returns a boolean.
 - `s.Parse(key, value)` returns the value, or a `*schemas.ValidationError`, for a handler that wants a value or a stop.
 - All three take `schemas.ValidateOptions{Context: ...}`, merged over the instance's context, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
-- A validation runs as the schema's own evaluation, so a [module](#modules)'s `BeforeEvaluation` sees it, with `Type` `schema` and the schema's `Key`, and context the module adds reaches every condition, as it does for flags.
+- A validation runs as the schema's own evaluation, through every [module](#modules) phase, with `Type` `schema` and the schema's `Key`, so context a module adds reaches every condition, as it does for flags. Its `Reason` is `valid`, `invalid` or `schema_not_found`, and its `Details` a `schemas.EvaluationDetails`: `Valid`, the schema's `Hash` and each issue by `Path`, `Code` and `Mutation`, never a value or a message. The result follows what `AfterEvaluation` returns: `valid` passes the value, and `error`, or `invalid` with no issues, fails it closed with one `refineError`, worded like any other issue. A condition that fails, such as one reading a dependency cycle, fails the value closed too.
 - `s.Keys()` lists the schemas the datafile has, and `s.Has(key)` says whether it has one.
 
 A value can be maps, slices and primitives as `encoding/json` decodes them, `json.RawMessage`, or anything `encoding/json` encodes, such as a request struct, whose `json` tags and `omitempty` apply.
@@ -758,7 +778,7 @@ A field's handle validated with no value, `nil`, reads the field as absent. It p
 
 ### Read the issues
 
-Every issue has a `Message`, a `Path` of object keys and slice indices, the `Code` of the rule that failed, its `Params`, and the `Schema` validated. `issue.Field()` gives its path as a form names a field, such as `items.0.name`.
+Every issue has a `Message`, a `Path` of object keys and slice indices, the `Code` of the rule that failed, its `Params`, and the `Schema` validated. A validation's evaluation shares each issue's `Path` slice with the modules that see it, so never change one. `issue.Field()` gives its path as a form names a field, such as `items.0.name`.
 
 Validation reports every issue it finds, so a form can mark every field at once. An issue about a field with a [title](https://featurevisor.com/docs/schemas/#title-the-fields) carries it in `Params["title"]`, and one whose rule a [mutation](https://featurevisor.com/docs/schemas/#mutations) set names it in `Mutation`.
 
@@ -1152,19 +1172,12 @@ Run `go test -run TestReadmeInitialization .` to compile and run the README's "C
 
 - Tag the core SDK as `v4.x.y`.
 - Tag the provider module separately as `openfeature/v4.x.y`, and the schemas module as `schemas/v4.x.y`.
-- Release the core SDK before the modules that depend on it. Tag core first, then make `schemas/go.mod` require that tag and drop its `replace` (the provider module's too), and only then tag `schemas/v4.x.y`.
+- Release the core SDK before the modules that depend on it. Make `schemas/go.mod` require the new core version, tag core, wait until the module proxy serves it, and only then tag `schemas/v4.x.y`. The `replace => ../` stays for development, since Go ignores a dependency's `replace` for its consumers. The provider module follows the same steps when it changed.
+- Schemas from 4.3.0 need the SDK's `Read` and answering `Evaluate`, so `schemas/go.mod` must require `v4.3.0` of the SDK or later before `schemas/v4.3.0` is tagged.
 - Run `make verify-packages` before creating a release.
 - Create the matching releases on [GitHub](https://github.com/featurevisor/featurevisor-go/releases).
 
-### Release notes for 4.2.0
-
-Changes in 4.2.0 that an application may notice:
-
-- Conditions written for a newer release than the SDK, such as an operator, a key or a `valueFrom` source it does not know, fail closed and report `condition_unsupported`, in definitions and in a package's conditions alike.
-- A comparison can read its other side through `valueFrom`, from the context, a global variable or a feature's variable, and in a package's conditions from its readers.
-- A feature leaf whose `enabled` is text, or whose `variation` is a number, matched as if it were not there. It now does not match.
-- A feature's rules reading a variable the feature does not have failed the whole evaluation as a circular dependency. That variable now has no value, so the comparison does not match. A feature reading a variable it has from its own rules is still a cycle.
-- A comparison lint refuses, which Core never writes, does not match and never fails the evaluation: the next rule is tried, and `not` around it matches.
+Each release's notes are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 ## License
 

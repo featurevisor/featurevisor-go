@@ -1,5 +1,10 @@
 package featurevisor
 
+import (
+	"encoding/json"
+	"errors"
+)
+
 // EvaluationReason represents the reason for an evaluation result
 type EvaluationReason string
 
@@ -43,7 +48,12 @@ const (
 // Evaluation represents the result of an evaluation
 type Evaluation struct {
 	// Required
-	Type       EvaluationType   `json:"type"`
+	Type EvaluationType `json:"type"`
+	// Key names the datafile entry the evaluation read: the feature's key for
+	// flags, variations and a feature's variables, the feature a module's
+	// BeforeEvaluation redirected to when it changed FeatureKey, a global
+	// variable's own key, and a package's entry key.
+	Key        string           `json:"key,omitempty"`
 	FeatureKey FeatureKey       `json:"featureKey,omitempty"`
 	Reason     EvaluationReason `json:"reason"`
 
@@ -72,6 +82,46 @@ type Evaluation struct {
 	VariableOverrideKey   *string         `json:"variableOverrideKey,omitempty"`
 	VariableOverridePath  []string        `json:"variableOverridePath,omitempty"`
 	VariableOverridePaths [][]string      `json:"variableOverridePaths,omitempty"`
+
+	// Package
+	//
+	// Details is a package's own answer, such as a schema validation's, in an
+	// evaluation whose Type is the package's, such as "schema".
+	Details interface{} `json:"details,omitempty"`
+
 	variableValueSet      bool
 	getterValueNormalized bool
+}
+
+// evaluationFields is an Evaluation's fields without its JSON methods.
+type evaluationFields Evaluation
+
+// MarshalJSON writes an evaluation as JavaScript writes one, its Error as the
+// error's message, since an error value has no fields JSON can write.
+func (e Evaluation) MarshalJSON() ([]byte, error) {
+	written := struct {
+		evaluationFields
+		Error string `json:"error,omitempty"`
+	}{evaluationFields: evaluationFields(e)}
+	if e.Error != nil {
+		written.Error = e.Error.Error()
+	}
+	return json.Marshal(written)
+}
+
+// UnmarshalJSON reads an evaluation MarshalJSON wrote, its Error an error with
+// the message written.
+func (e *Evaluation) UnmarshalJSON(data []byte) error {
+	var read struct {
+		evaluationFields
+		Error *string `json:"error"`
+	}
+	if err := json.Unmarshal(data, &read); err != nil {
+		return err
+	}
+	*e = Evaluation(read.evaluationFields)
+	if read.Error != nil {
+		e.Error = errors.New(*read.Error)
+	}
+	return nil
 }
