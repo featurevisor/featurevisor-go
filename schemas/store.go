@@ -263,8 +263,9 @@ func (s *store) read(schema string, context featurevisor.Context, body func(cont
 // issues then. A panic of the application's own code in the body, such as a translator's, fails the
 // evaluation and reaches the caller once modules have seen it fail, unless a condition had already failed it.
 func (s *store) evaluate(schema string, context featurevisor.Context, body func(scope featurevisor.PackageEvaluationScope, match matcher) featurevisor.PackageAnswer) featurevisor.EvaluationReason {
-	var thrown any
-	panicked := false
+	// thrown is the application's own panic, if one is to reach the caller: one variable, so the
+	// callback captures no more than it must.
+	var thrown *applicationPanic
 	evaluation := s.api.Evaluate(featurevisor.PackageEvaluationRequest{Type: string(EvaluationType), Key: schema, Context: context}, func(scope featurevisor.PackageEvaluationScope) (answer featurevisor.PackageAnswer, err error) {
 		// A panic with nil is a panic too, which recover reports as nothing when GODEBUG has panicnil=1.
 		completed := false
@@ -272,19 +273,19 @@ func (s *store) evaluate(schema string, context featurevisor.Context, body func(
 			if completed {
 				return
 			}
-			recovered := recover()
-			if scope.Err() == nil {
-				thrown, panicked = recovered, true
-			}
 			// The stack it was raised on, still below this function, for whoever logs the evaluation's error.
-			err = &applicationPanic{value: recovered, stack: debug.Stack()}
+			failure := &applicationPanic{value: recover(), stack: debug.Stack()}
+			if scope.Err() == nil {
+				thrown = failure
+			}
+			err = failure
 		}()
 		answer = body(scope, matcherOf(scope))
 		completed = true
 		return answer, nil
 	})
-	if panicked {
-		panic(thrown)
+	if thrown != nil {
+		panic(thrown.value)
 	}
 	return evaluation.Reason
 }
