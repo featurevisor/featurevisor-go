@@ -295,8 +295,11 @@ func (mm *modulesManager) Add(module *FeaturevisorModule) FeaturevisorUnsubscrib
 	if module.Setup != nil && mm.getModuleApi != nil {
 		setupFailed := false
 		func() {
+			// A panic with nil fails the setup too, which recover reports as nothing when GODEBUG has panicnil=1.
+			completed := false
 			defer func() {
-				if recovered := recover(); recovered != nil {
+				if !completed {
+					recovered := recover()
 					setupFailed = true
 					if mm.clearModuleDiagnosticSubscriptions != nil {
 						mm.clearModuleDiagnosticSubscriptions(module)
@@ -312,6 +315,7 @@ func (mm *modulesManager) Add(module *FeaturevisorModule) FeaturevisorUnsubscrib
 				}
 			}()
 			module.Setup(mm.getModuleApi(module))
+			completed = true
 		}()
 		if setupFailed {
 			return nil
@@ -370,8 +374,12 @@ func (mm *modulesManager) closeModule(module *FeaturevisorModule) {
 		return
 	}
 
+	completed := false
 	defer func() {
-		if r := recover(); r != nil && mm.reportDiagnostic != nil {
+		if completed {
+			return
+		}
+		if r := recover(); mm.reportDiagnostic != nil {
 			mm.reportDiagnostic(FeaturevisorDiagnostic{
 				Level:         LogLevelError,
 				Code:          "module_close_error",
@@ -383,6 +391,7 @@ func (mm *modulesManager) closeModule(module *FeaturevisorModule) {
 	}()
 
 	module.Close()
+	completed = true
 }
 
 // Remove removes modules by name.
@@ -453,8 +462,13 @@ func (mm *modulesManager) observe(observers []*FeaturevisorModule, evaluation *E
 }
 
 func (mm *modulesManager) observeOne(module *FeaturevisorModule, evaluation *Evaluation, options *ObserveEvaluationOptions, generation uint64) {
+	// A panic with nil is a panic too, which recover reports as nothing when GODEBUG has panicnil=1.
+	completed := false
 	defer func() {
-		if recovered := recover(); recovered != nil && mm.firstObserverFailure(module, generation) {
+		if completed {
+			return
+		}
+		if recovered := recover(); mm.firstObserverFailure(module, generation) {
 			mm.reportDiagnostic(FeaturevisorDiagnostic{
 				Level:         LogLevelError,
 				Code:          "module_observer_error",
@@ -466,6 +480,7 @@ func (mm *modulesManager) observeOne(module *FeaturevisorModule, evaluation *Eva
 		}
 	}()
 	module.ObserveEvaluation(*evaluation, *options)
+	completed = true
 }
 
 // firstObserverFailure records that a module's observer panicked during an

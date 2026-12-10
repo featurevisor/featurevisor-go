@@ -1162,3 +1162,102 @@ func TestAnAfterEvaluationThatReturnsNoEvaluationFailsTheEvaluation(t *testing.T
 	}
 	expectList(t, "observed", recorder.list(), "flag paid error application", "variable theme error application", "test first error application")
 }
+
+// A panic with nil is a panic, in every phase, even when GODEBUG has panicnil=1
+// and recover reports it as nothing, as an application whose go.mod predates
+// Go 1.21 runs by default.
+func TestAPanicWithNilFailsLikeAnyOtherInEveryPhase(t *testing.T) {
+	t.Setenv("GODEBUG", "panicnil=1")
+	recorder := &contractRecorder{}
+	module := func(name string, configure func(*FeaturevisorModule)) *FeaturevisorModule {
+		m := &FeaturevisorModule{Name: name}
+		configure(m)
+		return m
+	}
+	f, api, count := contractSetup(t,
+		module("before", func(m *FeaturevisorModule) {
+			m.BeforeEvaluation = func(options EvaluateOptions) EvaluateOptions {
+				if options.FeatureKey == "paid" || options.Key == "before" {
+					panic(nil)
+				}
+				return options
+			}
+		}),
+		module("bucket", func(m *FeaturevisorModule) {
+			m.BucketValue = func(options ConfigureBucketValueOptions) BucketValue {
+				if options.FeatureKey == "plain" {
+					panic(nil)
+				}
+				return options.BucketValue
+			}
+		}),
+		module("after", func(m *FeaturevisorModule) {
+			m.AfterEvaluation = func(evaluation Evaluation, _ EvaluateOptions) Evaluation {
+				if evaluation.Key == "checkout" || evaluation.Key == "after" {
+					panic(nil)
+				}
+				return evaluation
+			}
+		}),
+		module("observer", func(m *FeaturevisorModule) {
+			m.ObserveEvaluation = func(Evaluation, ObserveEvaluationOptions) { panic(nil) }
+		}),
+		&FeaturevisorModule{Name: "audit", ObserveEvaluation: recorder.observe},
+	)
+
+	evaluations := []Evaluation{f.EvaluateFlag("paid"), f.EvaluateFlag("plain"), f.EvaluateFlag("checkout")}
+	for _, key := range []string{"callback", "before", "after"} {
+		evaluations = append(evaluations, api.Evaluate(PackageEvaluationRequest{Type: "test", Key: key}, func(PackageEvaluationScope) (PackageAnswer, error) {
+			if key == "callback" {
+				panic(nil)
+			}
+			return PackageAnswer{Reason: "answered"}, nil
+		}))
+	}
+
+	for _, evaluation := range evaluations {
+		if evaluation.Reason != EvaluationReasonError || evaluation.Error == nil {
+			t.Fatalf("a panic with nil fails the evaluation, got %+v", evaluation)
+		}
+	}
+	// checkout reads paid, which fails as its own evaluation too.
+	if count("evaluation_error") != 7 || count("module_observer_error") != 1 {
+		t.Fatalf("expected seven evaluation_error and one module_observer_error, got %d and %d", count("evaluation_error"), count("module_observer_error"))
+	}
+	if len(recorder.list()) != 7 {
+		t.Fatalf("expected every evaluation observed, the dependency checkout reads included, got %q", recorder.list())
+	}
+	if f.AddModule(&FeaturevisorModule{Name: "setup", Setup: func(FeaturevisorModuleApi) { panic(nil) }}) != nil || count("module_setup_error") != 1 {
+		t.Fatal("a setup that panics with nil is not registered")
+	}
+}
+
+// Read reports a BeforeEvaluation that panics by the module that panicked, and
+// goes on with the options as they were.
+func TestReadNamesTheModuleWhoseBeforeEvaluationPanicked(t *testing.T) {
+	var reported FeaturevisorDiagnostic
+	level := LogLevelError
+	f := CreateFeaturevisor(FeaturevisorOptions{
+		Datafile: contractDatafile("1"),
+		Context:  Context{"userId": "user-1"},
+		LogLevel: &level,
+		OnDiagnostic: func(diagnostic FeaturevisorDiagnostic) {
+			if diagnostic.Code == "evaluation_error" {
+				reported = diagnostic
+			}
+		},
+	})
+	defer f.Close()
+	f.AddModule(&FeaturevisorModule{Name: "broken", BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions { panic("before failed") }})
+	var api FeaturevisorModuleApi
+	f.AddModule(&FeaturevisorModule{Name: "package", Setup: func(moduleApi FeaturevisorModuleApi) { api = moduleApi }})
+
+	matched := false
+	api.Read(PackageEvaluationRequest{Type: "test", Key: "first"}, func(scope PackageEvaluationScope) {
+		matched = scope.MatchConditions("*", nil)
+	})
+
+	if !matched || reported.Message != "beforeEvaluation failed" || reported.ModuleName != "broken" || reported.Module != "" {
+		t.Fatalf("expected the read to go on and report the module that panicked, got %v and %+v", matched, reported)
+	}
+}

@@ -1,6 +1,7 @@
 package featurevisor
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -105,8 +106,10 @@ func (i *Featurevisor) matchPackageConditions(
 	dependencies := i.getEvaluationDependencies(context, OverrideOptions{})
 	dependencies.session = &evaluationSession{}
 	dependencies.currentEvaluation = EvaluationDependency{Type: EvaluationType(kind), Key: options.Key}
+	completed := false
 	defer func() {
-		if recovered := recover(); recovered != nil {
+		if !completed {
+			recovered := recover()
 			details := logDetails{"type": kind}
 			if options.Key != "" {
 				details["key"] = options.Key
@@ -122,7 +125,9 @@ func (i *Featurevisor) matchPackageConditions(
 			matched = false
 		}
 	}()
-	return i.packageConditionsAreMatched(conditions, &dependencies, options.Readers, kind, options.Key)
+	matched = i.packageConditionsAreMatched(conditions, &dependencies, options.Readers, kind, options.Key)
+	completed = true
+	return matched
 }
 
 // packageEvaluation is one package evaluation, Evaluate's or Read's: the
@@ -163,16 +168,22 @@ func (i *Featurevisor) beginPackageEvaluation(request PackageEvaluationRequest, 
 		},
 	}
 	func() {
+		// The module running when one panics, which Read's report names.
+		var running *FeaturevisorModule
+		completed := false
 		defer func() {
-			if recovered := recover(); recovered != nil {
-				if answers {
-					p.failure = panicValueError(recovered)
-					return
-				}
-				p.report("beforeEvaluation failed", fmt.Errorf("%v", recovered))
+			if completed {
+				return
 			}
+			recovered := recover()
+			if answers {
+				p.failure = panicValueError(recovered)
+				return
+			}
+			p.reportModule("beforeEvaluation failed", fmt.Errorf("%v", recovered), running)
 		}()
-		beforeModules(&p.options, p.options.modulesManager.GetAll())
+		beforeModulesRunning(&p.options, p.options.modulesManager.GetAll(), &running)
+		completed = true
 	}()
 	p.options.currentEvaluation = EvaluationDependency{Type: kind, Key: request.Key}
 	return p
@@ -185,18 +196,28 @@ func (p *packageEvaluation) scope() PackageEvaluationScope {
 // report reports one evaluation_error naming the package's entry, to every
 // diagnostic subscriber, the calling module's own included.
 func (p *packageEvaluation) report(message string, failure interface{}) {
+	p.reportModule(message, failure, nil)
+}
+
+// reportModule reports one evaluation_error as report does, naming the module
+// that failed instead of the package that asked, when one did.
+func (p *packageEvaluation) reportModule(message string, failure interface{}, failed *FeaturevisorModule) {
 	details := logDetails{"type": string(p.kind)}
 	if p.key != "" {
 		details["key"] = p.key
 	}
-	p.instance.reportDiagnostic(FeaturevisorDiagnostic{
+	diagnostic := FeaturevisorDiagnostic{
 		Level:         LogLevelError,
 		Code:          "evaluation_error",
 		Message:       message,
 		OriginalError: failure,
 		Details:       details,
 		Module:        getModuleName(p.module),
-	}, nil)
+	}
+	if failed != nil {
+		diagnostic.Module, diagnostic.ModuleName = "", failed.Name
+	}
+	p.instance.reportDiagnostic(diagnostic, nil)
 }
 
 // match answers conditions in the evaluation's session. In Evaluate a
@@ -207,8 +228,10 @@ func (p *packageEvaluation) match(conditions interface{}, readers map[string]Con
 	if p.failure != nil {
 		return false
 	}
+	completed := false
 	defer func() {
-		if recovered := recover(); recovered != nil {
+		if !completed {
+			recovered := recover()
 			matched = false
 			if p.answers {
 				p.failure = panicValueError(recovered)
@@ -219,7 +242,9 @@ func (p *packageEvaluation) match(conditions interface{}, readers map[string]Con
 		}
 	}()
 	current := p.options.evaluateDependencies
-	return p.instance.packageConditionsAreMatched(conditions, &current, readers, string(p.kind), p.key)
+	matched = p.instance.packageConditionsAreMatched(conditions, &current, readers, string(p.kind), p.key)
+	completed = true
+	return matched
 }
 
 // readPackage reads a package's own entry for FeaturevisorModuleApi.Read: the
@@ -261,12 +286,17 @@ func (i *Featurevisor) evaluatePackage(request PackageEvaluationRequest, callbac
 // an answer of error, which must be an error returned, so every error
 // evaluation has its error.
 func (p *packageEvaluation) answer(callback func(scope PackageEvaluationScope) (PackageAnswer, error)) (answer PackageAnswer) {
+	// A panic with nil is a panic too, which recover reports as nothing when GODEBUG has panicnil=1.
+	completed := false
 	defer func() {
-		if recovered := recover(); recovered != nil && p.failure == nil {
-			p.failure = panicValueError(recovered)
+		if !completed {
+			if recovered := recover(); p.failure == nil {
+				p.failure = panicValueError(recovered)
+			}
 		}
 	}()
 	answer, err := callback(p.scope())
+	completed = true
 	if p.failure != nil {
 		return answer
 	}
@@ -293,18 +323,23 @@ func (p *packageEvaluation) after(evaluation *Evaluation) {
 }
 
 func (p *packageEvaluation) afterModules(evaluation *Evaluation, modules []*FeaturevisorModule) {
+	completed := false
 	defer func() {
-		if recovered := recover(); recovered != nil {
-			p.failure = panicValueError(recovered)
+		if !completed {
+			p.failure = panicValueError(recover())
 		}
 	}()
 	afterModules(evaluation, &p.options, modules)
+	completed = true
 }
 
 // panicValueError gives what a panic carried as an error: the error itself, or its text.
 func panicValueError(recovered interface{}) error {
 	if err, isError := recovered.(error); isError {
 		return err
+	}
+	if recovered == nil {
+		return errors.New("panic with nil")
 	}
 	return fmt.Errorf("%v", recovered)
 }
@@ -351,8 +386,10 @@ func (i *Featurevisor) packageConditionsAreMatched(
 		return false
 	}
 	dependencies.readers = readers
+	completed := false
 	defer func() {
-		if recovered := recover(); recovered != nil {
+		if !completed {
+			recovered := recover()
 			// A segment whose conditions fail closed fails the whole block.
 			if _, invalid := recovered.(selectorParseFailure); !invalid {
 				panic(recovered)
@@ -360,7 +397,9 @@ func (i *Featurevisor) packageConditionsAreMatched(
 			matched = false
 		}
 	}()
-	return matchConditions(value, dependencies)
+	matched = matchConditions(value, dependencies)
+	completed = true
+	return matched
 }
 
 // packageConditionsIdentity names a package's conditions for the check cache:

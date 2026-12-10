@@ -457,14 +457,18 @@ func (h *Handle) runChecks(ctx context.Context, original any, value any, given f
 		group.Add(1)
 		go func(index int, current job) {
 			defer group.Done()
+			// A check that panics, with nil too, which recover reports as nothing when GODEBUG has panicnil=1, fails closed.
+			completed := false
 			defer func() {
-				if panicked := recover(); panicked != nil {
-					outcomes[index] = CodeRefineError
-					if err, isError := panicked.(error); isError {
-						failures[index] = err
-					} else {
-						failures[index] = fmt.Errorf("%v", panicked)
-					}
+				if completed {
+					return
+				}
+				panicked := recover()
+				outcomes[index] = CodeRefineError
+				if err, isError := panicked.(error); isError {
+					failures[index] = err
+				} else {
+					failures[index] = fmt.Errorf("check panicked with %v", panicked)
 				}
 			}()
 			if current.check.kind == checkRefine {
@@ -475,15 +479,16 @@ func (h *Handle) runChecks(ctx context.Context, original any, value any, given f
 				} else if !passed {
 					outcomes[index] = CodeRefine
 				}
-				return
+			} else {
+				answer, err := current.check.source.Lookup(ctx, current.target.value, info)
+				if err != nil {
+					outcomes[index] = CodeRefineError
+					failures[index] = err
+				} else if !foundChoice(answer) {
+					outcomes[index] = CodeEnum
+				}
 			}
-			answer, err := current.check.source.Lookup(ctx, current.target.value, info)
-			if err != nil {
-				outcomes[index] = CodeRefineError
-				failures[index] = err
-			} else if !foundChoice(answer) {
-				outcomes[index] = CodeEnum
-			}
+			completed = true
 		}(index, current)
 	}
 	group.Wait()

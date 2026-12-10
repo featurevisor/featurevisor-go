@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"runtime/debug"
 	"sort"
 	"sync"
 
@@ -263,25 +264,59 @@ func (s *store) read(schema string, context featurevisor.Context, body func(cont
 // evaluation and reaches the caller once modules have seen it fail, unless a condition had already failed it.
 func (s *store) evaluate(schema string, context featurevisor.Context, body func(scope featurevisor.PackageEvaluationScope, match matcher) featurevisor.PackageAnswer) featurevisor.EvaluationReason {
 	var thrown any
+	panicked := false
 	evaluation := s.api.Evaluate(featurevisor.PackageEvaluationRequest{Type: string(EvaluationType), Key: schema, Context: context}, func(scope featurevisor.PackageEvaluationScope) (answer featurevisor.PackageAnswer, err error) {
+		// A panic with nil is a panic too, which recover reports as nothing when GODEBUG has panicnil=1.
+		completed := false
 		defer func() {
-			if recovered := recover(); recovered != nil {
-				if scope.Err() == nil {
-					thrown = recovered
-				}
-				if failure, isError := recovered.(error); isError {
-					err = failure
-				} else {
-					err = fmt.Errorf("%v", recovered)
-				}
+			if completed {
+				return
 			}
+			recovered := recover()
+			if scope.Err() == nil {
+				thrown, panicked = recovered, true
+			}
+			// The stack it was raised on, still below this function, for whoever logs the evaluation's error.
+			err = &applicationPanic{value: recovered, stack: debug.Stack()}
 		}()
-		return body(scope, matcherOf(scope)), nil
+		answer = body(scope, matcherOf(scope))
+		completed = true
+		return answer, nil
 	})
-	if thrown != nil {
+	if panicked {
 		panic(thrown)
 	}
 	return evaluation.Reason
+}
+
+// applicationPanic is a panic of the application's own code during a
+// validation, as the schema's evaluation fails with it: the value, which the
+// caller recovers as it was, and the stack it was raised on, which %+v prints
+// after the message.
+type applicationPanic struct {
+	value any
+	stack []byte
+}
+
+func (p *applicationPanic) Error() string {
+	if p.value == nil {
+		return "panic with nil"
+	}
+	return fmt.Sprint(p.value)
+}
+
+// Unwrap gives the error the application panicked with, if it was one.
+func (p *applicationPanic) Unwrap() error {
+	err, _ := p.value.(error)
+	return err
+}
+
+func (p *applicationPanic) Format(state fmt.State, verb rune) {
+	if verb == 'v' && state.Flag('+') {
+		fmt.Fprintf(state, "%s\n%s", p.Error(), p.stack)
+		return
+	}
+	fmt.Fprint(state, p.Error())
 }
 
 // matcherOf answers a schema's conditions in a package evaluation, with input leaves reading the value at the node.

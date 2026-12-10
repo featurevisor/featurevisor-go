@@ -3,10 +3,13 @@ package schemas
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
 )
@@ -264,5 +267,151 @@ func TestAFieldInARootViewWithACheckIsObservedOnce(t *testing.T) {
 	}
 	if reasons := observer.reasons(); !reflect.DeepEqual(reasons, []string{"schema signUp valid"}) {
 		t.Fatalf("observed %v", reasons)
+	}
+}
+
+// A check in code that panics with nil fails the value closed as any panic does,
+// even when GODEBUG has panicnil=1 and recover reports it as nothing.
+func TestACheckThatPanicsWithNilFailsClosed(t *testing.T) {
+	t.Setenv("GODEBUG", "panicnil=1")
+	s, diagnostics := evaluationSetup(t, false, Options{})
+	handle := s.Get("signUp", HandleOptions{Refinements: []Refinement{{Key: "broken", Path: "email", Check: func(context.Context, any, CheckInfo) (bool, error) {
+		panic(nil)
+	}}}})
+
+	result := handle.Validate(map[string]any{"email": "ada@example.com"})
+
+	if len(result.Issues) != 1 || result.Issues[0].Code != CodeRefineError || diagnostics.count("schema_check_error") != 1 {
+		t.Fatalf("expected one refineError and one schema_check_error, got %v", result.Issues)
+	}
+}
+
+// A panic of the application's own code reaches the caller as it was, and the
+// evaluation's error keeps the stack it was raised on, which %+v prints.
+func TestTheEvaluationKeepsTheStackOfTheApplicationsPanic(t *testing.T) {
+	var failure error
+	s, _ := evaluationSetup(t, false, Options{Translate: func(Issue, *MessageInfo) string {
+		panic("translator broke")
+	}}, &featurevisor.FeaturevisorModule{Name: "audit", ObserveEvaluation: func(evaluation featurevisor.Evaluation, _ featurevisor.ObserveEvaluationOptions) {
+		failure = evaluation.Error
+	}})
+
+	recovered := func() (recovered any) {
+		defer func() { recovered = recover() }()
+		s.Validate("signUp", map[string]any{})
+		return nil
+	}()
+
+	if recovered != "translator broke" || failure == nil || failure.Error() != "translator broke" {
+		t.Fatalf("expected the translator's panic and its error, got %v and %v", recovered, failure)
+	}
+	if stack := fmt.Sprintf("%+v", failure); !strings.Contains(stack, "TestTheEvaluationKeepsTheStackOfTheApplicationsPanic") {
+		t.Fatalf("expected the stack the panic was raised on, got %s", stack)
+	}
+}
+
+// A module whose AfterEvaluation panics on a validation fails the value closed,
+// with one evaluation_error, and its panic never reaches the caller.
+func TestAnAfterEvaluationThatPanicsFailsTheValueClosed(t *testing.T) {
+	observer := &schemaObserver{}
+	s, diagnostics := evaluationSetup(t, false, Options{}, &featurevisor.FeaturevisorModule{Name: "bad", AfterEvaluation: func(evaluation featurevisor.Evaluation, _ featurevisor.EvaluateOptions) featurevisor.Evaluation {
+		if evaluation.Type == EvaluationType {
+			panic("after broke")
+		}
+		return evaluation
+	}}, observer.module())
+
+	result := s.Validate("signUp", map[string]any{"email": "ada@example.com"})
+
+	if len(result.Issues) != 1 || result.Issues[0].Code != CodeRefineError || diagnostics.count("evaluation_error") != 1 {
+		t.Fatalf("expected one refineError and one evaluation_error, got %v", result.Issues)
+	}
+	if reasons := observer.reasons(); !reflect.DeepEqual(reasons, []string{"schema signUp error"}) {
+		t.Fatalf("observed %v", reasons)
+	}
+}
+
+// A field in a view whose schema's mutation reads a dependency cycle runs none of
+// the application's code, no check, option source or message function, but the
+// translator on the root refineError the caller gets.
+func TestAFieldWhoseConditionFailsRunsNoApplicationCode(t *testing.T) {
+	var calls atomic.Int64
+	var mu sync.Mutex
+	translated := []string{}
+	s, _ := evaluationSetup(t, true, Options{
+		Translate: func(issue Issue, _ *MessageInfo) string {
+			mu.Lock()
+			translated = append(translated, string(issue.Code))
+			mu.Unlock()
+			return ""
+		},
+		Messages: map[Code]Message{CodeMinLength: MessageFunc(func(map[string]any, *MessageInfo) string { calls.Add(1); return "x" })},
+	})
+	handle := s.Get("signUp", HandleOptions{
+		Refinements:   []Refinement{{Key: "c", Path: "email", Check: func(context.Context, any, CheckInfo) (bool, error) { calls.Add(1); return true, nil }}},
+		OptionSources: []OptionSource{{Key: "o", Path: "email", Lookup: func(context.Context, any, CheckInfo) (any, error) { calls.Add(1); return true, nil }}},
+	})
+
+	result := handle.WithInput(map[string]any{"country": "NL"}).Field("email").Validate("a")
+
+	if len(result.Issues) != 1 || result.Issues[0].Code != CodeRefineError || calls.Load() != 0 || !reflect.DeepEqual(translated, []string{"refineError"}) {
+		t.Fatalf("application code ran after a condition failed: %v, %d calls, translated %v", result.Issues, calls.Load(), translated)
+	}
+}
+
+// Validations, views and descriptions from many goroutines while the datafile
+// changes and modules that observe come and go, for the race detector.
+func TestValidationsAreSafeWhileTheDatafileAndModulesChange(t *testing.T) {
+	observer := &schemaObserver{}
+	level := featurevisor.LogLevelFatal
+	f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{Datafile: evaluationDatafile(false), Context: featurevisor.Context{"userId": "user-1"}, LogLevel: &level})
+	defer f.Close()
+	f.AddModule(observer.module())
+	s := New(f, Options{Translate: func(Issue, *MessageInfo) string { return "t" }})
+	defer s.Close()
+	stop := make(chan struct{})
+	var group sync.WaitGroup
+	loop := func(work func(round int)) {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for round := 0; ; round++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				work(round)
+			}
+		}()
+	}
+	for worker := 0; worker < 4; worker++ {
+		loop(func(int) {
+			s.Validate("signUp", map[string]any{"email": "ab", "country": "US"})
+			s.Get("signUp").WithInput(map[string]any{"country": "US"}).Field("state").Validate("CA")
+			s.Get("signUp").WithInput(map[string]any{"country": "US"}).Field("state").Constraints()
+		})
+	}
+	loop(func(round int) {
+		f.SetDatafile(evaluationDatafile(round%2 == 0), true)
+		time.Sleep(time.Millisecond)
+	})
+	loop(func(round int) {
+		remove := f.AddModule(&featurevisor.FeaturevisorModule{
+			Name: fmt.Sprintf("m%d", round%2),
+			AfterEvaluation: func(evaluation featurevisor.Evaluation, _ featurevisor.EvaluateOptions) featurevisor.Evaluation {
+				return evaluation
+			},
+			ObserveEvaluation: func(featurevisor.Evaluation, featurevisor.ObserveEvaluationOptions) {},
+		})
+		if remove != nil {
+			remove()
+		}
+	})
+	time.Sleep(time.Second)
+	close(stop)
+	group.Wait()
+	if len(observer.reasons()) == 0 {
+		t.Fatal("nothing was observed")
 	}
 }

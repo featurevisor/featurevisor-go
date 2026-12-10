@@ -111,11 +111,20 @@ type EvaluateOptions struct {
 // only once every module has returned, so the phase applies whole or not at all:
 // a module that panics leaves the options as they were.
 func beforeModules(options *EvaluateOptions, modules []*FeaturevisorModule) {
+	beforeModulesRunning(options, modules, nil)
+}
+
+// beforeModulesRunning runs the phase as beforeModules does, keeping the module
+// it is running in running, when given, so a panic can be told whose it was.
+func beforeModulesRunning(options *EvaluateOptions, modules []*FeaturevisorModule, running **FeaturevisorModule) {
 	var public EvaluateOptions
 	ran := false
 	for _, module := range modules {
 		if module.BeforeEvaluation == nil {
 			continue
+		}
+		if running != nil {
+			*running = module
 		}
 		if !ran {
 			public = publicModuleOptions(*options)
@@ -295,8 +304,12 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 			delete(opts.session.frames, originalFrame)
 		}
 	}()
+	// completed tells a return from a panic, a nil one included, which recover
+	// cannot tell apart from no panic when GODEBUG has panicnil=1.
+	completed := false
 	defer func() {
-		if r := recover(); r != nil {
+		if !completed {
+			r := recover()
 			// Return error evaluation when panic occurs (matching TypeScript behavior)
 			// A failed evaluation is named as a successful one would be.
 			evaluation = Evaluation{
@@ -375,6 +388,7 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 	// A dependency that failed fails the evaluation that asked for it, so this
 	// one did not complete: no default and no AfterEvaluation.
 	if evaluation.Reason == EvaluationReasonError && isDependencyFailure(evaluation.Error) {
+		completed = true
 		return evaluation
 	}
 
@@ -399,6 +413,7 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 		evaluation.VariableValue = normalizedGetterValue(evaluation, options.diagnosticReporter)
 		evaluation.getterValueNormalized = true
 	}
+	completed = true
 	return evaluation
 }
 
@@ -885,10 +900,13 @@ func evaluateGlobalVariable(options EvaluateOptions) Evaluation {
 	return base
 }
 
-// evaluate evaluates a feature
+// evaluate evaluates a feature, and answers error for a panic in its
+// evaluation, such as a module's bucket hooks', a nil one included.
 func evaluate(options EvaluateOptions) (evaluation Evaluation) {
+	completed := false
 	defer func() {
-		if r := recover(); r != nil {
+		if !completed {
+			r := recover()
 			// Return an error evaluation. evaluateWithModules reports dependency
 			// failures once, for the public call.
 			evaluation = Evaluation{
@@ -905,7 +923,13 @@ func evaluate(options EvaluateOptions) (evaluation Evaluation) {
 			}
 		}
 	}()
+	evaluation = evaluateFeature(options)
+	completed = true
+	return evaluation
+}
 
+// evaluateFeature evaluates a feature, its variation or one of its variables.
+func evaluateFeature(options EvaluateOptions) (evaluation Evaluation) {
 	// feature not found
 	feature := options.instanceEvaluationDataProvider.getFeatureForEvaluation(options.FeatureKey)
 	if feature == nil {
