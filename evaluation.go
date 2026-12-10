@@ -1,5 +1,10 @@
 package featurevisor
 
+import (
+	"encoding/json"
+	"errors"
+)
+
 // EvaluationReason represents the reason for an evaluation result
 type EvaluationReason string
 
@@ -86,4 +91,37 @@ type Evaluation struct {
 
 	variableValueSet      bool
 	getterValueNormalized bool
+}
+
+// evaluationFields is an Evaluation's fields without its JSON methods.
+type evaluationFields Evaluation
+
+// MarshalJSON writes an evaluation as JavaScript writes one, its Error as the
+// error's message, since an error value has no fields JSON can write.
+func (e Evaluation) MarshalJSON() ([]byte, error) {
+	written := struct {
+		evaluationFields
+		Error string `json:"error,omitempty"`
+	}{evaluationFields: evaluationFields(e)}
+	if e.Error != nil {
+		written.Error = e.Error.Error()
+	}
+	return json.Marshal(written)
+}
+
+// UnmarshalJSON reads an evaluation MarshalJSON wrote, its Error an error with
+// the message written.
+func (e *Evaluation) UnmarshalJSON(data []byte) error {
+	var read struct {
+		evaluationFields
+		Error *string `json:"error"`
+	}
+	if err := json.Unmarshal(data, &read); err != nil {
+		return err
+	}
+	*e = Evaluation(read.evaluationFields)
+	if read.Error != nil {
+		e.Error = errors.New(*read.Error)
+	}
+	return nil
 }

@@ -1629,3 +1629,29 @@ func TestOneModuleNameFromManyGoroutinesIsSetUpOnce(t *testing.T) {
 		t.Fatal("a module whose Setup failed kept its name")
 	}
 }
+
+// An evaluation's JSON is written as JavaScript writes one, its error as the
+// error's message, and reads back with that message.
+func TestAnEvaluationWritesItsErrorAsItsMessage(t *testing.T) {
+	f, _, _ := contractSetup(t)
+	evaluation := f.EvaluateFlag("loop")
+
+	encoded, err := json.Marshal(evaluation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != `{"type":"flag","key":"loop","featureKey":"loop","reason":"error","error":"Circular dependency"}` {
+		t.Fatalf("encoded as %s", encoded)
+	}
+	var decoded Evaluation
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Key != "loop" || decoded.Reason != EvaluationReasonError || decoded.Error == nil || decoded.Error.Error() != "Circular dependency" {
+		t.Fatalf("decoded %+v", decoded)
+	}
+	variable, _ := json.Marshal(f.EvaluateVariable("plain", "limit"))
+	if !strings.Contains(string(variable), `"variableSchema":{`) || strings.Contains(string(variable), `"error"`) {
+		t.Fatalf("expected a feature's fields at the top level and no error, got %s", variable)
+	}
+}

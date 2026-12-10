@@ -1187,6 +1187,7 @@ Changes in 4.3.0 that an application may notice:
 - A package evaluation's `evaluation_error` reaches the diagnostic handlers of the module that asked too.
 - An evaluation that fails while evaluating, such as when a module's `BucketKey` panics, no longer reaches `AfterEvaluation`, and keeps the call's default. A variation or a feature's variable whose flag failed so fails too, with the flag's error and reason `error` where it answered `disabled`, and one read reports one `evaluation_error`.
 - A `BeforeEvaluation` that returns the zero `EvaluateOptions` fails the evaluation, naming the module, and a new evaluation an `AfterEvaluation` returns without a `Key` gets the evaluation's before anything sees it.
+- An `Evaluation` written as JSON gives its `error` as the error's message, and reads back.
 - A module whose name another module is setting up, on another goroutine or in its own `Setup`, is a duplicate at once, and its `Setup` never runs.
 
 ### Release notes for 4.2.0
