@@ -134,7 +134,9 @@ func beforeModules(options *EvaluateOptions, modules []*FeaturevisorModule) {
 
 // afterModules runs every module's AfterEvaluation in registration order, the
 // membership read when the phase starts, each given the same options without
-// the SDK's own fields.
+// the SDK's own fields. A module that returns no evaluation, one without a Type,
+// fails the evaluation as a panic does, rather than reaching the caller as
+// nothing.
 func afterModules(evaluation *Evaluation, options *EvaluateOptions, modules []*FeaturevisorModule) {
 	var public EvaluateOptions
 	ran := false
@@ -147,7 +149,18 @@ func afterModules(evaluation *Evaluation, options *EvaluateOptions, modules []*F
 			ran = true
 		}
 		*evaluation = module.AfterEvaluation(*evaluation, public)
+		if evaluation.Type == "" {
+			panic(fmt.Errorf("afterEvaluation of %s returned no evaluation", moduleNameOr(module)))
+		}
 	}
+}
+
+// moduleNameOr names a module in an error, or says it has no name.
+func moduleNameOr(module *FeaturevisorModule) string {
+	if module.Name != "" {
+		return module.Name
+	}
+	return "a module"
 }
 
 // evaluationSeen is what an evaluation tells its observers: whether it is one

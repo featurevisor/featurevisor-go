@@ -1130,3 +1130,35 @@ func TestADependencyReadTwiceIsObservedOnceWithANilOrEmptyContext(t *testing.T) 
 		})
 	}
 }
+
+// An AfterEvaluation that returns no evaluation, the zero Evaluation, fails the
+// evaluation, a getter's and a package's alike, as JavaScript fails one that
+// returns nothing.
+func TestAnAfterEvaluationThatReturnsNoEvaluationFailsTheEvaluation(t *testing.T) {
+	recorder := &contractRecorder{}
+	f, api, count := contractSetup(t,
+		&FeaturevisorModule{Name: "forgetful", AfterEvaluation: func(Evaluation, EvaluateOptions) Evaluation { return Evaluation{} }},
+		&FeaturevisorModule{Name: "audit", ObserveEvaluation: recorder.observe},
+	)
+
+	flag := f.EvaluateFlag("paid")
+	if value := f.GetGlobalVariable("theme"); value != nil {
+		t.Fatalf("a failed global variable has no value, got %v", value)
+	}
+	answer := api.Evaluate(PackageEvaluationRequest{Type: "test", Key: "first"}, func(PackageEvaluationScope) (PackageAnswer, error) {
+		return PackageAnswer{Reason: "answered"}, nil
+	})
+
+	for _, evaluation := range []Evaluation{flag, answer} {
+		if evaluation.Reason != EvaluationReasonError || evaluation.Error == nil || !strings.Contains(evaluation.Error.Error(), "afterEvaluation of forgetful returned no evaluation") {
+			t.Fatalf("expected the evaluation to fail, got %+v", evaluation)
+		}
+	}
+	if flag.Key != "paid" || answer.Key != "first" {
+		t.Fatalf("expected the failures named, got %q and %q", flag.Key, answer.Key)
+	}
+	if count("evaluation_error") != 3 {
+		t.Fatalf("expected three evaluation_error, got %d", count("evaluation_error"))
+	}
+	expectList(t, "observed", recorder.list(), "flag paid error application", "variable theme error application", "test first error application")
+}
