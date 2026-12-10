@@ -360,6 +360,7 @@ func (mm *modulesManager) Add(module *FeaturevisorModule) FeaturevisorUnsubscrib
 			return existingModule != module
 		}))
 		mm.mu.Unlock()
+		mm.forgetObserverFailures(module)
 		if mm.clearModuleDiagnosticSubscriptions != nil {
 			mm.clearModuleDiagnosticSubscriptions(module)
 		}
@@ -410,6 +411,7 @@ func (mm *modulesManager) Remove(name string) {
 
 	mm.publish(keptModules)
 	mm.mu.Unlock()
+	mm.forgetObserverFailures(removedModules...)
 
 	if mm.clearModuleDiagnosticSubscriptions != nil {
 		for _, module := range removedModules {
@@ -439,6 +441,7 @@ func (mm *modulesManager) CloseAll() {
 	modules := mm.list.Load().all
 	mm.list.Store(emptyModuleList)
 	mm.mu.Unlock()
+	mm.forgetObserverFailures(modules...)
 
 	for _, module := range modules {
 		if mm.clearModuleDiagnosticSubscriptions != nil {
@@ -505,6 +508,39 @@ func (mm *modulesManager) firstObserverFailure(module *FeaturevisorModule, gener
 	}
 	mm.failedObservers = append(mm.failedObservers, module)
 	return true
+}
+
+// forgetObserverFailures lets go of the failures recorded for modules that were
+// removed, so the record never holds a module the instance no longer has.
+func (mm *modulesManager) forgetObserverFailures(modules ...*FeaturevisorModule) {
+	mm.failedMu.Lock()
+	defer mm.failedMu.Unlock()
+	if len(mm.failedObservers) == 0 {
+		return
+	}
+	kept := mm.failedObservers[:0:0]
+	for _, failed := range mm.failedObservers {
+		removed := false
+		for _, module := range modules {
+			removed = removed || failed == module
+		}
+		if !removed {
+			kept = append(kept, failed)
+		}
+	}
+	mm.failedObservers = kept
+}
+
+// datafileSet lets go of the failures recorded for datafiles before the one of
+// a generation, as JavaScript clears its record when a datafile is set. A failure
+// already recorded for that datafile or a later one stays.
+func (mm *modulesManager) datafileSet(generation uint64) {
+	mm.failedMu.Lock()
+	defer mm.failedMu.Unlock()
+	if mm.failedGeneration < generation {
+		mm.failedGeneration = generation
+		mm.failedObservers = nil
+	}
 }
 
 func filterModules(

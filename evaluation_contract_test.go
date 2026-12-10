@@ -1261,3 +1261,39 @@ func TestReadNamesTheModuleWhoseBeforeEvaluationPanicked(t *testing.T) {
 		t.Fatalf("expected the read to go on and report the module that panicked, got %v and %+v", matched, reported)
 	}
 }
+
+// The record of observers that panicked lets go of a module once it is removed,
+// and of every module once a new datafile is set, as JavaScript's does.
+func TestTheObserverFailureRecordHoldsNoRemovedModule(t *testing.T) {
+	broken := func(name string) *FeaturevisorModule {
+		return &FeaturevisorModule{Name: name, ObserveEvaluation: func(Evaluation, ObserveEvaluationOptions) { panic("observer failed") }}
+	}
+	f, _, count := contractSetup(t)
+	remove := f.AddModule(broken("first"))
+	f.AddModule(broken("second"))
+	f.IsEnabled("paid")
+	failures := func() int {
+		f.modulesManager.failedMu.Lock()
+		defer f.modulesManager.failedMu.Unlock()
+		return len(f.modulesManager.failedObservers)
+	}
+	if failures() != 2 || count("module_observer_error") != 2 {
+		t.Fatalf("expected two failures recorded and reported, got %d and %d", failures(), count("module_observer_error"))
+	}
+
+	remove()
+	if failures() != 1 {
+		t.Fatalf("expected the removed module's failure let go, %d left", failures())
+	}
+	f.RemoveModule("second")
+	if failures() != 0 {
+		t.Fatalf("expected no failure left, %d left", failures())
+	}
+
+	f.AddModule(broken("third"))
+	f.IsEnabled("paid")
+	f.SetDatafile(contractDatafile("2"), true)
+	if failures() != 0 {
+		t.Fatalf("expected a new datafile to clear the record, %d left", failures())
+	}
+}

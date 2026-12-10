@@ -328,6 +328,7 @@ func (i *Featurevisor) SetDatafile(datafile interface{}, replace ...bool) bool {
 	i.instanceEvaluationDataProvider = newInstanceEvaluationDataProvider
 	i.stateGeneration.Add(1)
 	i.stateMu.Unlock()
+	i.modulesManager.datafileSet(newInstanceEvaluationDataProvider.generation)
 
 	for _, diagnostic := range normalizationErrors {
 		i.reportDiagnostic(diagnostic, nil)
@@ -543,7 +544,7 @@ func (i *Featurevisor) Close() {
 	provider := i.instanceEvaluationDataProvider
 	i.stateMu.Unlock()
 	i.modulesManager.CloseAll()
-	i.setModuleDiagnosticSubscriptions(nil)
+	i.changeModuleDiagnosticSubscriptions(func([]moduleDiagnosticSubscription) []moduleDiagnosticSubscription { return nil })
 	provider.closeExpressionCache()
 	i.emitter.ClearAll()
 }
