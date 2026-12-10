@@ -15,16 +15,40 @@ type observationsCase struct {
 	Modules        []map[string]json.RawMessage `json:"modules"`
 	ObserveContext []string                     `json:"observeContext"`
 	Calls          []struct {
-		Method   string          `json:"method"`
-		Args     []interface{}   `json:"args"`
-		Child    Context         `json:"child"`
-		Revision string          `json:"revision"`
-		Entry    *observedEntry  `json:"entry"`
-		Value    json.RawMessage `json:"value"`
+		Method   string               `json:"method"`
+		Args     []interface{}        `json:"args"`
+		Child    Context              `json:"child"`
+		Revision string               `json:"revision"`
+		Entry    *observedEntry       `json:"entry"`
+		Options  *observationsOptions `json:"options"`
+		Value    json.RawMessage      `json:"value"`
 	} `json:"calls"`
 	Observations    json.RawMessage `json:"observations"`
 	AfterEvaluation json.RawMessage `json:"afterEvaluation"`
 	Diagnostics     []string        `json:"diagnostics"`
+}
+
+// observationsOptions are the getter options a call passes, after its keys and its context.
+type observationsOptions struct {
+	DefaultVariationValue *string          `json:"defaultVariationValue"`
+	DefaultVariableValue  *json.RawMessage `json:"defaultVariableValue"`
+}
+
+func (o *observationsOptions) overrides(t *testing.T) OverrideOptions {
+	t.Helper()
+	options := OverrideOptions{}
+	if o == nil {
+		return options
+	}
+	if o.DefaultVariationValue != nil {
+		value := VariationValue(*o.DefaultVariationValue)
+		options.DefaultVariationValue = &value
+	}
+	if o.DefaultVariableValue != nil {
+		options.DefaultVariableValue = rawJSON(t, *o.DefaultVariableValue)
+		options.DefaultVariableValueSet = true
+	}
+	return options
 }
 
 type observedEntry struct {
@@ -39,7 +63,7 @@ type observedEntry struct {
 // a fixture that grows fails clearly rather than as a module the runner built wrong.
 var observationsModuleParts = map[string][]string{
 	"beforeEvaluation":  {"context", "throwFor", "featureKey"},
-	"afterEvaluation":   {"type", "set"},
+	"afterEvaluation":   {"type", "set", "throwFor"},
 	"bucketKey":         {"throws"},
 	"observeEvaluation": {"throws"},
 }
@@ -55,8 +79,12 @@ type observationsModuleSpec struct {
 		FeatureKey map[string]string `json:"featureKey"`
 	} `json:"beforeEvaluation"`
 	AfterEvaluation *struct {
-		Type string                     `json:"type"`
-		Set  map[string]json.RawMessage `json:"set"`
+		Type     string                     `json:"type"`
+		Set      map[string]json.RawMessage `json:"set"`
+		ThrowFor *struct {
+			Type string `json:"type"`
+			Key  string `json:"key"`
+		} `json:"throwFor"`
 	} `json:"afterEvaluation"`
 	BucketKey *struct {
 		Throws bool `json:"throws"`
@@ -111,6 +139,9 @@ func observationsModule(index int, spec observationsModuleSpec) *FeaturevisorMod
 			if key == "" {
 				key = options.Key
 			}
+			if key == "" && options.GlobalVariable && options.VariableKey != nil {
+				key = string(*options.VariableKey)
+			}
 			if before.ThrowFor != nil && string(options.Type) == before.ThrowFor.Type && key == before.ThrowFor.Key {
 				panic("module failed")
 			}
@@ -132,7 +163,10 @@ func observationsModule(index int, spec observationsModuleSpec) *FeaturevisorMod
 	}
 	if after := spec.AfterEvaluation; after != nil {
 		module.AfterEvaluation = func(evaluation Evaluation, options EvaluateOptions) Evaluation {
-			if string(evaluation.Type) != after.Type {
+			if after.ThrowFor != nil && string(evaluation.Type) == after.ThrowFor.Type && evaluation.Key == after.ThrowFor.Key {
+				panic("module failed")
+			}
+			if after.Type == "" || string(evaluation.Type) != after.Type {
 				return evaluation
 			}
 			for field, raw := range after.Set {
@@ -346,7 +380,7 @@ func TestObservationsConformance(t *testing.T) {
 					}
 					value = answer
 				default:
-					value = observationsGetterCall(t, f, call.Method, call.Args, call.Child)
+					value = observationsGetterCall(t, f, call.Method, call.Args, call.Child, call.Options.overrides(t))
 				}
 				if len(call.Value) > 0 {
 					if got, want := asJSON(t, value), rawJSON(t, call.Value); !reflect.DeepEqual(got, want) {
@@ -380,7 +414,7 @@ func TestObservationsConformance(t *testing.T) {
 
 // observationsGetterCall makes a getter call of the fixture, on a child spawned
 // with its context when the call gives one.
-func observationsGetterCall(t *testing.T, f *Featurevisor, method string, args []interface{}, child Context) interface{} {
+func observationsGetterCall(t *testing.T, f *Featurevisor, method string, args []interface{}, child Context, options OverrideOptions) interface{} {
 	t.Helper()
 	text := func(index int) string {
 		value, _ := args[index].(string)
@@ -400,6 +434,7 @@ func observationsGetterCall(t *testing.T, f *Featurevisor, method string, args [
 		// In the order the call gives them.
 		return context, keys
 	}
+	// A call's options come after its keys and its context, an empty context when args give none.
 	if child != nil {
 		c := f.Spawn(child)
 		defer c.Close()
@@ -407,12 +442,12 @@ func observationsGetterCall(t *testing.T, f *Featurevisor, method string, args [
 		case "isEnabled":
 			return c.IsEnabled(text(0))
 		case "getVariation":
-			return c.GetVariation(text(0))
+			return c.GetVariation(text(0), Context{}, options)
 		case "getVariable":
 			if len(args) == 1 {
-				return c.GetGlobalVariable(text(0))
+				return c.GetGlobalVariable(text(0), Context{}, options)
 			}
-			return c.GetVariable(text(0), text(1))
+			return c.GetVariable(text(0), text(1), Context{}, options)
 		case "getFeatureEvaluations":
 			context, keys := bulk()
 			return c.GetFeatureEvaluations(context, keys, OverrideOptions{})
@@ -425,12 +460,12 @@ func observationsGetterCall(t *testing.T, f *Featurevisor, method string, args [
 		case "isEnabled":
 			return f.IsEnabled(text(0))
 		case "getVariation":
-			return f.GetVariation(text(0))
+			return f.GetVariation(text(0), Context{}, options)
 		case "getVariable":
 			if len(args) == 1 {
-				return f.GetGlobalVariable(text(0))
+				return f.GetGlobalVariable(text(0), Context{}, options)
 			}
-			return f.GetVariable(text(0), text(1))
+			return f.GetVariable(text(0), text(1), Context{}, options)
 		case "getFeatureEvaluations":
 			context, keys := bulk()
 			return f.GetFeatureEvaluations(context, keys, OverrideOptions{})

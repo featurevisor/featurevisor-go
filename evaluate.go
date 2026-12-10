@@ -337,6 +337,9 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 	// completed tells a return from a panic, a nil one included, which recover
 	// cannot tell apart from no panic when GODEBUG has panicnil=1.
 	completed := false
+	// options is the evaluation's options once BeforeEvaluation has run, and the
+	// caller's until then, so a failure in that phase gives the caller's defaults.
+	options := opts
 	defer func() {
 		if !completed {
 			r := recover()
@@ -350,6 +353,8 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 				Reason:      EvaluationReasonError,
 				Error:       evaluationPanicError(r),
 			}
+			// The call's default applies whatever failed.
+			applyCallDefaults(&evaluation, options)
 			if !isDependencyFailure(evaluation.Error) {
 				opts.diagnosticReporter.Error("panic during evaluation", logDetails{
 					"error": r,
@@ -377,7 +382,6 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 	modulesManager := opts.modulesManager
 	modules := modulesManager.GetAll()
 
-	options := opts
 	beforeModules(&options, modules)
 	seen.named = options.evaluateParams
 	seen.context = options.Context
@@ -416,26 +420,15 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 	evaluation.Key = evaluationKey(options.evaluateParams)
 
 	// A dependency that failed fails the evaluation that asked for it, so this
-	// one did not complete: no default and no AfterEvaluation.
+	// one did not complete: no AfterEvaluation, and the call's default as for
+	// every failure.
 	if evaluation.Reason == EvaluationReasonError && isDependencyFailure(evaluation.Error) {
+		applyCallDefaults(&evaluation, options)
 		completed = true
 		return evaluation
 	}
 
-	// default: variation
-	if options.DefaultVariationValue != nil &&
-		evaluation.Type == EvaluationTypeVariation &&
-		evaluation.VariationValue == nil {
-		evaluation.VariationValue = options.DefaultVariationValue
-	}
-
-	// default: variable
-	if options.DefaultVariableValueSet &&
-		evaluation.Type == EvaluationTypeVariable &&
-		!evaluation.variableValueSet && evaluation.VariableValue == nil {
-		evaluation.VariableValue = options.DefaultVariableValue
-		evaluation.variableValueSet = true
-	}
+	applyCallDefaults(&evaluation, options)
 
 	// Only an evaluation that completes goes to AfterEvaluation. One that failed
 	// while evaluating, such as when a module's BucketKey panicked, keeps the
@@ -453,6 +446,25 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 	}
 	completed = true
 	return evaluation
+}
+
+// applyCallDefaults gives a variation or a variable with no value the call's
+// default, one that failed wherever it failed or one with nothing to serve.
+func applyCallDefaults(evaluation *Evaluation, options EvaluateOptions) {
+	// default: variation
+	if options.DefaultVariationValue != nil &&
+		evaluation.Type == EvaluationTypeVariation &&
+		evaluation.VariationValue == nil {
+		evaluation.VariationValue = options.DefaultVariationValue
+	}
+
+	// default: variable
+	if options.DefaultVariableValueSet &&
+		evaluation.Type == EvaluationTypeVariable &&
+		!evaluation.variableValueSet && evaluation.VariableValue == nil {
+		evaluation.VariableValue = options.DefaultVariableValue
+		evaluation.variableValueSet = true
+	}
 }
 
 func cleanRequiredFeatureDependencies(dependencies evaluateDependencies) evaluateDependencies {

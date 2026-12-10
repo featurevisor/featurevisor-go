@@ -1820,3 +1820,87 @@ func TestADependencyReadTwiceIsObservedOnceWhateverCollectionTheContextHolds(t *
 		})
 	}
 }
+
+// contractReader is what an instance and a child share to read a variation or a variable.
+type contractReader interface {
+	EvaluateVariation(string, ...interface{}) Evaluation
+	GetVariation(string, ...interface{}) *string
+	EvaluateVariable(string, VariableKey, ...interface{}) Evaluation
+	GetVariable(string, string, ...interface{}) VariableValue
+	EvaluateGlobalVariable(string, ...interface{}) Evaluation
+	GetGlobalVariable(string, ...interface{}) VariableValue
+}
+
+// A failed variation or variable gives the call's default whatever failed, a
+// module's AfterEvaluation, its BeforeEvaluation for a global variable, or the
+// dependency session, and the detailed evaluation carries it with reason error.
+func TestAFailedVariationOrVariableGivesTheCallsDefaultWhateverFailed(t *testing.T) {
+	failing := &FeaturevisorModule{
+		Name: "failing",
+		BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
+			if options.GlobalVariable {
+				panic("before failed")
+			}
+			return options
+		},
+		AfterEvaluation: func(evaluation Evaluation, _ EvaluateOptions) Evaluation {
+			if evaluation.Type == EvaluationTypeVariation || evaluation.Key == "plain" {
+				panic("after failed")
+			}
+			return evaluation
+		},
+	}
+	f, _, _ := contractSetup(t, failing)
+	fallback := VariationValue("fallback")
+	variationOptions := OverrideOptions{DefaultVariationValue: &fallback}
+	variableOptions := func(value VariableValue) OverrideOptions {
+		return OverrideOptions{DefaultVariableValue: value, DefaultVariableValueSet: true}
+	}
+
+	for name, children := range map[string]func() contractReader{
+		"instance": func() contractReader { return f },
+		"child":    func() contractReader { return f.Spawn(Context{}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			reader := children()
+
+			variation := reader.EvaluateVariation("plain", Context{}, variationOptions)
+			if variation.Reason != EvaluationReasonError || variation.VariationValue == nil || *variation.VariationValue != "fallback" {
+				t.Fatalf("the detailed variation was %+v", variation)
+			}
+			if got := reader.GetVariation("plain", Context{}, variationOptions); got == nil || *got != "fallback" {
+				t.Fatalf("the variation was %v", got)
+			}
+			if got := reader.GetVariation("plain"); got != nil {
+				t.Fatalf("without a default the variation was %v", *got)
+			}
+
+			limit := reader.EvaluateVariable("plain", "limit", Context{}, variableOptions(3))
+			if limit.Reason != EvaluationReasonError || limit.VariableValue != 3 {
+				t.Fatalf("the detailed variable was %+v", limit)
+			}
+			if got := reader.GetVariable("plain", "limit", Context{}, variableOptions(3)); got != 3 {
+				t.Fatalf("the variable was %v", got)
+			}
+			if got := reader.GetVariable("plain", "limit"); got != nil {
+				t.Fatalf("without a default the variable was %v", got)
+			}
+
+			theme := reader.EvaluateGlobalVariable("theme", Context{}, variableOptions("dark"))
+			if theme.Reason != EvaluationReasonError || theme.VariableValue != "dark" {
+				t.Fatalf("the detailed global variable was %+v", theme)
+			}
+			if got := reader.GetGlobalVariable("theme", Context{}, variableOptions("dark")); got != "dark" {
+				t.Fatalf("the global variable was %v", got)
+			}
+			if got := reader.GetGlobalVariable("theme"); got != nil {
+				t.Fatalf("without a default the global variable was %v", got)
+			}
+
+			// A dependency cycle fails the evaluation that asked for it.
+			if got := reader.GetVariation("loop", Context{}, variationOptions); got == nil || *got != "fallback" {
+				t.Fatalf("the variation of a cycle was %v", got)
+			}
+		})
+	}
+}
