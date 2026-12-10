@@ -668,8 +668,8 @@ auditModule := &featurevisor.FeaturevisorModule{
 
 Every evaluation runs four phases, once each: every module's `BeforeEvaluation` in registration order, the evaluation itself, every module's `AfterEvaluation`, then every module's `ObserveEvaluation`. That holds for flags, variations, both kinds of variable and a package's evaluations, such as a [schema](#schemas) validation, whose `Type` is `schema` and whose `Key` is the schema's, with no `FeatureKey`. A variable evaluation without a `FeatureKey` is a global one. Check `Type` before reading or changing the rest.
 
-- `BeforeEvaluation` can change the options, such as the context. When one module panics, none of the phase's changes apply, and the evaluation fails with reason `error`, named as asked.
-- `AfterEvaluation` can replace the result. It runs only for an evaluation that completes, so it never gets one that failed.
+- `BeforeEvaluation` can change the options by returning them changed, with a new `Context` map when it changes the context, as above, never by writing into the map it gets: one call's evaluations may share a context. When one module panics, none of the phase's changes apply, and the evaluation fails with reason `error`, named as asked. One that returns no options, the zero `EvaluateOptions`, fails the evaluation as a panic does, naming the module.
+- `AfterEvaluation` can replace the result by returning a changed copy, never by writing into the maps or slices of the one it gets, since a package may share its `Details` between evaluations. A new evaluation without a `Key` gets the evaluation's. It runs only for an evaluation that completes, so it never gets one that failed, in a module's phase or while evaluating, such as when a module's `BucketKey` panics, though the call's default still applies to that one. One that returns the zero `Evaluation` fails the evaluation.
 - `ObserveEvaluation` sees what the caller gets, errors included, once the evaluation and its dependencies are done. `options.Source` is `EvaluationSourceApplication`, `EvaluationSourceDependency` for a read another evaluation asked for, or `EvaluationSourceBulk` for the reads `GetFeatureEvaluations` and `GetVariableEvaluations` make, and `options.Context` is the context after every `BeforeEvaluation`. The evaluation and the context are the caller's own and shared: keep them, and read them from any goroutine, but never change them. A panic in it changes nothing and is reported once per module and datafile as `module_observer_error`, at `error`. Set it before adding the module. An observer that calls a getter observes that read too, so guard against reading again from inside it.
 
 The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
@@ -682,7 +682,7 @@ If `Setup` panics, the module is not registered. The SDK removes the diagnostic 
 
 When tracking consumed evaluations, skip eligibility checks, not every read with `DependencyOf`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs and purpose are memoized, so callbacks can run fewer times than there are reads. Return the same result for the same input during one evaluation, and pass values that change through the context. A context of more than 10,000 values, or one holding a value the SDK cannot copy, such as a function, is not memoized, so its repeated reads run every phase each time.
 
-A dependency is observed as an evaluation of its own, with `EvaluationSourceDependency`, before the evaluation that asked for it. One that fails is not observed, since its failure fails the evaluation that asked for it.
+A dependency is observed as an evaluation of its own, with `EvaluationSourceDependency`, before the evaluation that asked for it, and once for each evaluation that reads it, since a module may answer it differently for each. One that fails is not observed, since its failure fails the evaluation that asked for it.
 
 ### Register a module
 
@@ -1185,6 +1185,8 @@ Changes in 4.3.0 that an application may notice:
 - A panic with nil fails an evaluation as any panic does, even with `GODEBUG` set to `panicnil=1`.
 - A schema validation whose condition fails, such as one reading a dependency cycle, fails the value closed with a `refineError`, where that condition only failed itself before.
 - A package evaluation's `evaluation_error` reaches the diagnostic handlers of the module that asked too.
+- An evaluation that fails while evaluating, such as when a module's `BucketKey` panics, no longer reaches `AfterEvaluation`, and keeps the call's default. A variation or a feature's variable whose flag failed so fails too, with the flag's error and reason `error` where it answered `disabled`, and one read reports one `evaluation_error`.
+- A `BeforeEvaluation` that returns the zero `EvaluateOptions` fails the evaluation, naming the module, and a new evaluation an `AfterEvaluation` returns without a `Key` gets the evaluation's before anything sees it.
 
 ### Release notes for 4.2.0
 

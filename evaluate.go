@@ -19,6 +19,12 @@ type variableRequirementInputError struct{ message string }
 func (e variableRequirementInputError) Error() string { return e.message }
 
 func evaluationPanicError(recovered interface{}) error {
+	if failed, ok := recovered.(failedFlag); ok {
+		return failed.err
+	}
+	if err, ok := recovered.(moduleResultError); ok {
+		return err
+	}
 	if err, ok := recovered.(error); ok {
 		var dependency dependencyError
 		if errors.As(err, &dependency) {
@@ -133,6 +139,9 @@ func beforeModulesRunning(options *EvaluateOptions, modules []*FeaturevisorModul
 		// How the evaluation was reached is the SDK's to say, so each module sees it as it was.
 		dependencyOf, purpose := public.DependencyOf, public.DependencyPurpose
 		public = module.BeforeEvaluation(public)
+		if noOptions(&public) {
+			panic(moduleResultError{message: "beforeEvaluation of " + moduleNameOr(module) + " returned no options"})
+		}
 		public.DependencyOf, public.DependencyPurpose = dependencyOf, purpose
 	}
 	if ran {
@@ -141,14 +150,32 @@ func beforeModulesRunning(options *EvaluateOptions, modules []*FeaturevisorModul
 	}
 }
 
+// noOptions reports whether a module's BeforeEvaluation returned no options,
+// the zero EvaluateOptions, which a Go hook returns where a JavaScript one
+// returns nothing. Options a module builds of its own, with a context or a
+// name, are options. Only options without a Type are looked at further.
+func noOptions(options *EvaluateOptions) bool {
+	return options.Type == "" && options.Key == "" && options.FeatureKey == "" && options.VariableKey == nil &&
+		!options.GlobalVariable && options.Context == nil && options.DependencyOf == nil && options.DependencyPurpose == "" &&
+		options.DefaultVariationValue == nil && options.DefaultVariableValue == nil && !options.DefaultVariableValueSet
+}
+
+// moduleResultError fails an evaluation whose module returned nothing from a
+// hook, as the SDK says rather than as a panic of the module's.
+type moduleResultError struct{ message string }
+
+func (e moduleResultError) Error() string { return e.message }
+
 // afterModules runs every module's AfterEvaluation in registration order, the
 // membership read when the phase starts, each given the same options without
 // the SDK's own fields. A module that returns no evaluation, one without a Type,
 // fails the evaluation as a panic does, rather than reaching the caller as
-// nothing.
+// nothing. A new evaluation without a Key gets the evaluation's key before
+// anything else sees it.
 func afterModules(evaluation *Evaluation, options *EvaluateOptions, modules []*FeaturevisorModule) {
 	var public EvaluateOptions
 	ran := false
+	key := evaluation.Key
 	for _, module := range modules {
 		if module.AfterEvaluation == nil {
 			continue
@@ -159,7 +186,10 @@ func afterModules(evaluation *Evaluation, options *EvaluateOptions, modules []*F
 		}
 		*evaluation = module.AfterEvaluation(*evaluation, public)
 		if evaluation.Type == "" {
-			panic(fmt.Errorf("afterEvaluation of %s returned no evaluation", moduleNameOr(module)))
+			panic(moduleResultError{message: "afterEvaluation of " + moduleNameOr(module) + " returned no evaluation"})
+		}
+		if evaluation.Key == "" {
+			evaluation.Key = key
 		}
 	}
 }
@@ -405,6 +435,14 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 		!evaluation.variableValueSet && evaluation.VariableValue == nil {
 		evaluation.VariableValue = options.DefaultVariableValue
 		evaluation.variableValueSet = true
+	}
+
+	// Only an evaluation that completes goes to AfterEvaluation. One that failed
+	// while evaluating, such as when a module's BucketKey panicked, keeps the
+	// call's default and is seen by observers alone, as every failure is.
+	if evaluation.Reason == EvaluationReasonError {
+		completed = true
+		return evaluation
 	}
 
 	// run after modules
@@ -901,8 +939,21 @@ func evaluateGlobalVariable(options EvaluateOptions) Evaluation {
 }
 
 // evaluate evaluates a feature, and answers error for a panic in its
-// evaluation, such as a module's bucket hooks', a nil one included.
-func evaluate(options EvaluateOptions) (evaluation Evaluation) {
+// evaluation, such as a module's bucket hooks', a nil one included, reported
+// once.
+func evaluate(options EvaluateOptions) Evaluation {
+	return evaluateReporting(options, true)
+}
+
+// failedFlag carries the failure of the flag a variation or a variable reads
+// first, which fails that evaluation, so it is reported once, by that
+// evaluation, and keeps its own error.
+type failedFlag struct{ err error }
+
+// evaluateReporting evaluates a feature as evaluate does, reporting a failure
+// only when report is set. The flag a variation or a variable reads first is
+// not reported, since its failure fails that evaluation, which reports it.
+func evaluateReporting(options EvaluateOptions, report bool) (evaluation Evaluation) {
 	completed := false
 	defer func() {
 		if !completed {
@@ -916,7 +967,10 @@ func evaluate(options EvaluateOptions) (evaluation Evaluation) {
 				Reason:      EvaluationReasonError,
 				Error:       evaluationPanicError(r),
 			}
-			if !isDependencyFailure(evaluation.Error) {
+			if report && !isDependencyFailure(evaluation.Error) {
+				if failed, isFlag := r.(failedFlag); isFlag {
+					r = failed.err
+				}
 				options.diagnosticReporter.Error("panic in evaluate", logDetails{
 					"panic": r,
 				})
@@ -959,14 +1013,17 @@ func evaluateFeature(options EvaluateOptions) (evaluation Evaluation) {
 	var flag Evaluation
 	if options.Type != EvaluationTypeFlag {
 		// needed by variation and variable evaluations
-		flag = evaluate(EvaluateOptions{
+		flag = evaluateReporting(EvaluateOptions{
 			evaluateParams: evaluateParams{
 				Type:       EvaluationTypeFlag,
 				FeatureKey: options.FeatureKey,
 			},
 			evaluateDependencies: options.evaluateDependencies,
-		})
-		propagateRequirementError(flag)
+		}, false)
+		// A flag that failed fails this evaluation, which reports it once.
+		if flag.Reason == EvaluationReasonError {
+			panic(failedFlag{err: flag.Error})
+		}
 
 		if flag.Enabled == nil || !*flag.Enabled {
 			evaluation = Evaluation{

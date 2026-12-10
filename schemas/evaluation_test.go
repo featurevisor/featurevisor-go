@@ -152,6 +152,33 @@ func TestAValidationAnswersFromWhatAfterEvaluationReturns(t *testing.T) {
 	}
 }
 
+// A module that replaces a validation's evaluation with a new one, copying its
+// fields, keeps its reason text and details, so the value is valid or invalid as
+// it was, and the new evaluation keeps its key for observers.
+func TestAModuleThatCopiesAValidationWholeKeepsItsAnswer(t *testing.T) {
+	observer := &schemaObserver{}
+	s, diagnostics := evaluationSetup(t, false, Options{}, &featurevisor.FeaturevisorModule{
+		Name: "copy",
+		AfterEvaluation: func(evaluation featurevisor.Evaluation, _ featurevisor.EvaluateOptions) featurevisor.Evaluation {
+			return featurevisor.Evaluation{Type: evaluation.Type, Reason: evaluation.Reason, Details: evaluation.Details}
+		},
+	}, observer.module())
+
+	if result := s.Validate("signUp", map[string]any{"email": "ada@example.com"}); !result.Valid() {
+		t.Fatalf("expected valid, got %v", result.Issues)
+	}
+	result := s.Validate("signUp", map[string]any{"email": "a"})
+	if len(result.Issues) != 1 || result.Issues[0].Code != CodeMinLength {
+		t.Fatalf("expected the rule's issue, got %v", result.Issues)
+	}
+	if reasons := observer.reasons(); !reflect.DeepEqual(reasons, []string{"schema signUp valid", "schema signUp invalid"}) {
+		t.Fatalf("observed %v", reasons)
+	}
+	if diagnostics.count("evaluation_error") != 0 {
+		t.Fatalf("expected no evaluation_error, got %d", diagnostics.count("evaluation_error"))
+	}
+}
+
 func TestAMutationWhoseConditionFailsFailsTheValueClosedReportedOnce(t *testing.T) {
 	observer := &schemaObserver{}
 	checked := false

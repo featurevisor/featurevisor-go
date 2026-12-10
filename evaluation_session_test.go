@@ -702,7 +702,8 @@ func TestEvaluationSessionDoesNotExposeRequestInternalsToRetainedModuleOptions(t
 }
 
 func TestEvaluationSessionSnapshotsFlagPointerOperands(t *testing.T) {
-	datafile := `{"schemaVersion":"2","revision":"pointer","segments":{},"features":{"leaf":{},"mutator":{}},"variables":{
+	// Both features evaluate, so AfterEvaluation gets them: one whose bucketBy cannot be read fails, and never reaches it.
+	datafile := `{"schemaVersion":"2","revision":"pointer","segments":{},"features":{"leaf":{"bucketBy":"userId"},"mutator":{"bucketBy":"userId"}},"variables":{
 		"root":{"type":"integer","defaultValue":1,"disabledValue":0,"requiredFeatures":["leaf","mutator","leaf"]}
 	}}`
 	shared := true

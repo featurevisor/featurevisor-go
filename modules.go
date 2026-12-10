@@ -180,13 +180,23 @@ type MatchConditionsOptions struct {
 type FeaturevisorModule struct {
 	Name string `json:"name,omitempty"`
 
-	Setup            func(api FeaturevisorModuleApi)               `json:"setup,omitempty"`
+	Setup func(api FeaturevisorModuleApi) `json:"setup,omitempty"`
+	// BeforeEvaluation runs before every evaluation, in registration order, and
+	// changes it by returning changed options, with a new Context when it changes
+	// the context, never by writing into the map it gets: one call's evaluations
+	// may share a context, and the phase applies whole or not at all only for
+	// what modules return. Returning no options, the zero EvaluateOptions, fails
+	// the evaluation.
 	BeforeEvaluation func(options EvaluateOptions) EvaluateOptions `json:"beforeEvaluation,omitempty"`
 	BucketKey        ConfigureBucketKey                            `json:"bucketKey,omitempty"`
 	BucketValue      ConfigureBucketValue                          `json:"bucketValue,omitempty"`
 	// AfterEvaluation runs after every evaluation that completes, a package's
-	// included, in registration order, and may replace it. Check Type before
-	// changing one.
+	// included, in registration order, and may replace it by returning a new
+	// one, never by changing the maps or slices of the one it gets, since a
+	// package may share its details between evaluations. A new one without a Key
+	// gets the evaluation's. Returning no evaluation, the zero Evaluation, fails
+	// the evaluation. An evaluation that failed, in any phase or while
+	// evaluating, never reaches it. Check Type before changing one.
 	AfterEvaluation func(evaluation Evaluation, options EvaluateOptions) Evaluation `json:"afterEvaluation,omitempty"`
 	// ObserveEvaluation sees every evaluation the caller gets, errors included,
 	// once each, after AfterEvaluation and once the evaluation's dependencies are

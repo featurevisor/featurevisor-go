@@ -40,6 +40,7 @@ type observedEntry struct {
 var observationsModuleParts = map[string][]string{
 	"beforeEvaluation":  {"context", "throwFor", "featureKey"},
 	"afterEvaluation":   {"type", "set"},
+	"bucketKey":         {"throws"},
 	"observeEvaluation": {"throws"},
 }
 
@@ -57,6 +58,9 @@ type observationsModuleSpec struct {
 		Type string                     `json:"type"`
 		Set  map[string]json.RawMessage `json:"set"`
 	} `json:"afterEvaluation"`
+	BucketKey *struct {
+		Throws bool `json:"throws"`
+	} `json:"bucketKey"`
 	ObserveEvaluation *struct {
 		Throws bool `json:"throws"`
 	} `json:"observeEvaluation"`
@@ -144,6 +148,11 @@ func observationsModule(index int, spec observationsModuleSpec) *FeaturevisorMod
 				}
 			}
 			return evaluation
+		}
+	}
+	if spec.BucketKey != nil && spec.BucketKey.Throws {
+		module.BucketKey = func(ConfigureBucketKeyOptions) BucketKey {
+			panic("bucket key failed")
 		}
 	}
 	if spec.ObserveEvaluation != nil && spec.ObserveEvaluation.Throws {
