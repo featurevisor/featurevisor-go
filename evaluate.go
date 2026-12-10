@@ -244,7 +244,8 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 	}
 	if contextSnapshot != nil && opts.session.memo != nil {
 		for _, cached := range opts.session.memo[cacheKey] {
-			if sameContext(cached.context, opts.Context) {
+			// The snapshot was just compared with the context, so an entry kept with it needs no walk.
+			if sameSnapshot(cached.context, contextSnapshot) || sameContext(cached.context, opts.Context) {
 				// The snapshot is private to prerequisite comparisons.
 				return cached.value
 			}
@@ -301,10 +302,10 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 				"error": evaluation.Error,
 			})
 		}
-		var inputError variableRequirementInputError
-		var dependency dependencyError
 		stateStable := opts.stateVersion == nil || opts.stateVersion() == startVersion
-		if cacheable && contextSnapshot != nil && stateStable && sameContext(contextSnapshot, opts.Context) && !errors.As(evaluation.Error, &dependency) && !errors.As(evaluation.Error, &inputError) {
+		// A failure the whole call shares is never remembered. Checked only for an error,
+		// since the check's targets would be allocated on every evaluation otherwise.
+		if cacheable && contextSnapshot != nil && stateStable && sameContext(contextSnapshot, opts.Context) && (evaluation.Error == nil || !isDependencyFailure(evaluation.Error)) {
 			if opts.session.memo == nil {
 				opts.session.memo = make(map[evaluationMemoKey][]evaluationMemoEntry)
 			}
