@@ -1582,3 +1582,50 @@ func TestADependencyIsObservedOnceForEachEvaluationThatReadsIt(t *testing.T) {
 		"flag both rule application",
 	)
 }
+
+// Modules of one name added from many goroutines at once: one is added, and
+// every other is a duplicate whose Setup never runs, since the name is held
+// while the first sets up. A Setup that adds its own name is a duplicate too.
+func TestOneModuleNameFromManyGoroutinesIsSetUpOnce(t *testing.T) {
+	f, _, count := contractSetup(t)
+	var setups, closes, added atomic.Int32
+	var start, done sync.WaitGroup
+	start.Add(1)
+	for index := 0; index < 16; index++ {
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			start.Wait()
+			module := &FeaturevisorModule{
+				Name: "shared",
+				Setup: func(FeaturevisorModuleApi) {
+					setups.Add(1)
+					time.Sleep(time.Millisecond)
+				},
+				Close: func() { closes.Add(1) },
+			}
+			if f.AddModule(module) != nil {
+				added.Add(1)
+			}
+		}()
+	}
+	start.Done()
+	done.Wait()
+
+	if added.Load() != 1 || setups.Load() != 1 || closes.Load() != 0 || count("duplicate_module") != 15 {
+		t.Fatalf("expected one module set up, got %d added, %d setups, %d closes and %d duplicates", added.Load(), setups.Load(), closes.Load(), count("duplicate_module"))
+	}
+
+	inner := false
+	f.AddModule(&FeaturevisorModule{Name: "nested", Setup: func(FeaturevisorModuleApi) {
+		inner = f.AddModule(&FeaturevisorModule{Name: "nested"}) != nil
+	}})
+	if inner || count("duplicate_module") != 16 {
+		t.Fatalf("expected the nested module to be a duplicate, got %v and %d", inner, count("duplicate_module"))
+	}
+	// A module whose Setup panicked lets go of its name.
+	f.AddModule(&FeaturevisorModule{Name: "retried", Setup: func(FeaturevisorModuleApi) { panic("setup failed") }})
+	if f.AddModule(&FeaturevisorModule{Name: "retried"}) == nil {
+		t.Fatal("a module whose Setup failed kept its name")
+	}
+}

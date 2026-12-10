@@ -251,6 +251,11 @@ type modulesManager struct {
 	failedMu         sync.Mutex
 	failedGeneration uint64
 	failedObservers  []*FeaturevisorModule
+
+	// settingUp holds the names of modules whose Setup is running, under mu, so
+	// a module of the same name added meanwhile, from another goroutine or the
+	// Setup itself, is a duplicate at once and never runs its own Setup.
+	settingUp map[string]struct{}
 }
 
 // newModulesManager creates a new modules manager instance.
@@ -288,18 +293,15 @@ func (mm *modulesManager) Add(module *FeaturevisorModule) FeaturevisorUnsubscrib
 		return nil
 	}
 
-	if module.Name != "" {
-		for _, existingModule := range mm.GetAll() {
-			if existingModule.Name == module.Name {
-				mm.reportDiagnostic(FeaturevisorDiagnostic{
-					Level:      LogLevelError,
-					Code:       "duplicate_module",
-					Message:    "Duplicate module name",
-					ModuleName: module.Name,
-				}, nil)
-				return nil
-			}
-		}
+	// The name is held from here until the module is published or its Setup fails.
+	if !mm.holdName(module.Name) {
+		mm.reportDiagnostic(FeaturevisorDiagnostic{
+			Level:      LogLevelError,
+			Code:       "duplicate_module",
+			Message:    "Duplicate module name",
+			ModuleName: module.Name,
+		}, nil)
+		return nil
 	}
 
 	if module.Setup != nil && mm.getModuleApi != nil {
@@ -311,6 +313,7 @@ func (mm *modulesManager) Add(module *FeaturevisorModule) FeaturevisorUnsubscrib
 				if !completed {
 					recovered := recover()
 					setupFailed = true
+					mm.releaseName(module.Name)
 					if mm.clearModuleDiagnosticSubscriptions != nil {
 						mm.clearModuleDiagnosticSubscriptions(module)
 					}
@@ -334,25 +337,13 @@ func (mm *modulesManager) Add(module *FeaturevisorModule) FeaturevisorUnsubscrib
 
 	mm.mu.Lock()
 	current := mm.list.Load().all
-	if module.Name != "" {
-		for _, existingModule := range current {
-			if existingModule.Name == module.Name {
-				mm.mu.Unlock()
-				if mm.clearModuleDiagnosticSubscriptions != nil {
-					mm.clearModuleDiagnosticSubscriptions(module)
-				}
-				mm.reportDiagnostic(FeaturevisorDiagnostic{
-					Level: LogLevelError, Code: "duplicate_module", Message: "Duplicate module name", ModuleName: module.Name,
-				}, nil)
-				mm.closeModule(module)
-				return nil
-			}
-		}
-	}
 	// A new slice on every change, so a list GetAll returned stays as it was.
 	next := make([]*FeaturevisorModule, len(current), len(current)+1)
 	copy(next, current)
 	mm.publish(append(next, module))
+	if module.Name != "" {
+		delete(mm.settingUp, module.Name)
+	}
 	mm.mu.Unlock()
 
 	return func() {
@@ -378,6 +369,40 @@ func (mm *modulesManager) Add(module *FeaturevisorModule) FeaturevisorUnsubscrib
 			mm.closeModule(module)
 		}
 	}
+}
+
+// holdName reserves a module's name until it is published, and reports false
+// when a module of that name is installed or still setting up. A module
+// without a name is never a duplicate.
+func (mm *modulesManager) holdName(name string) bool {
+	if name == "" {
+		return true
+	}
+	mm.mu.Lock()
+	defer mm.mu.Unlock()
+	if _, held := mm.settingUp[name]; held {
+		return false
+	}
+	for _, existingModule := range mm.list.Load().all {
+		if existingModule.Name == name {
+			return false
+		}
+	}
+	if mm.settingUp == nil {
+		mm.settingUp = map[string]struct{}{}
+	}
+	mm.settingUp[name] = struct{}{}
+	return true
+}
+
+// releaseName lets go of a name held for a module whose Setup failed.
+func (mm *modulesManager) releaseName(name string) {
+	if name == "" {
+		return
+	}
+	mm.mu.Lock()
+	delete(mm.settingUp, name)
+	mm.mu.Unlock()
 }
 
 func (mm *modulesManager) closeModule(module *FeaturevisorModule) {
