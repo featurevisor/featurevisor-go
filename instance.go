@@ -57,11 +57,15 @@ type Featurevisor struct {
 	datafile                       DatafileContent
 	instanceEvaluationDataProvider *instanceEvaluationDataProvider
 	modulesManager                 *modulesManager
-	moduleDiagnosticSubscriptions  []moduleDiagnosticSubscription
-	nextModuleDiagnosticID         int
-	emitter                        *emitter
-	closed                         bool
-	stateGeneration                atomic.Uint64
+	// moduleDiagnosticSubscriptions are the modules' diagnostic handlers, a list
+	// nothing changes once published, read without a lock as evaluations report,
+	// and replaced under moduleDiagnosticMu.
+	moduleDiagnosticSubscriptions atomic.Pointer[[]moduleDiagnosticSubscription]
+	moduleDiagnosticMu            sync.Mutex
+	nextModuleDiagnosticID        int
+	emitter                       *emitter
+	closed                        bool
+	stateGeneration               atomic.Uint64
 }
 
 // CreateFeaturevisor creates a new Featurevisor instance.
@@ -525,7 +529,7 @@ func (i *Featurevisor) Close() {
 	provider := i.instanceEvaluationDataProvider
 	i.stateMu.Unlock()
 	i.modulesManager.CloseAll()
-	i.moduleDiagnosticSubscriptions = nil
+	i.setModuleDiagnosticSubscriptions(nil)
 	provider.closeExpressionCache()
 	i.emitter.ClearAll()
 }
@@ -536,12 +540,33 @@ func (i *Featurevisor) receivesDiagnostic(level LogLevel) bool {
 	if shouldLogDiagnostic(i.logLevel, level) {
 		return true
 	}
-	for _, subscription := range i.moduleDiagnosticSubscriptions {
+	for _, subscription := range i.diagnosticSubscriptions() {
 		if shouldLogDiagnostic(subscription.logLevel, level) {
 			return true
 		}
 	}
 	return false
+}
+
+// diagnosticSubscriptions gives the modules' diagnostic handlers as a list nothing changes.
+func (i *Featurevisor) diagnosticSubscriptions() []moduleDiagnosticSubscription {
+	if subscriptions := i.moduleDiagnosticSubscriptions.Load(); subscriptions != nil {
+		return *subscriptions
+	}
+	return nil
+}
+
+// setModuleDiagnosticSubscriptions publishes a new list of the modules' diagnostic handlers.
+func (i *Featurevisor) setModuleDiagnosticSubscriptions(subscriptions []moduleDiagnosticSubscription) {
+	i.moduleDiagnosticSubscriptions.Store(&subscriptions)
+}
+
+// changeModuleDiagnosticSubscriptions replaces the modules' diagnostic handlers with
+// what change makes of them, one change at a time.
+func (i *Featurevisor) changeModuleDiagnosticSubscriptions(change func(current []moduleDiagnosticSubscription) []moduleDiagnosticSubscription) {
+	i.moduleDiagnosticMu.Lock()
+	defer i.moduleDiagnosticMu.Unlock()
+	i.setModuleDiagnosticSubscriptions(change(i.diagnosticSubscriptions()))
 }
 
 func (i *Featurevisor) reportDiagnostic(
@@ -552,7 +577,7 @@ func (i *Featurevisor) reportDiagnostic(
 		diagnostic.Details = map[string]interface{}{}
 	}
 
-	for _, subscription := range append([]moduleDiagnosticSubscription{}, i.moduleDiagnosticSubscriptions...) {
+	for _, subscription := range i.diagnosticSubscriptions() {
 		if subscription.module == sourceModule {
 			continue
 		}
@@ -611,7 +636,7 @@ func (i *Featurevisor) shouldReportDiagnostic(level LogLevel) bool {
 	if level == LogLevelError || shouldLogDiagnostic(i.logLevel, level) {
 		return true
 	}
-	for _, subscription := range i.moduleDiagnosticSubscriptions {
+	for _, subscription := range i.diagnosticSubscriptions() {
 		if shouldLogDiagnostic(subscription.logLevel, level) {
 			return true
 		}
@@ -633,25 +658,25 @@ func (i *Featurevisor) getModuleApi(module *FeaturevisorModule) FeaturevisorModu
 				logLevel = options[0].LogLevel
 			}
 
-			subscription := moduleDiagnosticSubscription{
-				id:       i.nextModuleDiagnosticID,
-				module:   module,
-				handler:  handler,
-				logLevel: logLevel,
-			}
-			i.nextModuleDiagnosticID++
-
-			i.moduleDiagnosticSubscriptions = append(i.moduleDiagnosticSubscriptions, subscription)
-			subscriptionID := subscription.id
+			var subscriptionID int
+			i.changeModuleDiagnosticSubscriptions(func(current []moduleDiagnosticSubscription) []moduleDiagnosticSubscription {
+				subscriptionID = i.nextModuleDiagnosticID
+				i.nextModuleDiagnosticID++
+				next := make([]moduleDiagnosticSubscription, len(current), len(current)+1)
+				copy(next, current)
+				return append(next, moduleDiagnosticSubscription{id: subscriptionID, module: module, handler: handler, logLevel: logLevel})
+			})
 
 			return func() {
-				filtered := []moduleDiagnosticSubscription{}
-				for _, currentSubscription := range i.moduleDiagnosticSubscriptions {
-					if currentSubscription.id != subscriptionID {
-						filtered = append(filtered, currentSubscription)
+				i.changeModuleDiagnosticSubscriptions(func(current []moduleDiagnosticSubscription) []moduleDiagnosticSubscription {
+					filtered := []moduleDiagnosticSubscription{}
+					for _, currentSubscription := range current {
+						if currentSubscription.id != subscriptionID {
+							filtered = append(filtered, currentSubscription)
+						}
 					}
-				}
-				i.moduleDiagnosticSubscriptions = filtered
+					return filtered
+				})
 			}
 		},
 		ReportDiagnostic: func(diagnostic FeaturevisorModuleReportedDiagnostic) {
@@ -690,13 +715,15 @@ func (i *Featurevisor) getModuleApi(module *FeaturevisorModule) FeaturevisorModu
 }
 
 func (i *Featurevisor) clearModuleDiagnosticSubscriptions(module *FeaturevisorModule) {
-	filtered := []moduleDiagnosticSubscription{}
-	for _, subscription := range i.moduleDiagnosticSubscriptions {
-		if subscription.module != module {
-			filtered = append(filtered, subscription)
+	i.changeModuleDiagnosticSubscriptions(func(current []moduleDiagnosticSubscription) []moduleDiagnosticSubscription {
+		filtered := []moduleDiagnosticSubscription{}
+		for _, subscription := range current {
+			if subscription.module != module {
+				filtered = append(filtered, subscription)
+			}
 		}
-	}
-	i.moduleDiagnosticSubscriptions = filtered
+		return filtered
+	})
 }
 
 // SetContext sets the context
