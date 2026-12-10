@@ -1099,3 +1099,34 @@ func TestAScopesContextNeverChangesDuringItsCallback(t *testing.T) {
 		t.Fatalf("the scope's context changed during its callback: plan %v, userId %v", during, after)
 	}
 }
+
+// A module that leaves a dependency's context nil, or empty, keeps the memo, so a
+// dependency read twice is evaluated and observed once.
+func TestADependencyReadTwiceIsObservedOnceWithANilOrEmptyContext(t *testing.T) {
+	for name, context := range map[string]Context{"nil": nil, "empty": {}} {
+		t.Run(name, func(t *testing.T) {
+			recorder := &contractRecorder{}
+			after := 0
+			f, _, _ := contractSetup(t,
+				&FeaturevisorModule{Name: "strip", BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
+					if options.FeatureKey == "twice" {
+						options.Context = context
+					}
+					return options
+				}},
+				&FeaturevisorModule{
+					Name:              "audit",
+					AfterEvaluation:   func(evaluation Evaluation, _ EvaluateOptions) Evaluation { after++; return evaluation },
+					ObserveEvaluation: recorder.observe,
+				},
+			)
+
+			f.IsEnabled("twice")
+
+			expectList(t, "observed", recorder.list(), "flag paid rule dependency", "flag twice rule application")
+			if after != 2 {
+				t.Fatalf("AfterEvaluation ran %d times, not once per evaluation", after)
+			}
+		})
+	}
+}

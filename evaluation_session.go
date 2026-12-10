@@ -26,6 +26,8 @@ type evaluationSession struct {
 	depth           int
 	memo            map[evaluationMemoKey][]evaluationMemoEntry
 	contextSnapshot Context
+	// snapshotTaken says contextSnapshot holds a snapshot, which is nil for a nil context.
+	snapshotTaken   bool
 	active          map[variableRequirementIdentity]bool
 	frames          map[evaluationFrameIdentity]int
 	rootFrames      [2]evaluationFrameIdentity

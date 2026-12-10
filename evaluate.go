@@ -215,6 +215,7 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 			opts.session.stickyFeatures = nil
 			opts.session.stickyVariables = nil
 			opts.session.contextSnapshot = nil
+			opts.session.snapshotTaken = false
 		}()
 	}
 	if opts.DependencyOf != nil && opts.refreshState != nil {
@@ -229,20 +230,22 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 			Reason: EvaluationReasonError, Error: errVariableRequirementCycle}
 	}
 	cacheKey, cacheable := opts.session.key(opts)
+	// remembered says the context has a snapshot, which a nil context has too, as nil.
 	var contextSnapshot Context
+	remembered := false
 	if cacheable {
-		if opts.session.contextSnapshot != nil && sameContext(opts.session.contextSnapshot, opts.Context) {
-			contextSnapshot = opts.session.contextSnapshot
+		if opts.session.snapshotTaken && sameContext(opts.session.contextSnapshot, opts.Context) {
+			contextSnapshot, remembered = opts.session.contextSnapshot, true
 		} else if snapshot, okay := snapshotContext(opts.Context); okay {
-			contextSnapshot = snapshot
-			opts.session.contextSnapshot = snapshot
+			contextSnapshot, remembered = snapshot, true
+			opts.session.contextSnapshot, opts.session.snapshotTaken = snapshot, true
 		}
 	}
 	startVersion := cacheKey.version
 	if !cacheable && opts.stateVersion != nil {
 		startVersion = opts.stateVersion()
 	}
-	if contextSnapshot != nil && opts.session.memo != nil {
+	if remembered && opts.session.memo != nil {
 		for _, cached := range opts.session.memo[cacheKey] {
 			// The snapshot was just compared with the context, so an entry kept with it needs no walk.
 			if sameSnapshot(cached.context, contextSnapshot) || sameContext(cached.context, opts.Context) {
@@ -305,7 +308,7 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 		stateStable := opts.stateVersion == nil || opts.stateVersion() == startVersion
 		// A failure the whole call shares is never remembered. Checked only for an error,
 		// since the check's targets would be allocated on every evaluation otherwise.
-		if cacheable && contextSnapshot != nil && stateStable && sameContext(contextSnapshot, opts.Context) && (evaluation.Error == nil || !isDependencyFailure(evaluation.Error)) {
+		if cacheable && remembered && stateStable && sameContext(contextSnapshot, opts.Context) && (evaluation.Error == nil || !isDependencyFailure(evaluation.Error)) {
 			if opts.session.memo == nil {
 				opts.session.memo = make(map[evaluationMemoKey][]evaluationMemoEntry)
 			}
