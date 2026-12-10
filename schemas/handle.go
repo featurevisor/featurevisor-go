@@ -96,13 +96,7 @@ func (h *Handle) ValidateContext(ctx context.Context, value any, options ...Vali
 	input := plain(value)
 	given := contextOf(options)
 	// The rules run in the schema's evaluation, and checks in code after it.
-	var r *run
-	var at located
-	var found bool
-	h.evaluated(given, func(evaluated *run) {
-		r = evaluated
-		at, found = h.applyRules(input, r)
-	})
+	r, at, found := h.answered(given, input)
 	if !found {
 		return Result{Value: value, Issues: r.issues}, nil
 	}
@@ -127,29 +121,100 @@ func (h *Handle) Parse(value any, options ...ValidateOptions) (any, error) {
 	return value, nil
 }
 
-// evaluated runs the body with a run in the schema's package evaluation, so
-// modules see it and its conditions read the context they leave. A view's
-// context comes first, with one given to the call merged over it.
-func (h *Handle) evaluated(given featurevisor.Context, body func(r *run)) {
-	merged := given
-	if h.view != nil && h.view.context != nil {
-		merged = featurevisor.Context{}
-		for key, item := range h.view.context {
-			merged[key] = item
-		}
-		for key, item := range given {
-			merged[key] = item
-		}
+// contextFor gives the context a call evaluates with: a view's, with one given to the call merged over it.
+func (h *Handle) contextFor(given featurevisor.Context) featurevisor.Context {
+	if h.view == nil || h.view.context == nil {
+		return given
 	}
-	h.store().evaluate(h.key, merged, func(context featurevisor.Context, match matcher) {
-		info := &MessageInfo{make: func() featurevisor.Context { return context }}
-		body(&run{
-			schema:    h.key,
-			sources:   sources{form: h.formMessages, app: h.schemas.options.Messages, info: info},
-			translate: h.schemas.options.Translate,
-			match:     match,
-		})
+	merged := featurevisor.Context{}
+	for key, item := range h.view.context {
+		merged[key] = item
+	}
+	for key, item := range given {
+		merged[key] = item
+	}
+	return merged
+}
+
+// run gives a run that reports with the handle's messages and the application's, and answers conditions with match.
+func (h *Handle) run(context featurevisor.Context, match matcher) *run {
+	info := &MessageInfo{make: func() featurevisor.Context { return context }}
+	return &run{
+		schema:    h.key,
+		sources:   sources{form: h.formMessages, app: h.schemas.options.Messages, info: info},
+		translate: h.schemas.options.Translate,
+		match:     match,
+	}
+}
+
+// evaluated runs the body with a run in a read of the schema, so modules see it
+// and its conditions read the context they leave, for what answers nothing on
+// its own, such as the issues a whole input has for checks in code.
+func (h *Handle) evaluated(given featurevisor.Context, body func(r *run)) {
+	h.store().read(h.key, h.contextFor(given), func(context featurevisor.Context, match matcher) {
+		body(h.run(context, match))
 	})
+}
+
+// answered validates a value against the schema's rules in the schema's
+// evaluation, as an answer, so modules see the validation through every phase
+// and observers count it, and answers from what comes back: valid drops the
+// rules' issues, and an evaluation that failed, or invalid with no issue to
+// show, fails the value closed with one refineError at the root, worded like
+// every other issue, since no value can be shown to meet rules that could not be
+// read. Once a condition failed the evaluation, nothing is worded for it.
+func (h *Handle) answered(given featurevisor.Context, value any) (*run, located, bool) {
+	s := h.store()
+	context := h.contextFor(given)
+	var r *run
+	var at located
+	var found bool
+	reason := s.evaluate(h.key, context, func(scope featurevisor.PackageEvaluationScope, match matcher) featurevisor.PackageAnswer {
+		root, rootFound := s.resolveRoot(h.key)
+		r = h.run(scope.Context, match)
+		r.scope = scope
+		at, found = h.applyRules(value, r, root, rootFound)
+		if scope.Err() != nil {
+			// The answer is error whatever is answered.
+			return featurevisor.PackageAnswer{}
+		}
+		return validationAnswer(r, root, rootFound)
+	})
+	if r == nil {
+		r = h.run(context, func(any, featurevisor.ConditionReader) bool { return false })
+	}
+	r.scope = featurevisor.PackageEvaluationScope{}
+	if reason == ReasonValid {
+		r.issues = nil
+	} else if reason == featurevisor.EvaluationReasonError || len(r.issues) == 0 {
+		r.issues = nil
+		found = false
+		report(r, position{path: []any{}}, CodeRefineError, map[string]any{})
+		translateIssues(r, 0)
+	}
+	return r, at, found
+}
+
+// validationAnswer is what a validation of the schema's rules answers modules:
+// its reason, and each issue by its path, its code and its mutation. A valid
+// one shares the answer compiled with the schema.
+func validationAnswer(r *run, root compiledNode, rootFound bool) featurevisor.PackageAnswer {
+	if !r.failed && root.valid != nil {
+		return featurevisor.PackageAnswer{Reason: ReasonValid, Details: root.valid}
+	}
+	hash, _ := root.node["hash"].(string)
+	if !r.failed {
+		return featurevisor.PackageAnswer{Reason: ReasonValid, Details: EvaluationDetails{Valid: true, Hash: hash, Issues: noIssues}}
+	}
+	issues := make([]EvaluationIssue, len(r.issues))
+	for index, issue := range r.issues {
+		issues[index] = EvaluationIssue{Path: issue.Path, Code: issue.Code, Mutation: issue.Mutation}
+	}
+	reason := ReasonInvalid
+	if !rootFound {
+		reason = ReasonSchemaNotFound
+	}
+	return featurevisor.PackageAnswer{Reason: reason, Details: EvaluationDetails{Valid: false, Hash: hash, Issues: issues}}
 }
 
 type located struct {
@@ -160,15 +225,16 @@ type located struct {
 	required bool
 }
 
-// locate finds where this handle's field sits in its schema, or false when the
-// datafile lacks it. In a view, the fields around it read the view's values,
-// with the value being validated in the field's place.
-func (h *Handle) locate(value any, r *run) (located, bool) {
+// locate finds where this handle's field sits in its schema, resolved once for
+// the validation, or false when the datafile lacks it. In a view, the fields
+// around it read the view's values, with the value being validated in the
+// field's place.
+func (h *Handle) locate(value any, r *run, resolved compiledNode, found bool) (located, bool) {
 	s := h.store()
-	root, validate, found := s.resolve(h.key)
 	if !found {
 		return located{}, false
 	}
+	root, validate := resolved.node, resolved.validate
 	if len(h.steps) == 0 && h.view == nil {
 		return located{validate: validate, node: root}, true
 	}
@@ -203,11 +269,11 @@ func (h *Handle) locate(value any, r *run) (located, bool) {
 	return located{validate: s.compile(field.node), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes}, required: field.required}, true
 }
 
-func (h *Handle) applyRules(value any, r *run) (located, bool) {
-	found, ok := h.locate(value, r)
+func (h *Handle) applyRules(value any, r *run, root compiledNode, rootFound bool) (located, bool) {
+	found, ok := h.locate(value, r, root, rootFound)
 	if !ok {
 		// A field the schema lacks is not a schema the datafile lacks.
-		if h.store().entry(h.key) == nil {
+		if !rootFound {
 			h.store().reportMissing(h.key)
 		}
 		params := map[string]any{"schema": h.key}
@@ -550,7 +616,7 @@ func (h *Handle) describe(v *view) (any, bool, bool) {
 	// A view's mutations match in the schema's evaluation, with the view's context.
 	var described any
 	var required, ok bool
-	s.evaluate(h.key, v.context, func(_ featurevisor.Context, match matcher) {
+	s.read(h.key, v.context, func(_ featurevisor.Context, match matcher) {
 		adjust := s.adjuster(match)
 		var field location
 		field, ok = locate(s, root, h.steps, nil, nil, &walk{value: v.values, from: v.from, adjust: adjust})

@@ -25,6 +25,10 @@ type run struct {
 	depth int
 	// match answers conditions in the schema's package evaluation, with the context its modules leave.
 	match matcher
+	// scope is the evaluation a validation answers in, whose Err says a condition failed it: the value
+	// then fails closed whatever the rules find, so no issue is kept or worded, and no application code
+	// runs for one. Its zero value, in a read, never fails.
+	scope featurevisor.PackageEvaluationScope
 }
 
 // matcher answers a schema's conditions in its package evaluation, with input leaves reading the value at the node.
@@ -79,7 +83,7 @@ func reportOwn(r *run, at position, code Code, params map[string]any, ownMessage
 	if shapeCodes[code] {
 		r.shapes = append(r.shapes, at.path)
 	}
-	if r.trial {
+	if r.trial || r.scope.Err() != nil {
 		return
 	}
 	// The field's title, so a message can say {title} is required.
@@ -98,7 +102,7 @@ func reportOwn(r *run, at position, code Code, params map[string]any, ownMessage
 // translateIssues hands each issue from an index on to the application's Translate, the last step of
 // its wording, once mutations have named theirs, so a translator sees Mutation too.
 func translateIssues(r *run, from int) {
-	if r.translate == nil {
+	if r.translate == nil || r.scope.Err() != nil {
 		return
 	}
 	for index := from; index < len(r.issues); index++ {
