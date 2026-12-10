@@ -435,7 +435,7 @@ func newCoverageCollector(set string, assertion map[string]interface{}) *coverag
 }
 
 func (c *coverageCollector) record(evaluation featurevisor.Evaluation) {
-	if c == nil || c.synthetic[evaluation.FeatureKey] {
+	if c == nil || c.synthetic[evaluation.FeatureKey] || !isGetterEvaluation(evaluation) {
 		return
 	}
 	base := coverageSelection{Set: c.set, Environment: c.environment, Target: c.target, FeatureKey: string(evaluation.FeatureKey)}
@@ -856,6 +856,16 @@ func printJSONReport(report testReport, pretty bool) {
 		raw, _ = json.Marshal(report)
 	}
 	fmt.Println(string(raw))
+}
+
+// isGetterEvaluation tells a flag's, a variation's or a variable's evaluation
+// from a package's, such as a schema validation's, which AfterEvaluation sees too.
+func isGetterEvaluation(evaluation featurevisor.Evaluation) bool {
+	switch evaluation.Type {
+	case featurevisor.EvaluationTypeFlag, featurevisor.EvaluationTypeVariation, featurevisor.EvaluationTypeVariable:
+		return true
+	}
+	return false
 }
 
 func buildInstanceForReport(datafile interface{}, level string, assertion map[string]interface{}, collector *coverageCollector) (*featurevisor.Featurevisor, *checkDiagnosticCollector, error) {

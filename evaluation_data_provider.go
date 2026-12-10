@@ -41,6 +41,10 @@ type instanceEvaluationDataProvider struct {
 	// featurevisorVersion is the release that built the datafile, which
 	// condition_unsupported names.
 	featurevisorVersion string
+	// generation counts the datafiles an instance has set, this one's included,
+	// so what is reported once per datafile, such as an observer that panics,
+	// knows which one an evaluation read.
+	generation uint64
 	// What a package's conditions hold that this SDK does not know, by
 	// conditions and reader names, and the constructs already reported, by entry.
 	packageChecksMu sync.RWMutex

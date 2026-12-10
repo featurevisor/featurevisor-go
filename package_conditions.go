@@ -118,72 +118,190 @@ func (i *Featurevisor) matchPackageConditions(
 				OriginalError: fmt.Errorf("%v", recovered),
 				Details:       details,
 				Module:        getModuleName(module),
-			}, module)
+			}, nil)
 			matched = false
 		}
 	}()
 	return i.packageConditionsAreMatched(conditions, &dependencies, options.Readers, kind, options.Key)
 }
 
-// evaluatePackage evaluates a package's own entry with the module phases a
-// getter runs before evaluating, and gives the body a scope whose conditions
-// answer in one dependency session.
-func (i *Featurevisor) evaluatePackage(
-	request PackageEvaluationRequest,
-	body func(scope PackageEvaluationScope),
-	module *FeaturevisorModule,
-) {
+// packageEvaluation is one package evaluation, Evaluate's or Read's: the
+// options after every BeforeEvaluation, whose dependencies its conditions read
+// with, its one session, and in Evaluate, which answers, the first failure,
+// which fails every condition after it and the answer.
+type packageEvaluation struct {
+	instance *Featurevisor
+	module   *FeaturevisorModule
+	options  EvaluateOptions
+	answers  bool
+	failure  error
+}
+
+// beginPackageEvaluation merges the request's context over the instance's and
+// runs every module's BeforeEvaluation in the evaluation's one session, with
+// options naming the entry. That phase applies whole or not at all: a module
+// that panics leaves the options as they were before it, and fails Evaluate, or
+// is reported in Read, which goes on.
+func (i *Featurevisor) beginPackageEvaluation(request PackageEvaluationRequest, module *FeaturevisorModule, answers bool) *packageEvaluation {
 	kind := EvaluationType(request.Type)
-	identity := EvaluationDependency{Type: kind, Key: request.Key}
 	dependencies := i.getEvaluationDependencies(request.Context, OverrideOptions{})
 	// One session for every condition the package answers in this evaluation.
-	session := &evaluationSession{}
-	dependencies.session = session
-	dependencies.currentEvaluation = identity
-	options := EvaluateOptions{
-		evaluateParams:       evaluateParams{Type: kind, Key: request.Key},
-		evaluateDependencies: dependencies,
+	dependencies.session = &evaluationSession{}
+	dependencies.currentEvaluation = EvaluationDependency{Type: kind, Key: request.Key}
+	p := &packageEvaluation{
+		instance: i,
+		module:   module,
+		answers:  answers,
+		options: EvaluateOptions{
+			evaluateParams:       evaluateParams{Type: kind, Key: request.Key},
+			evaluateDependencies: dependencies,
+		},
 	}
-	report := func(message string, recovered interface{}) {
-		details := logDetails{"type": request.Type}
-		if request.Key != "" {
-			details["key"] = request.Key
-		}
-		i.reportDiagnostic(FeaturevisorDiagnostic{
-			Level:         LogLevelError,
-			Code:          "evaluation_error",
-			Message:       message,
-			OriginalError: fmt.Errorf("%v", recovered),
-			Details:       details,
-			Module:        getModuleName(module),
-		}, module)
-	}
-	evaluated := func() (result EvaluateOptions) {
+	func() {
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				report("beforeEvaluation failed", recovered)
-				result = options
+				if answers {
+					p.failure = panicValueError(recovered)
+					return
+				}
+				p.report("beforeEvaluation failed", fmt.Errorf("%v", recovered))
 			}
 		}()
-		return beforeModules(options, options.modulesManager.GetAll())
+		beforeModules(&p.options, p.options.modulesManager.GetAll())
 	}()
-	evaluated.currentEvaluation = identity
-	scoped := evaluated.evaluateDependencies
-	body(PackageEvaluationScope{
-		Context: evaluated.Context,
-		match: func(conditions interface{}, readers map[string]ConditionReader) (matched bool) {
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					// A condition that fails leaves nothing behind for the next one.
-					*session = evaluationSession{}
-					report("matchConditions failed", recovered)
-					matched = false
-				}
-			}()
-			current := scoped
-			return i.packageConditionsAreMatched(conditions, &current, readers, request.Type, request.Key)
-		},
-	})
+	p.options.currentEvaluation = EvaluationDependency{Type: kind, Key: request.Key}
+	return p
+}
+
+func (p *packageEvaluation) scope() PackageEvaluationScope {
+	return PackageEvaluationScope{Context: p.options.Context, evaluation: p}
+}
+
+// report reports one evaluation_error naming the package's entry, to every
+// diagnostic subscriber, the calling module's own included.
+func (p *packageEvaluation) report(message string, failure interface{}) {
+	details := logDetails{"type": string(p.options.Type)}
+	if p.options.Key != "" {
+		details["key"] = p.options.Key
+	}
+	p.instance.reportDiagnostic(FeaturevisorDiagnostic{
+		Level:         LogLevelError,
+		Code:          "evaluation_error",
+		Message:       message,
+		OriginalError: failure,
+		Details:       details,
+		Module:        getModuleName(p.module),
+	}, nil)
+}
+
+// match answers conditions in the evaluation's session. In Evaluate a
+// condition that cannot be answered fails the evaluation, which reports it once
+// when it answers, and every condition after it does not match. In Read it
+// fails only itself, reported now, and leaves nothing behind for the next one.
+func (p *packageEvaluation) match(conditions interface{}, readers map[string]ConditionReader) (matched bool) {
+	if p.failure != nil {
+		return false
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			matched = false
+			if p.answers {
+				p.failure = panicValueError(recovered)
+				return
+			}
+			*p.options.session = evaluationSession{}
+			p.report("matchConditions failed", fmt.Errorf("%v", recovered))
+		}
+	}()
+	current := p.options.evaluateDependencies
+	return p.instance.packageConditionsAreMatched(conditions, &current, readers, string(p.options.Type), p.options.Key)
+}
+
+// readPackage reads a package's own entry for FeaturevisorModuleApi.Read: the
+// body's result is its own, and nothing after it runs.
+func (i *Featurevisor) readPackage(request PackageEvaluationRequest, body func(scope PackageEvaluationScope), module *FeaturevisorModule) {
+	p := i.beginPackageEvaluation(request, module, false)
+	body(p.scope())
+}
+
+// evaluatePackage answers for a package's own entry for
+// FeaturevisorModuleApi.Evaluate, through every phase: the callback's answer
+// becomes a new evaluation, AfterEvaluation runs on it, and the observers see
+// what comes back. The first failure, a module's, the callback's or a
+// condition's, answers "error" with one evaluation_error.
+func (i *Featurevisor) evaluatePackage(request PackageEvaluationRequest, callback func(scope PackageEvaluationScope) (PackageAnswer, error), module *FeaturevisorModule) (evaluation Evaluation) {
+	p := i.beginPackageEvaluation(request, module, true)
+	var answer PackageAnswer
+	if p.failure == nil {
+		answer = p.answer(callback)
+	}
+	if p.failure == nil {
+		// A new evaluation, built whole, rather than the callback's answer with fields added.
+		evaluation = Evaluation{Type: p.options.Type, Key: p.options.Key, Reason: answer.Reason, Details: answer.Details}
+		p.after(&evaluation)
+	}
+	if p.failure != nil {
+		evaluation = Evaluation{Type: p.options.Type, Key: p.options.Key, Reason: EvaluationReasonError, Error: p.failure}
+		p.report("Package evaluation failed", p.failure)
+	}
+	// A package's own read is the application's, with the context the modules left.
+	if observers := p.options.modulesManager.observers(); len(observers) > 0 {
+		p.options.modulesManager.observe(observers, &evaluation, EvaluationSourceApplication, p.options.Context, p.options.instanceEvaluationDataProvider.generation)
+	}
+	return evaluation
+}
+
+// answer runs the callback and returns its answer. A failure, a module's or a
+// condition's, fails the answer whatever the callback did with it, and so does
+// an answer of error, which must be an error returned, so every error
+// evaluation has its error.
+func (p *packageEvaluation) answer(callback func(scope PackageEvaluationScope) (PackageAnswer, error)) (answer PackageAnswer) {
+	defer func() {
+		if recovered := recover(); recovered != nil && p.failure == nil {
+			p.failure = panicValueError(recovered)
+		}
+	}()
+	answer, err := callback(p.scope())
+	if p.failure != nil {
+		return answer
+	}
+	if err != nil {
+		p.failure = err
+	} else if answer.Reason == "" {
+		p.failure = fmt.Errorf("the callback of Evaluate for %s %q answered no reason: answer a reason with its details, or use Read for a result that is not an answer", p.options.Type, p.options.Key)
+	} else if answer.Reason == EvaluationReasonError {
+		p.failure = fmt.Errorf("the callback of Evaluate for %s %q answered error: return the error instead", p.options.Type, p.options.Key)
+	}
+	return answer
+}
+
+// after runs every module's AfterEvaluation on the evaluation, the membership
+// read when the phase starts. A module that panics fails the evaluation.
+func (p *packageEvaluation) after(evaluation *Evaluation) {
+	modules := p.options.modulesManager.GetAll()
+	for _, module := range modules {
+		if module.AfterEvaluation != nil {
+			p.afterModules(evaluation, modules)
+			return
+		}
+	}
+}
+
+func (p *packageEvaluation) afterModules(evaluation *Evaluation, modules []*FeaturevisorModule) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			p.failure = panicValueError(recovered)
+		}
+	}()
+	afterModules(evaluation, &p.options, modules)
+}
+
+// panicValueError gives what a panic carried as an error: the error itself, or its text.
+func panicValueError(recovered interface{}) error {
+	if err, isError := recovered.(error); isError {
+		return err
+	}
+	return fmt.Errorf("%v", recovered)
 }
 
 // packageConditionsAreMatched answers a package's conditions, such as a schema

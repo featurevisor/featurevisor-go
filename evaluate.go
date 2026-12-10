@@ -92,6 +92,11 @@ type evaluateDependencies struct {
 
 	// readers answer the leaves only a package knows, such as "input", in its conditions.
 	readers map[string]ConditionReader
+	// bulk marks the reads GetFeatureEvaluations and GetVariableEvaluations make
+	// themselves, which observers see as bulk. It goes down the call in the
+	// options, never on the instance, so another goroutine's read, and one an
+	// observer or a module makes meanwhile, stays its own.
+	bulk bool
 }
 
 // EvaluateOptions contains all options for evaluation
@@ -101,22 +106,99 @@ type EvaluateOptions struct {
 }
 
 // beforeModules runs every module's BeforeEvaluation in registration order, as a
-// getter and a package evaluation do, keeping what each module's options would
-// otherwise lose.
-func beforeModules(opts EvaluateOptions, modules []*FeaturevisorModule) EvaluateOptions {
-	options := opts
+// getter and a package evaluation do. The phase runs on one copy of the options,
+// with the SDK's own fields left out, and what the modules set is written back
+// only once every module has returned, so the phase applies whole or not at all:
+// a module that panics leaves the options as they were.
+func beforeModules(options *EvaluateOptions, modules []*FeaturevisorModule) {
+	var public EvaluateOptions
+	ran := false
 	for _, module := range modules {
-		if module.BeforeEvaluation != nil {
-			previous := options
-			options = module.BeforeEvaluation(publicModuleOptions(options))
-			restoreModuleInternals(&options, previous)
+		if module.BeforeEvaluation == nil {
+			continue
 		}
+		if !ran {
+			public = publicModuleOptions(*options)
+			ran = true
+		}
+		// How the evaluation was reached is the SDK's to say, so each module sees it as it was.
+		dependencyOf, purpose := public.DependencyOf, public.DependencyPurpose
+		public = module.BeforeEvaluation(public)
+		public.DependencyOf, public.DependencyPurpose = dependencyOf, purpose
 	}
-	return options
+	if ran {
+		restoreModuleInternals(&public, options)
+		*options = public
+	}
 }
 
-// evaluateWithModules evaluates a feature with modules.
-func evaluateWithModules(opts EvaluateOptions) (evaluation Evaluation) {
+// afterModules runs every module's AfterEvaluation in registration order, the
+// membership read when the phase starts, each given the same options without
+// the SDK's own fields.
+func afterModules(evaluation *Evaluation, options *EvaluateOptions, modules []*FeaturevisorModule) {
+	var public EvaluateOptions
+	ran := false
+	for _, module := range modules {
+		if module.AfterEvaluation == nil {
+			continue
+		}
+		if !ran {
+			public = publicModuleOptions(*options)
+			ran = true
+		}
+		*evaluation = module.AfterEvaluation(*evaluation, public)
+	}
+}
+
+// evaluationSeen is what an evaluation tells its observers: whether it is one
+// they see, which a dependency the session remembered is not, and the context
+// and names after every BeforeEvaluation, or as asked when that phase failed.
+type evaluationSeen struct {
+	observable bool
+	named      evaluateParams
+	context    Context
+}
+
+// evaluationKey names the datafile entry an evaluation reads: a global
+// variable's own key, or the feature's.
+func evaluationKey(params evaluateParams) string {
+	if params.GlobalVariable {
+		if params.VariableKey != nil {
+			return *params.VariableKey
+		}
+		return ""
+	}
+	return string(params.FeatureKey)
+}
+
+// evaluateWithModules evaluates a feature, a feature's variable or a global
+// variable through every module phase, then, once its dependency session has
+// ended, hands what the caller gets to the observing modules. A dependency the
+// session remembered was observed when it was evaluated, and one that failed is
+// seen through the error of the evaluation that asked for it.
+func evaluateWithModules(opts EvaluateOptions) Evaluation {
+	var seen evaluationSeen
+	evaluation := evaluateInSession(opts, &seen)
+	if !seen.observable {
+		return evaluation
+	}
+	if observers := opts.modulesManager.observers(); len(observers) > 0 {
+		// The source comes from the options the call began with, which no module's options replace.
+		source := EvaluationSourceApplication
+		if opts.DependencyOf != nil {
+			if evaluation.Reason == EvaluationReasonError && isDependencyFailure(evaluation.Error) {
+				return evaluation
+			}
+			source = EvaluationSourceDependency
+		} else if opts.bulk {
+			source = EvaluationSourceBulk
+		}
+		opts.modulesManager.observe(observers, &evaluation, source, seen.context, opts.instanceEvaluationDataProvider.generation)
+	}
+	return evaluation
+}
+
+func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation Evaluation) {
 	if opts.session == nil {
 		opts.session = &evaluationSession{}
 	}
@@ -168,6 +250,11 @@ func evaluateWithModules(opts EvaluateOptions) (evaluation Evaluation) {
 			}
 		}
 	}
+	// From here on the evaluation is one of its own, named as asked until every
+	// BeforeEvaluation has run, since that phase applies whole or not at all.
+	seen.observable = true
+	seen.named = opts.evaluateParams
+	seen.context = opts.Context
 	rootFrame := opts.session.depth == 0
 	if rootFrame {
 		opts.session.rootFrames[0] = originalFrame
@@ -194,10 +281,12 @@ func evaluateWithModules(opts EvaluateOptions) (evaluation Evaluation) {
 	defer func() {
 		if r := recover(); r != nil {
 			// Return error evaluation when panic occurs (matching TypeScript behavior)
+			// A failed evaluation is named as a successful one would be.
 			evaluation = Evaluation{
-				Type:        opts.Type,
-				FeatureKey:  opts.FeatureKey,
-				VariableKey: opts.VariableKey,
+				Type:        seen.named.Type,
+				Key:         evaluationKey(seen.named),
+				FeatureKey:  seen.named.FeatureKey,
+				VariableKey: seen.named.VariableKey,
 				Reason:      EvaluationReasonError,
 				Error:       evaluationPanicError(r),
 			}
@@ -228,7 +317,10 @@ func evaluateWithModules(opts EvaluateOptions) (evaluation Evaluation) {
 	modulesManager := opts.modulesManager
 	modules := modulesManager.GetAll()
 
-	options := beforeModules(opts, modules)
+	options := opts
+	beforeModules(&options, modules)
+	seen.named = options.evaluateParams
+	seen.context = options.Context
 	transformedFrame := frameIdentity(options)
 	if transformedFrame != originalFrame {
 		if rootFrame {
@@ -261,6 +353,14 @@ func evaluateWithModules(opts EvaluateOptions) (evaluation Evaluation) {
 		evaluation = evaluate(options)
 	}
 
+	evaluation.Key = evaluationKey(options.evaluateParams)
+
+	// A dependency that failed fails the evaluation that asked for it, so this
+	// one did not complete: no default and no AfterEvaluation.
+	if evaluation.Reason == EvaluationReasonError && isDependencyFailure(evaluation.Error) {
+		return evaluation
+	}
+
 	// default: variation
 	if options.DefaultVariationValue != nil &&
 		evaluation.Type == EvaluationTypeVariation &&
@@ -277,11 +377,7 @@ func evaluateWithModules(opts EvaluateOptions) (evaluation Evaluation) {
 	}
 
 	// run after modules
-	for _, module := range modulesManager.GetAll() {
-		if module.AfterEvaluation != nil {
-			evaluation = module.AfterEvaluation(evaluation, publicModuleOptions(options))
-		}
-	}
+	afterModules(&evaluation, &options, modulesManager.GetAll())
 	if options.DependencyOf != nil && evaluation.Type == EvaluationTypeVariable {
 		evaluation.VariableValue = normalizedGetterValue(evaluation, options.diagnosticReporter)
 		evaluation.getterValueNormalized = true

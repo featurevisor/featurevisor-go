@@ -11,6 +11,8 @@ import (
 type OverrideOptions struct {
 	stickyFeatures  *StickyFeatures
 	stickyVariables *StickyVariables
+	// bulk marks a bulk getter's own reads, which observers see as bulk.
+	bulk bool
 
 	DefaultVariationValue   *VariationValue
 	DefaultVariableValue    VariableValue
@@ -66,6 +68,8 @@ type Featurevisor struct {
 	emitter                       *emitter
 	closed                        bool
 	stateGeneration               atomic.Uint64
+	// datafiles counts the datafiles set, which names each data provider's generation.
+	datafiles uint64
 }
 
 // CreateFeaturevisor creates a new Featurevisor instance.
@@ -117,6 +121,14 @@ func CreateFeaturevisor(options FeaturevisorOptions) *Featurevisor {
 			delete(details, "code")
 		}
 		if evaluation, ok := details["evaluation"].(Evaluation); ok {
+			// An evaluation reported while it is built has its key from the names it has.
+			if evaluation.Key == "" {
+				if evaluation.FeatureKey != "" {
+					evaluation.Key = string(evaluation.FeatureKey)
+				} else if evaluation.VariableKey != nil {
+					evaluation.Key = *evaluation.VariableKey
+				}
+			}
 			code = string(evaluation.Reason)
 			details = logDetails{
 				"featureKey":  evaluation.FeatureKey,
@@ -311,6 +323,8 @@ func (i *Featurevisor) SetDatafile(datafile interface{}, replace ...bool) bool {
 	}
 
 	i.datafile = storedDatafile
+	i.datafiles++
+	newInstanceEvaluationDataProvider.generation = i.datafiles
 	i.instanceEvaluationDataProvider = newInstanceEvaluationDataProvider
 	i.stateGeneration.Add(1)
 	i.stateMu.Unlock()
@@ -701,8 +715,11 @@ func (i *Featurevisor) getModuleApi(module *FeaturevisorModule) FeaturevisorModu
 			}
 			return keys
 		},
-		Evaluate: func(request PackageEvaluationRequest, body func(scope PackageEvaluationScope)) {
-			i.evaluatePackage(request, body, module)
+		Evaluate: func(request PackageEvaluationRequest, callback func(scope PackageEvaluationScope) (PackageAnswer, error)) Evaluation {
+			return i.evaluatePackage(request, callback, module)
+		},
+		Read: func(request PackageEvaluationRequest, body func(scope PackageEvaluationScope)) {
+			i.readPackage(request, body, module)
 		},
 		MatchConditions: func(conditions interface{}, context Context, options ...MatchConditionsOptions) bool {
 			matchOptions := MatchConditionsOptions{}
@@ -851,6 +868,7 @@ func (i *Featurevisor) getEvaluationDependencies(context Context, options Overri
 		DefaultVariationValue:   options.DefaultVariationValue,
 		DefaultVariableValue:    options.DefaultVariableValue,
 		DefaultVariableValueSet: options.DefaultVariableValueSet,
+		bulk:                    options.bulk,
 	}
 	dependencies.seenStateVersion = i.stateGeneration.Load()
 	i.stateMu.RUnlock()
@@ -1252,6 +1270,8 @@ func (i *Featurevisor) GetVariableObjectInto(featureKey string, variableKey stri
 // GetFeatureEvaluations evaluates a feature snapshot.
 func (i *Featurevisor) GetFeatureEvaluations(context Context, featureKeys []string, options OverrideOptions) EvaluatedFeatures {
 	result := EvaluatedFeatures{}
+	// Its reads are its own, which observers see as bulk.
+	options.bulk = true
 
 	keys := featureKeys
 	if len(keys) == 0 {
@@ -1300,6 +1320,8 @@ func (i *Featurevisor) GetFeatureEvaluations(context Context, featureKeys []stri
 // GetVariableEvaluations evaluates a global variable snapshot.
 func (i *Featurevisor) GetVariableEvaluations(context Context, variableKeys []string, options OverrideOptions) EvaluatedVariables {
 	result := EvaluatedVariables{}
+	// Its reads are its own, which observers see as bulk.
+	options.bulk = true
 	keys := variableKeys
 	if len(keys) == 0 {
 		keys = i.GetGlobalVariableKeys()

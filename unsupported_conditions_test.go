@@ -396,7 +396,7 @@ func TestPackageConditionsReportEachEntryOnce(t *testing.T) {
 	unknown := `{"not":[{"input":"name","operator":"equalsIgnoringCase","value":"X"}]}`
 	for attempt := 0; attempt < 3; attempt++ {
 		for _, entry := range []string{"first", "second"} {
-			api.Evaluate(PackageEvaluationRequest{Type: "schema", Key: entry}, func(scope PackageEvaluationScope) {
+			api.Read(PackageEvaluationRequest{Type: "schema", Key: entry}, func(scope PackageEvaluationScope) {
 				if scope.MatchConditions(unknown, readers) {
 					t.Fatal("unknown conditions matched under not")
 				}
@@ -592,7 +592,7 @@ func TestASegmentThatFailsClosedFailsAPackagesWholeBlock(t *testing.T) {
 	defer f.Close()
 	for _, conditions := range []interface{}{`{"not":["future"]}`, map[string]interface{}{"not": []interface{}{"future"}}, `{"or":[{"not":["future"]},{"attribute":"country","operator":"equals","value":"nl"}]}`} {
 		matched := true
-		api.Evaluate(PackageEvaluationRequest{Type: "schema", Key: "entry", Context: Context{"country": "de"}}, func(scope PackageEvaluationScope) {
+		api.Read(PackageEvaluationRequest{Type: "schema", Key: "entry", Context: Context{"country": "de"}}, func(scope PackageEvaluationScope) {
 			matched = scope.MatchConditions(conditions, nil)
 		})
 		if matched {

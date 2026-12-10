@@ -189,7 +189,7 @@ func TestAPackageThatChangesItsConditionsGetsAnswersForThem(t *testing.T) {
 	read := map[string]interface{}{"input": "country", "operator": "equals", "value": "be"}
 	conditions := []interface{}{map[string]interface{}{"or": []interface{}{leaf, read}}}
 	match := func() (matched bool) {
-		api.Evaluate(PackageEvaluationRequest{Type: "schema", Key: "signUp"}, func(scope PackageEvaluationScope) {
+		api.Read(PackageEvaluationRequest{Type: "schema", Key: "signUp"}, func(scope PackageEvaluationScope) {
 			matched = scope.MatchConditions(conditions, readers)
 		})
 		return matched
@@ -245,7 +245,7 @@ func TestPackageReadersStayWithThePackage(t *testing.T) {
 		t.Fatal("the variable's override did not apply")
 	}
 	matched := false
-	api.Evaluate(PackageEvaluationRequest{Type: "schema", Key: "order", Context: Context{"cartTotal": 50}}, func(scope PackageEvaluationScope) {
+	api.Read(PackageEvaluationRequest{Type: "schema", Key: "order", Context: Context{"cartTotal": 50}}, func(scope PackageEvaluationScope) {
 		matched = scope.MatchConditions(conditions, readers)
 	})
 	if matched {

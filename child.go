@@ -219,6 +219,7 @@ func (c *FeaturevisorChild) getEvaluationDependencies(context Context, options O
 		DefaultVariationValue:   options.DefaultVariationValue,
 		DefaultVariableValue:    options.DefaultVariableValue,
 		DefaultVariableValueSet: options.DefaultVariableValueSet,
+		bulk:                    options.bulk,
 	}
 	c.stateMu.RUnlock()
 	version := func() uint64 { return c.parent.stateGeneration.Load()*0x9e3779b97f4a7c15 ^ c.stateGeneration.Load() }
@@ -352,6 +353,8 @@ func (c *FeaturevisorChild) GetGlobalVariableObjectInto(variableKey string, args
 // GetVariableEvaluations evaluates a global variable snapshot on the child.
 func (c *FeaturevisorChild) GetVariableEvaluations(context Context, variableKeys []string, options OverrideOptions) EvaluatedVariables {
 	result := EvaluatedVariables{}
+	// Its reads are its own, which observers see as bulk.
+	options.bulk = true
 	keys := variableKeys
 	if len(keys) == 0 {
 		keys = c.parent.GetGlobalVariableKeys()
@@ -692,6 +695,8 @@ func (c *FeaturevisorChild) GetVariableObjectInto(featureKey string, variableKey
 // GetFeatureEvaluations evaluates a feature snapshot on the child.
 func (c *FeaturevisorChild) GetFeatureEvaluations(context Context, featureKeys []string, options OverrideOptions) EvaluatedFeatures {
 	result := EvaluatedFeatures{}
+	// Its reads are its own, which observers see as bulk.
+	options.bulk = true
 
 	keys := featureKeys
 	if len(keys) == 0 {

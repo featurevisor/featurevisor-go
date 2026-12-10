@@ -1,0 +1,941 @@
+package featurevisor
+
+import (
+	"encoding/json"
+	"errors"
+	"math"
+	"reflect"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// contractDatafile is the evaluation contract's datafile: flags, a variation, a
+// feature's and a global variable, dependencies through a feature and a
+// variable leaf, a feature read twice by two rules, a cycle, and a section a
+// package reads.
+func contractDatafile(revision string) string {
+	return `{
+		"schemaVersion": "4",
+		"revision": "` + revision + `",
+		"segments": {},
+		"features": {
+			"paid": {"hash": "f1", "bucketBy": "userId", "traffic": [{"key": "everyone", "conditions": "*", "percentage": 100000}]},
+			"plain": {"hash": "f2", "bucketBy": "userId", "variations": [{"value": "control"}, {"value": "treatment"}],
+				"variablesSchema": {"limit": {"type": "integer", "defaultValue": 5}},
+				"traffic": [{"key": "everyone", "conditions": "*", "percentage": 100000, "allocation": [{"variation": "treatment", "range": [0, 100000]}]}]},
+			"checkout": {"hash": "f3", "bucketBy": "userId", "traffic": [{"key": "paying", "conditions": [{"feature": "paid"}], "percentage": 100000}]},
+			"beta": {"hash": "f4", "bucketBy": "userId", "traffic": [{"key": "light", "conditions": [{"variable": "theme", "operator": "equals", "value": "light"}], "percentage": 100000}]},
+			"twice": {"hash": "f6", "bucketBy": "userId", "traffic": [
+				{"key": "dutch", "conditions": [{"feature": "paid"}, {"attribute": "country", "operator": "equals", "value": "nl"}], "percentage": 100000},
+				{"key": "paying", "conditions": [{"feature": "paid"}], "percentage": 100000}]},
+			"loop": {"hash": "f5", "bucketBy": "userId", "traffic": [{"key": "self", "conditions": [{"feature": "loop"}], "percentage": 100000}]}
+		},
+		"variables": {"theme": {"type": "string", "defaultValue": "light"}},
+		"tests": {"first": {"value": "` + revision + `"}}
+	}`
+}
+
+// contractSeen is what a test observer records of an evaluation.
+type contractSeen struct {
+	Type   string
+	Key    string
+	Reason string
+	Source EvaluationSource
+}
+
+func (seen contractSeen) String() string {
+	return seen.Type + " " + seen.Key + " " + seen.Reason + " " + string(seen.Source)
+}
+
+// contractRecorder records what it observes, safe from several goroutines.
+type contractRecorder struct {
+	mu   sync.Mutex
+	seen []contractSeen
+}
+
+func (r *contractRecorder) observe(evaluation Evaluation, options ObserveEvaluationOptions) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.seen = append(r.seen, contractSeen{string(evaluation.Type), evaluation.Key, string(evaluation.Reason), options.Source})
+}
+
+func (r *contractRecorder) list() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	texts := make([]string, len(r.seen))
+	for index, seen := range r.seen {
+		texts[index] = seen.String()
+	}
+	return texts
+}
+
+// contractSetup creates an instance with the modules, then a module to reach the
+// module API, and counts the diagnostics it reports by code.
+func contractSetup(t *testing.T, modules ...*FeaturevisorModule) (*Featurevisor, FeaturevisorModuleApi, func(code string) int) {
+	t.Helper()
+	var mu sync.Mutex
+	codes := map[string]int{}
+	level := LogLevelError
+	f := CreateFeaturevisor(FeaturevisorOptions{
+		Datafile: contractDatafile("1"),
+		Context:  Context{"userId": "user-1", "user": map[string]interface{}{"country": "nl"}},
+		LogLevel: &level,
+		OnDiagnostic: func(diagnostic FeaturevisorDiagnostic) {
+			mu.Lock()
+			codes[diagnostic.Code]++
+			mu.Unlock()
+		},
+	})
+	t.Cleanup(f.Close)
+	for _, module := range modules {
+		if f.AddModule(module) == nil {
+			t.Fatalf("module %s was not added", module.Name)
+		}
+	}
+	var api FeaturevisorModuleApi
+	f.AddModule(&FeaturevisorModule{Name: "@featurevisor/test", Setup: func(moduleApi FeaturevisorModuleApi) { api = moduleApi }})
+	return f, api, func(code string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return codes[code]
+	}
+}
+
+func expectList(t *testing.T, what string, got []string, want ...string) {
+	t.Helper()
+	if want == nil {
+		want = []string{}
+	}
+	if got == nil {
+		got = []string{}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s:\n expected %q\n got      %q", what, want, got)
+	}
+}
+
+func TestObserveEvaluationSeesEveryApplicationReadOnceWithItsContext(t *testing.T) {
+	recorder := &contractRecorder{}
+	regions := []interface{}{}
+	f, _, _ := contractSetup(t, &FeaturevisorModule{
+		Name: "audit",
+		BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
+			context := Context{}
+			for key, value := range options.Context {
+				context[key] = value
+			}
+			context["region"] = "eu"
+			options.Context = context
+			return options
+		},
+		ObserveEvaluation: func(evaluation Evaluation, options ObserveEvaluationOptions) {
+			recorder.observe(evaluation, options)
+			regions = append(regions, options.Context["region"])
+		},
+	})
+
+	if !f.IsEnabled("paid") {
+		t.Fatal("paid is enabled")
+	}
+	if f.GetVariation("plain") == nil {
+		t.Fatal("plain has a variation")
+	}
+	if limit := f.GetVariableInteger("plain", "limit"); limit == nil || *limit != 5 {
+		t.Fatal("limit is 5")
+	}
+	if f.GetGlobalVariable("theme") != "light" {
+		t.Fatal("theme is light")
+	}
+
+	expectList(t, "observed", recorder.list(),
+		"flag paid rule application",
+		"variation plain allocated application",
+		"variable plain variable_default application",
+		"variable theme variable_default application",
+	)
+	// The context after every BeforeEvaluation.
+	if !reflect.DeepEqual(regions, []interface{}{"eu", "eu", "eu", "eu"}) {
+		t.Fatalf("observed contexts %v", regions)
+	}
+}
+
+func TestObserveEvaluationSeesDependenciesBeforeTheEvaluationThatAskedForThem(t *testing.T) {
+	recorder := &contractRecorder{}
+	f, _, _ := contractSetup(t, &FeaturevisorModule{Name: "audit", ObserveEvaluation: recorder.observe})
+
+	if !f.IsEnabled("checkout") || !f.IsEnabled("beta") {
+		t.Fatal("checkout and beta are enabled")
+	}
+
+	expectList(t, "observed", recorder.list(),
+		"flag paid rule dependency",
+		"flag checkout rule application",
+		"variable theme variable_default dependency",
+		"flag beta rule application",
+	)
+}
+
+// The memo must hold whatever the context holds: numbers that are not finite,
+// -0, and times, compared by the instant and offset they name and never by
+// their monotonic clock readings. Otherwise a dependency read twice would be
+// evaluated, seen by AfterEvaluation and observed twice.
+func TestObserveEvaluationSeesADependencyReadTwiceOnceWhateverTheContextHolds(t *testing.T) {
+	now := time.Now()
+	contexts := map[string]Context{
+		"numbers": {"score": math.NaN(), "limit": math.Inf(1), "floor": math.Inf(-1), "zero": math.Copysign(0, -1)},
+		"times":   {"now": now, "when": time.Date(2026, 12, 9, 0, 0, 0, 0, time.FixedZone("CET", 3600)), "later": &now},
+		"nested":  {"user": map[string]interface{}{"scores": []interface{}{math.NaN(), math.Inf(1)}, "seen": now}},
+	}
+	for name, context := range contexts {
+		t.Run(name, func(t *testing.T) {
+			recorder := &contractRecorder{}
+			after := 0
+			f, api, _ := contractSetup(t, &FeaturevisorModule{
+				Name:              "audit",
+				AfterEvaluation:   func(evaluation Evaluation, _ EvaluateOptions) Evaluation { after++; return evaluation },
+				ObserveEvaluation: recorder.observe,
+			})
+
+			api.Evaluate(PackageEvaluationRequest{Type: "test", Key: "first", Context: context}, func(scope PackageEvaluationScope) (PackageAnswer, error) {
+				first := scope.MatchConditions([]interface{}{map[string]interface{}{"feature": "paid"}}, nil)
+				second := scope.MatchConditions([]interface{}{map[string]interface{}{"feature": "paid"}}, nil)
+				return PackageAnswer{Reason: "answered", Details: []bool{first, second}}, nil
+			})
+			// Two rules of one feature read it twice in one evaluation too.
+			f.IsEnabled("twice", context)
+
+			expectList(t, "observed", recorder.list(),
+				"flag paid rule dependency",
+				"test first answered application",
+				"flag paid rule dependency",
+				"flag twice rule application",
+			)
+			if after != 4 {
+				t.Fatalf("AfterEvaluation ran %d times, not once per evaluation", after)
+			}
+		})
+	}
+}
+
+// Times name the same context when they name the same instant with the same
+// offset, whatever their monotonic clock readings, and numbers compare by their
+// bits, so NaN is the NaN it was and -0 is not 0.
+func TestSessionContextComparesTimesAndNumbersByWhatTheyHold(t *testing.T) {
+	now := time.Now()
+	stripped := now.Round(0)
+	if now == stripped {
+		t.Fatal("expected a monotonic clock reading to strip")
+	}
+	snapshot, ok := snapshotContext(Context{"now": now, "nan": math.NaN(), "inf": math.Inf(1), "zero": math.Copysign(0, -1)})
+	if !ok {
+		t.Fatal("a context holding times and numbers that are not finite is remembered")
+	}
+	if !sameContext(snapshot, Context{"now": stripped, "nan": math.NaN(), "inf": math.Inf(1), "zero": math.Copysign(0, -1)}) {
+		t.Fatal("the same values are the same context")
+	}
+	for name, other := range map[string]Context{
+		"another instant": {"now": now.Add(time.Millisecond), "nan": math.NaN(), "inf": math.Inf(1), "zero": math.Copysign(0, -1)},
+		"another offset":  {"now": now.In(time.FixedZone("far", 15*3600)), "nan": math.NaN(), "inf": math.Inf(1), "zero": math.Copysign(0, -1)},
+		"another number":  {"now": now, "nan": math.NaN(), "inf": math.Inf(-1), "zero": math.Copysign(0, -1)},
+		"0 for -0":        {"now": now, "nan": math.NaN(), "inf": math.Inf(1), "zero": 0.0},
+	} {
+		if sameContext(snapshot, other) {
+			t.Fatalf("%s is another context", name)
+		}
+	}
+}
+
+func TestObserveEvaluationSeesBulkReadsAsBulkAndAChildsOtherReadsAsApplication(t *testing.T) {
+	recorder := &contractRecorder{}
+	f, _, _ := contractSetup(t, &FeaturevisorModule{Name: "audit", ObserveEvaluation: recorder.observe})
+
+	f.GetFeatureEvaluations(Context{}, []string{"paid"}, OverrideOptions{})
+	f.GetVariableEvaluations(Context{}, []string{"theme"}, OverrideOptions{})
+	child := f.Spawn(Context{"userId": "user-2"})
+	child.IsEnabled("paid")
+	child.GetFeatureEvaluations(Context{}, []string{"paid"}, OverrideOptions{})
+	child.GetVariableEvaluations(Context{}, []string{"theme"}, OverrideOptions{})
+	child.Close()
+
+	expectList(t, "observed", recorder.list(),
+		"flag paid rule bulk",
+		"variable theme variable_default bulk",
+		"flag paid rule application",
+		"flag paid rule bulk",
+		"variable theme variable_default bulk",
+	)
+}
+
+// The source goes down the call, never on the instance: a getter an observer
+// calls during a bulk read is its own read.
+func TestObserveEvaluationSeesWhatAnObserverReadsDuringABulkReadAsApplication(t *testing.T) {
+	recorder := &contractRecorder{}
+	var f *Featurevisor
+	var reading atomic.Bool
+	f, _, _ = contractSetup(t, &FeaturevisorModule{
+		Name: "reader",
+		ObserveEvaluation: func(evaluation Evaluation, options ObserveEvaluationOptions) {
+			recorder.observe(evaluation, options)
+			// An observer that reads sees its own reads: guard against reading again for them.
+			if reading.CompareAndSwap(false, true) {
+				f.IsEnabled("paid")
+				reading.Store(false)
+			}
+		},
+	})
+
+	f.GetFeatureEvaluations(Context{}, []string{"paid"}, OverrideOptions{})
+
+	expectList(t, "observed", recorder.list(), "flag paid rule bulk", "flag paid rule application")
+}
+
+// Another goroutine's read during a bulk read is that goroutine's own.
+func TestObserveEvaluationSeesAnotherGoroutinesReadDuringABulkReadAsApplication(t *testing.T) {
+	recorder := &contractRecorder{}
+	var f *Featurevisor
+	inBulk := make(chan struct{})
+	done := make(chan struct{})
+	var once sync.Once
+	f, _, _ = contractSetup(t, &FeaturevisorModule{
+		Name: "audit",
+		ObserveEvaluation: func(evaluation Evaluation, options ObserveEvaluationOptions) {
+			recorder.observe(evaluation, options)
+			if options.Source == EvaluationSourceBulk {
+				// Hold the bulk read open while another goroutine reads.
+				once.Do(func() {
+					close(inBulk)
+					<-done
+				})
+			}
+		},
+	})
+
+	go func() {
+		<-inBulk
+		f.IsEnabled("checkout")
+		close(done)
+	}()
+	f.GetFeatureEvaluations(Context{}, []string{"paid"}, OverrideOptions{})
+
+	expectList(t, "observed", recorder.list(),
+		"flag paid rule bulk",
+		"flag paid rule dependency",
+		"flag checkout rule application",
+	)
+}
+
+// Observing reads the membership when it begins, as each phase does, so a module
+// removed during AfterEvaluation neither observes nor is observed after it closed.
+func TestObserveEvaluationReadsTheObserversWhenObservingBegins(t *testing.T) {
+	calls := []string{}
+	var f *Featurevisor
+	f, _, _ = contractSetup(t,
+		&FeaturevisorModule{Name: "remover", AfterEvaluation: func(evaluation Evaluation, _ EvaluateOptions) Evaluation {
+			f.RemoveModule("removed")
+			return evaluation
+		}},
+		&FeaturevisorModule{
+			Name:              "removed",
+			Close:             func() { calls = append(calls, "close") },
+			ObserveEvaluation: func(Evaluation, ObserveEvaluationOptions) { calls = append(calls, "observe") },
+		},
+	)
+
+	f.IsEnabled("paid")
+
+	expectList(t, "calls", calls, "close")
+}
+
+func TestObserveEvaluationSeesWhatAfterEvaluationReturnedAndErrorsWhichAfterEvaluationNeverGets(t *testing.T) {
+	after := []string{}
+	seen := []string{}
+	f, _, _ := contractSetup(t, &FeaturevisorModule{
+		Name: "kill switch",
+		BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
+			if options.Type == EvaluationTypeFlag && options.FeatureKey == "plain" {
+				panic("boom")
+			}
+			return options
+		},
+		AfterEvaluation: func(evaluation Evaluation, _ EvaluateOptions) Evaluation {
+			after = append(after, string(evaluation.Type)+" "+evaluation.Key)
+			if evaluation.Type == EvaluationTypeFlag {
+				disabled := false
+				evaluation.Enabled = &disabled
+			}
+			return evaluation
+		},
+		ObserveEvaluation: func(evaluation Evaluation, options ObserveEvaluationOptions) {
+			enabled := "unset"
+			if evaluation.Enabled != nil {
+				enabled = map[bool]string{true: "true", false: "false"}[*evaluation.Enabled]
+			}
+			seen = append(seen, evaluation.Key+" "+string(evaluation.Reason)+" "+enabled)
+		},
+	})
+
+	if f.IsEnabled("paid") || f.IsEnabled("plain") {
+		t.Fatal("both read as disabled")
+	}
+
+	expectList(t, "after", after, "flag paid")
+	expectList(t, "observed", seen, "paid rule false", "plain error unset")
+}
+
+// A dependency that fails, such as a cycle, fails the evaluation that asked for
+// it, which AfterEvaluation does not get: only evaluations that complete reach it.
+func TestAfterEvaluationNeverGetsAnEvaluationADependencyFailed(t *testing.T) {
+	after := []string{}
+	recorder := &contractRecorder{}
+	f, _, count := contractSetup(t, &FeaturevisorModule{
+		Name: "audit",
+		AfterEvaluation: func(evaluation Evaluation, _ EvaluateOptions) Evaluation {
+			after = append(after, evaluation.Key)
+			return evaluation
+		},
+		ObserveEvaluation: recorder.observe,
+	})
+
+	evaluation := f.EvaluateFlag("loop")
+
+	if evaluation.Reason != EvaluationReasonError || evaluation.Key != "loop" {
+		t.Fatalf("expected the loop to fail, got %+v", evaluation)
+	}
+	expectList(t, "after", after)
+	expectList(t, "observed", recorder.list(), "flag loop error application")
+	if count("evaluation_error") != 1 {
+		t.Fatalf("expected one evaluation_error, got %d", count("evaluation_error"))
+	}
+}
+
+func TestObserveEvaluationPanicIsReportedOncePerModuleAndDatafile(t *testing.T) {
+	recorder := &contractRecorder{}
+	f, _, count := contractSetup(t,
+		&FeaturevisorModule{Name: "broken", ObserveEvaluation: func(evaluation Evaluation, _ ObserveEvaluationOptions) {
+			if evaluation.Key == "paid" {
+				panic("observer failed")
+			}
+		}},
+		&FeaturevisorModule{Name: "audit", ObserveEvaluation: recorder.observe},
+	)
+
+	for read := 0; read < 2; read++ {
+		if !f.IsEnabled("paid") {
+			t.Fatal("observing changes no answer")
+		}
+	}
+	if f.GetGlobalVariable("theme") != "light" {
+		t.Fatal("observing changes no answer")
+	}
+	// The observers after it still see every evaluation.
+	expectList(t, "observed", recorder.list(),
+		"flag paid rule application", "flag paid rule application", "variable theme variable_default application")
+	if count("module_observer_error") != 1 {
+		t.Fatalf("expected one module_observer_error, got %d", count("module_observer_error"))
+	}
+
+	f.SetDatafile(contractDatafile("1"), true)
+	f.IsEnabled("paid")
+	if count("module_observer_error") != 2 {
+		t.Fatalf("expected a module_observer_error for the new datafile, got %d", count("module_observer_error"))
+	}
+}
+
+// Reported once per module and datafile however many goroutines observe at once,
+// without a lock on the path of an observer that does not panic.
+func TestObserveEvaluationPanicIsReportedOnceFromManyGoroutines(t *testing.T) {
+	f, _, count := contractSetup(t, &FeaturevisorModule{Name: "broken", ObserveEvaluation: func(Evaluation, ObserveEvaluationOptions) {
+		panic("observer failed")
+	}})
+	var group sync.WaitGroup
+	for worker := 0; worker < 8; worker++ {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for read := 0; read < 50; read++ {
+				if !f.IsEnabled("paid", Context{"userId": "user-1"}) {
+					t.Error("observing changes no answer")
+				}
+			}
+		}()
+	}
+	group.Wait()
+	if count("module_observer_error") != 1 {
+		t.Fatalf("expected one module_observer_error, got %d", count("module_observer_error"))
+	}
+}
+
+func TestEvaluationKeyNamesTheEntryRead(t *testing.T) {
+	f, _, _ := contractSetup(t, &FeaturevisorModule{
+		Name: "redirect",
+		BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
+			if options.Type == EvaluationTypeFlag && options.FeatureKey == "old" {
+				options.FeatureKey = "paid"
+			}
+			if options.Type == EvaluationTypeFlag && options.FeatureKey == "circle" {
+				options.FeatureKey = "loop"
+			}
+			return options
+		},
+	})
+
+	for _, check := range []struct {
+		evaluation      Evaluation
+		key, featureKey string
+		reason          EvaluationReason
+	}{
+		{f.EvaluateFlag("paid"), "paid", "paid", EvaluationReasonRule},
+		{f.EvaluateFlag("old"), "paid", "paid", EvaluationReasonRule},
+		{f.EvaluateVariation("plain"), "plain", "plain", EvaluationReasonAllocated},
+		{f.EvaluateVariable("plain", "limit"), "plain", "plain", EvaluationReasonVariableDefault},
+		{f.EvaluateGlobalVariable("theme"), "theme", "", EvaluationReasonVariableDefault},
+		{f.EvaluateFlag("missing"), "missing", "missing", EvaluationReasonFeatureNotFound},
+		// A failed evaluation is named as a successful one would be.
+		{f.EvaluateFlag("circle"), "loop", "loop", EvaluationReasonError},
+	} {
+		if check.evaluation.Key != check.key || string(check.evaluation.FeatureKey) != check.featureKey || check.evaluation.Reason != check.reason {
+			t.Fatalf("expected key %q, featureKey %q and reason %s, got %q, %q and %s",
+				check.key, check.featureKey, check.reason, check.evaluation.Key, check.evaluation.FeatureKey, check.evaluation.Reason)
+		}
+	}
+}
+
+// A BeforeEvaluation phase applies whole or not at all: when a module panics
+// after another redirected the feature and changed the context, the failed
+// evaluation is named as asked and observed with the context it began with.
+func TestABeforeEvaluationThatPanicsLeavesNoneOfItsPhasesChanges(t *testing.T) {
+	var observedContext Context
+	var observed Evaluation
+	f, _, _ := contractSetup(t,
+		&FeaturevisorModule{Name: "redirect", BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
+			options.FeatureKey = "checkout"
+			options.Context = Context{"region": "eu"}
+			return options
+		}},
+		&FeaturevisorModule{Name: "broken", BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
+			if options.FeatureKey == "checkout" {
+				panic("module failed")
+			}
+			return options
+		}},
+		&FeaturevisorModule{Name: "audit", ObserveEvaluation: func(evaluation Evaluation, options ObserveEvaluationOptions) {
+			observed, observedContext = evaluation, options.Context
+		}},
+	)
+
+	f.IsEnabled("paid")
+
+	if observed.Key != "paid" || observed.FeatureKey != "paid" || observed.Reason != EvaluationReasonError {
+		t.Fatalf("expected paid to fail as asked, got %+v", observed)
+	}
+	if _, present := observedContext["region"]; present || observedContext["userId"] != "user-1" {
+		t.Fatalf("expected the context it began with, got %v", observedContext)
+	}
+}
+
+// Diagnostics that carry an evaluation carry its key, as the detailed getter's result does.
+func TestDiagnosticEvaluationsCarryTheirKey(t *testing.T) {
+	keys := map[string]string{}
+	level := LogLevelDebug
+	f := CreateFeaturevisor(FeaturevisorOptions{
+		Datafile: contractDatafile("1"),
+		Context:  Context{"userId": "user-1"},
+		LogLevel: &level,
+		OnDiagnostic: func(diagnostic FeaturevisorDiagnostic) {
+			if evaluation, found := diagnostic.Details["evaluation"].(Evaluation); found {
+				keys[diagnostic.Code] = evaluation.Key
+			}
+		},
+	})
+	defer f.Close()
+
+	f.IsEnabled("paid")
+	f.IsEnabled("missing")
+
+	if keys["rule"] != "paid" || keys["feature_not_found"] != "missing" {
+		t.Fatalf("diagnostic evaluations lack their keys: %v", keys)
+	}
+}
+
+func TestEvaluateAnswersThroughEveryPhase(t *testing.T) {
+	calls := []string{}
+	var observedEvaluation Evaluation
+	var observedOptions ObserveEvaluationOptions
+	_, api, _ := contractSetup(t, &FeaturevisorModule{
+		Name: "phases",
+		BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
+			calls = append(calls, "before "+string(options.Type))
+			context := Context{}
+			for key, value := range options.Context {
+				context[key] = value
+			}
+			context["region"] = "eu"
+			options.Context = context
+			return options
+		},
+		AfterEvaluation: func(evaluation Evaluation, _ EvaluateOptions) Evaluation {
+			calls = append(calls, "after "+string(evaluation.Type))
+			return evaluation
+		},
+		ObserveEvaluation: func(evaluation Evaluation, options ObserveEvaluationOptions) {
+			calls = append(calls, "observe "+string(evaluation.Type))
+			observedEvaluation, observedOptions = evaluation, options
+		},
+	})
+
+	evaluation := api.Evaluate(PackageEvaluationRequest{Type: "test", Key: "first", Context: Context{"plan": "pro"}}, func(scope PackageEvaluationScope) (PackageAnswer, error) {
+		calls = append(calls, "callback")
+		return PackageAnswer{Reason: "answered", Details: []interface{}{scope.Context["region"], scope.Context["plan"], scope.MatchConditions("*", nil)}}, nil
+	})
+
+	expected := Evaluation{Type: "test", Key: "first", Reason: "answered", Details: []interface{}{"eu", "pro", true}}
+	if !reflect.DeepEqual(evaluation, expected) {
+		t.Fatalf("expected %+v, got %+v", expected, evaluation)
+	}
+	expectList(t, "calls", calls, "before test", "callback", "after test", "observe test")
+	if !reflect.DeepEqual(observedEvaluation, evaluation) || observedOptions.Source != EvaluationSourceApplication ||
+		observedOptions.Context["region"] != "eu" || observedOptions.Context["plan"] != "pro" {
+		t.Fatalf("observed %+v with %+v", observedEvaluation, observedOptions)
+	}
+}
+
+// A module that builds options of its own, rather than changing those it got,
+// cannot take the instance's own state from an evaluation.
+func TestEvaluateKeepsTheInstancesStateWhenAModuleBuildsItsOwnOptions(t *testing.T) {
+	recorder := &contractRecorder{}
+	_, api, _ := contractSetup(t,
+		&FeaturevisorModule{Name: "fresh", BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
+			fresh := EvaluateOptions{}
+			fresh.Type, fresh.Key, fresh.FeatureKey = options.Type, options.Key, options.FeatureKey
+			fresh.Context = options.Context
+			return fresh
+		}},
+		&FeaturevisorModule{Name: "audit", ObserveEvaluation: recorder.observe},
+	)
+
+	evaluation := api.Evaluate(PackageEvaluationRequest{Type: "test", Key: "first"}, func(scope PackageEvaluationScope) (PackageAnswer, error) {
+		return PackageAnswer{Reason: "answered", Details: scope.MatchConditions([]interface{}{map[string]interface{}{"feature": "paid"}}, nil)}, nil
+	})
+
+	if evaluation.Reason != "answered" || evaluation.Details != true {
+		t.Fatalf("expected an answer, got %+v", evaluation)
+	}
+	expectList(t, "observed", recorder.list(), "flag paid rule dependency", "test first answered application")
+}
+
+func TestEvaluateFailsOnceAFailedDependencyFailedItEvenWhenTheCallbackGoesOn(t *testing.T) {
+	recorder := &contractRecorder{}
+	_, api, count := contractSetup(t, &FeaturevisorModule{Name: "audit", ObserveEvaluation: recorder.observe})
+	var during error
+	var later bool
+
+	evaluation := api.Evaluate(PackageEvaluationRequest{Type: "test", Key: "first"}, func(scope PackageEvaluationScope) (PackageAnswer, error) {
+		scope.MatchConditions([]interface{}{map[string]interface{}{"feature": "loop"}}, nil)
+		during = scope.Err()
+		// Every condition after a failure fails too, so a callback cannot answer in part.
+		later = scope.MatchConditions("*", nil)
+		return PackageAnswer{Reason: "answered"}, nil
+	})
+
+	if evaluation.Type != "test" || evaluation.Key != "first" || evaluation.Reason != EvaluationReasonError {
+		t.Fatalf("expected the answer to fail, got %+v", evaluation)
+	}
+	if evaluation.Error == nil || !strings.Contains(evaluation.Error.Error(), "Circular dependency") || !errors.Is(during, evaluation.Error) {
+		t.Fatalf("expected the cycle's error, got %v and %v", evaluation.Error, during)
+	}
+	if later {
+		t.Fatal("a condition after a failure does not match")
+	}
+	if count("evaluation_error") != 1 {
+		t.Fatalf("expected one evaluation_error, got %d", count("evaluation_error"))
+	}
+	expectList(t, "observed", recorder.list(), "test first error application")
+}
+
+func TestEvaluateAnswersErrorForAFailureInAnyPhase(t *testing.T) {
+	recorder := &contractRecorder{}
+	failIn := ""
+	_, api, count := contractSetup(t, &FeaturevisorModule{
+		Name: "audit",
+		BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
+			if failIn == "before" {
+				panic("before failed")
+			}
+			return options
+		},
+		AfterEvaluation: func(evaluation Evaluation, _ EvaluateOptions) Evaluation {
+			if failIn == "after" {
+				panic(errors.New("after failed"))
+			}
+			return evaluation
+		},
+		ObserveEvaluation: recorder.observe,
+	})
+
+	failures := []string{}
+	for _, phase := range []string{"callback", "returned", "before", "after"} {
+		failIn = phase
+		evaluation := api.Evaluate(PackageEvaluationRequest{Type: "test", Key: "first"}, func(PackageEvaluationScope) (PackageAnswer, error) {
+			switch phase {
+			case "callback":
+				panic("callback failed")
+			case "returned":
+				return PackageAnswer{}, errors.New("returned failed")
+			}
+			return PackageAnswer{Reason: "answered"}, nil
+		})
+		if evaluation.Reason != EvaluationReasonError || evaluation.Error == nil {
+			t.Fatalf("%s: expected error, got %+v", phase, evaluation)
+		}
+		failures = append(failures, evaluation.Error.Error())
+	}
+
+	expectList(t, "errors", failures, "callback failed", "returned failed", "before failed", "after failed")
+	if count("evaluation_error") != 4 {
+		t.Fatalf("expected four evaluation_error, got %d", count("evaluation_error"))
+	}
+	expectList(t, "observed", recorder.list(),
+		"test first error application", "test first error application", "test first error application", "test first error application")
+}
+
+// A callback written for the released Evaluate does not compile against this
+// one, and one that answers no reason fails with an error naming Read.
+func TestEvaluateAnswersErrorWhenTheCallbackAnswersNoReason(t *testing.T) {
+	recorder := &contractRecorder{}
+	_, api, count := contractSetup(t, &FeaturevisorModule{Name: "audit", ObserveEvaluation: recorder.observe})
+
+	evaluation := api.Evaluate(PackageEvaluationRequest{Type: "test", Key: "first"}, func(scope PackageEvaluationScope) (PackageAnswer, error) {
+		return PackageAnswer{Details: scope.MatchConditions("*", nil)}, nil
+	})
+
+	if evaluation.Reason != EvaluationReasonError || evaluation.Error == nil || !strings.Contains(evaluation.Error.Error(), "Read") {
+		t.Fatalf("expected an error naming Read, got %+v", evaluation)
+	}
+	if count("evaluation_error") != 1 {
+		t.Fatalf("expected one evaluation_error, got %d", count("evaluation_error"))
+	}
+	expectList(t, "observed", recorder.list(), "test first error application")
+}
+
+// An answer of error fails as a returned error does, so every error evaluation
+// has its error and its diagnostic, and AfterEvaluation never gets one.
+func TestEvaluateTreatsAnAnsweredErrorAsAReturnedOne(t *testing.T) {
+	recorder := &contractRecorder{}
+	after := []string{}
+	_, api, count := contractSetup(t, &FeaturevisorModule{
+		Name: "audit",
+		AfterEvaluation: func(evaluation Evaluation, _ EvaluateOptions) Evaluation {
+			after = append(after, string(evaluation.Reason))
+			return evaluation
+		},
+		ObserveEvaluation: recorder.observe,
+	})
+
+	evaluation := api.Evaluate(PackageEvaluationRequest{Type: "test", Key: "first"}, func(PackageEvaluationScope) (PackageAnswer, error) {
+		return PackageAnswer{Reason: EvaluationReasonError, Details: map[string]interface{}{}}, nil
+	})
+
+	if evaluation.Reason != EvaluationReasonError || evaluation.Error == nil || !strings.Contains(evaluation.Error.Error(), "return the error instead") {
+		t.Fatalf("expected an error, got %+v", evaluation)
+	}
+	if count("evaluation_error") != 1 {
+		t.Fatalf("expected one evaluation_error, got %d", count("evaluation_error"))
+	}
+	expectList(t, "after", after)
+	expectList(t, "observed", recorder.list(), "test first error application")
+}
+
+func TestReadReturnsTheBodysResultWithNoAfterEvaluationAndNothingObserved(t *testing.T) {
+	calls := []string{}
+	_, api, _ := contractSetup(t, &FeaturevisorModule{
+		Name: "audit",
+		AfterEvaluation: func(evaluation Evaluation, _ EvaluateOptions) Evaluation {
+			calls = append(calls, "after")
+			return evaluation
+		},
+		ObserveEvaluation: func(Evaluation, ObserveEvaluationOptions) { calls = append(calls, "observe") },
+	})
+
+	var matched bool
+	var region interface{}
+	api.Read(PackageEvaluationRequest{Type: "schema", Key: "signUp", Context: Context{"region": "eu"}}, func(scope PackageEvaluationScope) {
+		matched, region = scope.MatchConditions("*", nil), scope.Context["region"]
+	})
+
+	if !matched || region != "eu" {
+		t.Fatalf("read %v and %v", matched, region)
+	}
+	expectList(t, "calls", calls)
+}
+
+func TestReadFailsOnlyTheConditionThatFailed(t *testing.T) {
+	_, api, count := contractSetup(t)
+
+	answers := []bool{}
+	var failure error
+	api.Read(PackageEvaluationRequest{Type: "test", Key: "first"}, func(scope PackageEvaluationScope) {
+		answers = append(answers, scope.MatchConditions([]interface{}{map[string]interface{}{"feature": "loop"}}, nil))
+		failure = scope.Err()
+		answers = append(answers, scope.MatchConditions("*", nil))
+	})
+
+	if !reflect.DeepEqual(answers, []bool{false, true}) || failure != nil {
+		t.Fatalf("expected [false true] and no failure, got %v and %v", answers, failure)
+	}
+	if count("evaluation_error") != 1 {
+		t.Fatalf("expected one evaluation_error, got %d", count("evaluation_error"))
+	}
+}
+
+// A package's evaluation is an Evaluation whose Type is the package's own, which
+// encodes as the package's type and decodes back equal.
+func TestAPackageEvaluationEncodesItsOwnType(t *testing.T) {
+	_, api, _ := contractSetup(t)
+	evaluation := api.Evaluate(PackageEvaluationRequest{Type: "schema", Key: "signUp"}, func(PackageEvaluationScope) (PackageAnswer, error) {
+		return PackageAnswer{Reason: "valid", Details: map[string]interface{}{"valid": true, "hash": "s1", "issues": []interface{}{}}}, nil
+	})
+
+	encoded, err := json.Marshal(evaluation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != `{"type":"schema","key":"signUp","reason":"valid","details":{"hash":"s1","issues":[],"valid":true}}` {
+		t.Fatalf("encoded as %s", encoded)
+	}
+	var decoded Evaluation
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(decoded, evaluation) {
+		t.Fatalf("decoded %+v, not %+v", decoded, evaluation)
+	}
+}
+
+// An observer that evaluates starts an evaluation of its own, observed as the
+// application's, while the dependency it observes goes on.
+func TestAnObserverThatEvaluatesStartsAnEvaluationOfItsOwn(t *testing.T) {
+	recorder := &contractRecorder{}
+	var f *Featurevisor
+	reading := false
+	f, _, _ = contractSetup(t, &FeaturevisorModule{Name: "audit", ObserveEvaluation: func(evaluation Evaluation, options ObserveEvaluationOptions) {
+		recorder.observe(evaluation, options)
+		if options.Source == EvaluationSourceDependency && !reading {
+			reading = true
+			f.IsEnabled("beta")
+			reading = false
+		}
+	}})
+
+	if !f.IsEnabled("checkout") {
+		t.Fatal("checkout is enabled")
+	}
+
+	expectList(t, "observed", recorder.list(),
+		"flag paid rule dependency",
+		"variable theme variable_default dependency",
+		"flag beta rule application",
+		"flag checkout rule application",
+	)
+}
+
+// A module holds no reference to the instances it is added to, so an instance
+// nobody closes is collected while its module lives on.
+var contractLongLivedModule = &FeaturevisorModule{Name: "long lived", ObserveEvaluation: func(Evaluation, ObserveEvaluationOptions) {}}
+
+// contractSentinel is held by an instance alone, so its finalizer runs once the
+// instance is collected. The instance's own closures refer to it, and a
+// finalizer on an object in such a cycle never runs.
+type contractSentinel struct{ data [64]byte }
+
+func TestAnUnclosedInstanceIsCollectedWhileItsModuleLivesOn(t *testing.T) {
+	collected := make(chan struct{})
+	func() {
+		level := LogLevelFatal
+		sentinel := &contractSentinel{}
+		runtime.SetFinalizer(sentinel, func(collectedSentinel *contractSentinel) {
+			_ = collectedSentinel.data
+			close(collected)
+		})
+		f := CreateFeaturevisor(FeaturevisorOptions{
+			Datafile: contractDatafile("1"), LogLevel: &level,
+			Context: Context{"userId": "user-1", "sentinel": sentinel},
+			Modules: []*FeaturevisorModule{contractLongLivedModule},
+		})
+		f.IsEnabled("paid")
+	}()
+	for attempt := 0; attempt < 50; attempt++ {
+		runtime.GC()
+		select {
+		case <-collected:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Fatal("the instance was kept alive")
+}
+
+// Observers, AfterEvaluation and getters from many goroutines while modules come
+// and go, for the race detector.
+func TestObserversAreSafeWhileModulesChange(t *testing.T) {
+	var observed atomic.Int64
+	f, api, _ := contractSetup(t, &FeaturevisorModule{Name: "audit", ObserveEvaluation: func(Evaluation, ObserveEvaluationOptions) { observed.Add(1) }})
+	stop := make(chan struct{})
+	var group sync.WaitGroup
+	group.Add(1)
+	go func() {
+		defer group.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			remove := f.AddModule(&FeaturevisorModule{Name: "passing", ObserveEvaluation: func(Evaluation, ObserveEvaluationOptions) {}})
+			remove()
+		}
+	}()
+	var readers sync.WaitGroup
+	for worker := 0; worker < 4; worker++ {
+		readers.Add(1)
+		go func(worker int) {
+			defer readers.Done()
+			for read := 0; read < 200; read++ {
+				f.IsEnabled("checkout")
+				f.GetFeatureEvaluations(Context{}, []string{"paid", "plain"}, OverrideOptions{})
+				api.Evaluate(PackageEvaluationRequest{Type: "test", Key: "first"}, func(scope PackageEvaluationScope) (PackageAnswer, error) {
+					return PackageAnswer{Reason: "answered", Details: scope.MatchConditions([]interface{}{map[string]interface{}{"feature": "paid"}}, nil)}, nil
+				})
+			}
+		}(worker)
+	}
+	readers.Wait()
+	close(stop)
+	group.Wait()
+	if observed.Load() == 0 {
+		t.Fatal("nothing was observed")
+	}
+}
+
+// A failed package evaluation's evaluation_error reaches every diagnostic
+// subscriber, the calling module's own included.
+func TestAFailedPackageEvaluationIsReportedToTheCallingModuleToo(t *testing.T) {
+	var api FeaturevisorModuleApi
+	codes := []string{}
+	contractSetup(t, &FeaturevisorModule{Name: "package", Setup: func(moduleApi FeaturevisorModuleApi) {
+		api = moduleApi
+		moduleApi.OnDiagnostic(func(diagnostic FeaturevisorDiagnostic) {
+			codes = append(codes, diagnostic.Code)
+		}, FeaturevisorModuleDiagnosticOptions{LogLevel: LogLevelError})
+	}})
+
+	api.Evaluate(PackageEvaluationRequest{Type: "test", Key: "first"}, func(scope PackageEvaluationScope) (PackageAnswer, error) {
+		scope.MatchConditions([]interface{}{map[string]interface{}{"feature": "loop"}}, nil)
+		return PackageAnswer{Reason: "answered"}, nil
+	})
+
+	expectList(t, "the package's own diagnostics", codes, "evaluation_error")
+}

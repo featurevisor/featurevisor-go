@@ -4,7 +4,13 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"time"
 )
+
+// timeType is a context value conditions read as a timestamp, which holds
+// fields a snapshot cannot copy one by one and a monotonic clock reading the
+// conditions never read.
+var timeType = reflect.TypeOf(time.Time{})
 
 // EvaluationDependency identifies the immediate evaluation which requested a prerequisite.
 type EvaluationDependency struct {
@@ -93,7 +99,7 @@ func publicModuleOptions(options EvaluateOptions) EvaluateOptions {
 	return options
 }
 
-func restoreModuleInternals(options *EvaluateOptions, previous EvaluateOptions) {
+func restoreModuleInternals(options *EvaluateOptions, previous *EvaluateOptions) {
 	options.DependencyOf = previous.DependencyOf
 	options.DependencyPurpose = previous.DependencyPurpose
 	options.diagnosticReporter = previous.diagnosticReporter
@@ -167,6 +173,10 @@ func cloneContextValue(value reflect.Value, depth int, budget *int, ancestors ma
 	*budget -= 1
 	if depth > 64 || *budget < 0 {
 		return reflect.Value{}, false
+	}
+	if value.Type() == timeType {
+		// A time is a value nothing changes in place.
+		return value, true
 	}
 	switch value.Kind() {
 	case reflect.Interface, reflect.Pointer:
@@ -262,12 +272,7 @@ func cloneContextValue(value reflect.Value, depth int, budget *int, ancestors ma
 			result.Field(index).Set(child)
 		}
 		return result, true
-	case reflect.Float32, reflect.Float64:
-		if math.IsNaN(value.Float()) || math.IsInf(value.Float(), 0) {
-			return reflect.Value{}, false
-		}
-		return value, true
-	case reflect.String, reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+	case reflect.String, reflect.Bool, reflect.Float32, reflect.Float64, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		return value, true
 	default:
@@ -287,6 +292,13 @@ func sameContextValue(a, b reflect.Value, depth int, budget *int) bool {
 	}
 	if a.Type() != b.Type() {
 		return false
+	}
+	if a.Type() == timeType {
+		// The instant and the offset conditions read, never the monotonic clock reading.
+		first, second := a.Interface().(time.Time), b.Interface().(time.Time)
+		_, firstOffset := first.Zone()
+		_, secondOffset := second.Zone()
+		return first.Equal(second) && firstOffset == secondOffset
 	}
 	switch a.Kind() {
 	case reflect.Interface, reflect.Pointer:

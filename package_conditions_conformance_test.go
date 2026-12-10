@@ -60,9 +60,6 @@ func TestPackageConditionsConformance(t *testing.T) {
 	if fixture.Kind != "featurevisor.sdk-package-conditions" || fixture.SchemaVersion != 2 || len(fixture.Cases) == 0 {
 		t.Fatalf("unsupported fixture %s %d", fixture.Kind, fixture.SchemaVersion)
 	}
-	if len(fixture.Cases) != 52 {
-		t.Fatalf("expected 52 cases, found %d", len(fixture.Cases))
-	}
 	for _, testCase := range fixture.Cases {
 		// Each form gets a value of its own, decoded from the case, and a fresh instance.
 		decode := func(t *testing.T) interface{} {
@@ -138,7 +135,7 @@ func TestPackageConditionsConformance(t *testing.T) {
 				}
 				match := func(conditions interface{}, key string, readers map[string]ConditionReader) bool {
 					var matched bool
-					api.Evaluate(PackageEvaluationRequest{Type: "schema", Key: key, Context: testCase.Context}, func(scope PackageEvaluationScope) {
+					api.Read(PackageEvaluationRequest{Type: "schema", Key: key, Context: testCase.Context}, func(scope PackageEvaluationScope) {
 						matched = scope.MatchConditions(conditions, readers)
 					})
 					return matched

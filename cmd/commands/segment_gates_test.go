@@ -64,8 +64,8 @@ func TestSegmentChecksPreserveSelectedTargetAndRestoreOnlyMissingDefinitions(t *
 	collector := newCoverageCollector("", assertion)
 	collector.synthetic = map[string]bool{keys["selected"]: true}
 	rule := "selected"
-	collector.record(featurevisor.Evaluation{FeatureKey: keys["selected"], RuleKey: &rule})
-	collector.record(featurevisor.Evaluation{FeatureKey: segmentGatePrefix + "selected", RuleKey: &rule})
+	collector.record(featurevisor.Evaluation{Type: featurevisor.EvaluationTypeFlag, FeatureKey: keys["selected"], RuleKey: &rule})
+	collector.record(featurevisor.Evaluation{Type: featurevisor.EvaluationTypeFlag, FeatureKey: segmentGatePrefix + "selected", RuleKey: &rule})
 	if len(collector.list()) != 1 {
 		t.Fatal("coverage did not separate real features from synthetic gates")
 	}

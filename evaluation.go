@@ -43,7 +43,12 @@ const (
 // Evaluation represents the result of an evaluation
 type Evaluation struct {
 	// Required
-	Type       EvaluationType   `json:"type"`
+	Type EvaluationType `json:"type"`
+	// Key names the datafile entry the evaluation read: the feature's key for
+	// flags, variations and a feature's variables, the feature a module's
+	// BeforeEvaluation redirected to when it changed FeatureKey, a global
+	// variable's own key, and a package's entry key.
+	Key        string           `json:"key,omitempty"`
 	FeatureKey FeatureKey       `json:"featureKey,omitempty"`
 	Reason     EvaluationReason `json:"reason"`
 
@@ -72,6 +77,13 @@ type Evaluation struct {
 	VariableOverrideKey   *string         `json:"variableOverrideKey,omitempty"`
 	VariableOverridePath  []string        `json:"variableOverridePath,omitempty"`
 	VariableOverridePaths [][]string      `json:"variableOverridePaths,omitempty"`
+
+	// Package
+	//
+	// Details is a package's own answer, such as a schema validation's, in an
+	// evaluation whose Type is the package's, such as "schema".
+	Details interface{} `json:"details,omitempty"`
+
 	variableValueSet      bool
 	getterValueNormalized bool
 }
