@@ -1432,14 +1432,16 @@ func evaluateFeature(options EvaluateOptions) (evaluation Evaluation) {
 						startRange := currentWeight * 100000 / totalWeight
 						endRange := (currentWeight + weightInt) * 100000 / totalWeight
 
-						options.diagnosticReporter.Debug("checking variation weight range", logDetails{
-							"variationValue": vw.value,
-							"weight":         weightInt,
-							"startRange":     startRange,
-							"endRange":       endRange,
-							"bucketValue":    bucketValue,
-							"totalWeight":    totalWeight,
-						})
+						if options.diagnosticReporter.receivesDebug() {
+							options.diagnosticReporter.Debug("checking variation weight range", logDetails{
+								"variationValue": vw.value,
+								"weight":         weightInt,
+								"startRange":     startRange,
+								"endRange":       endRange,
+								"bucketValue":    bucketValue,
+								"totalWeight":    totalWeight,
+							})
+						}
 
 						if bucketValue >= startRange && bucketValue < endRange {
 							// Find the variation object

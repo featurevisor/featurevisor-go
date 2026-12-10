@@ -443,9 +443,11 @@ func (d *instanceEvaluationDataProvider) AllSegmentsAreMatched(groupSegments int
 	}()
 	// Handle wildcard
 	if groupSegments == "*" {
-		d.diagnostics.Debug("matched wildcard segment", logDetails{
-			"segments": groupSegments,
-		})
+		if d.diagnostics.receivesDebug() {
+			d.diagnostics.Debug("matched wildcard segment", logDetails{
+				"segments": groupSegments,
+			})
+		}
 		return true
 	}
 
@@ -454,10 +456,12 @@ func (d *instanceEvaluationDataProvider) AllSegmentsAreMatched(groupSegments int
 		segment := d.getSegmentForEvaluation(SegmentKey(segmentKey))
 		if segment != nil {
 			matched := d.SegmentIsMatched(&segment.Segment, context)
-			d.diagnostics.Debug("checked single segment", logDetails{
-				"segment": segmentKey,
-				"matched": matched,
-			})
+			if d.diagnostics.receivesDebug() {
+				d.diagnostics.Debug("checked single segment", logDetails{
+					"segment": segmentKey,
+					"matched": matched,
+				})
+			}
 			return matched
 		}
 		return false
@@ -539,9 +543,11 @@ func (d *instanceEvaluationDataProvider) AllSegmentsAreMatched(groupSegments int
 		}
 	}
 
-	d.diagnostics.Debug("no segments matched", logDetails{
-		"segments": groupSegments,
-	})
+	if d.diagnostics.receivesDebug() {
+		d.diagnostics.Debug("no segments matched", logDetails{
+			"segments": groupSegments,
+		})
+	}
 	return false
 }
 
@@ -550,10 +556,12 @@ func (d *instanceEvaluationDataProvider) GetMatchedTraffic(traffic []Traffic, co
 	for _, t := range traffic {
 		conditions := (&entityNormalizer{}).selectConditions(t.Conditions, t.Segments, nil, false)
 		if conditionsAreMatched(conditions, evaluateDependencies{Context: context, instanceEvaluationDataProvider: d}) {
-			d.diagnostics.Debug("matched traffic rule", logDetails{
-				"ruleKey":  t.Key,
-				"segments": t.Segments,
-			})
+			if d.diagnostics.receivesDebug() {
+				d.diagnostics.Debug("matched traffic rule", logDetails{
+					"ruleKey":  t.Key,
+					"segments": t.Segments,
+				})
+			}
 			return &t
 		}
 	}

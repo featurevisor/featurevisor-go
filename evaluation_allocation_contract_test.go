@@ -88,3 +88,28 @@ func TestOrdinaryRootDoesNotAllocateDependencyFrameTables(t *testing.T) {
 		t.Fatal("root observer was not called")
 	}
 }
+
+// A debug diagnostic nobody receives is never built: a variation chosen by
+// weight allocates the same whichever weight it lands on, where each weight
+// checked built a diagnostic's details before.
+func TestADebugDiagnosticNobodyReceivesIsNeverBuilt(t *testing.T) {
+	weighted := func(weights string) *Featurevisor {
+		level := LogLevelWarn
+		return CreateFeaturevisor(FeaturevisorOptions{Datafile: `{"schemaVersion": "2", "revision": "weights", "segments": {}, "features": {"w": {"bucketBy": "userId",
+			"variations": [{"value": "a"}, {"value": "b"}, {"value": "c"}, {"value": "d"}],
+			"traffic": [{"key": "all", "segments": "*", "percentage": 100000, "allocation": [], "variationWeights": ` + weights + `}]}}}`, LogLevel: &level})
+	}
+	first, last := weighted(`{"a": 97, "b": 1, "c": 1, "d": 1}`), weighted(`{"a": 1, "b": 1, "c": 1, "d": 97}`)
+	defer first.Close()
+	defer last.Close()
+	context := Context{"userId": "user-1"}
+	if *first.GetVariation("w", context) != "a" || *last.GetVariation("w", context) != "d" {
+		t.Fatal("expected the first and the last weight")
+	}
+
+	checkedOne := testing.AllocsPerRun(100, func() { first.GetVariation("w", context) })
+	checkedFour := testing.AllocsPerRun(100, func() { last.GetVariation("w", context) })
+	if checkedFour != checkedOne {
+		t.Fatalf("checking four weights allocates %.0f, checking one %.0f", checkedFour, checkedOne)
+	}
+}
