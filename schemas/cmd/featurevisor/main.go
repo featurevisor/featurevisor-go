@@ -52,6 +52,9 @@ func validate(f *featurevisor.Featurevisor, schema string, value interface{}, co
 	return checked
 }
 
+// fieldPath writes a path of keys and row indexes as Field takes it, as an issue's own path is written.
+func fieldPath(path []any) string { return schemas.Issue{Path: path}.Field() }
+
 // excludedFields walks the view of a value, taking the paths of the fields that do not apply. For an
 // object the keys are the handle's fields in order, then the value's own keys not among them, and an
 // excluded field is recorded and not entered, while any other is entered when its value holds more.
@@ -82,7 +85,7 @@ func excludedFields(handle *schemas.Handle, value interface{}, path []interface{
 		}
 		sort.Strings(keys)
 		for _, key := range keys {
-			visit(key, handle.Field(schemas.FormatPath([]any{key})))
+			visit(key, handle.Field(fieldPath([]any{key})))
 		}
 	case []interface{}:
 		if handle.RenderAs() != schemas.RenderAsList {
@@ -132,7 +135,7 @@ func constraintsAt(view *schemas.Handle, path []interface{}) map[string]interfac
 				steps[index] = int(number)
 			}
 		}
-		parent = view.Field(schemas.FormatPath(steps))
+		parent = view.Field(fieldPath(steps))
 	}
 	if constraints, found := parent.FieldConstraints()[name]; found {
 		return constraintsMap(constraints)

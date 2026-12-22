@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -1071,8 +1072,8 @@ func runCheck(ctx context.Context, c check, t target, info CheckInfo, outcome *C
 		}
 		if !ok {
 			// An issue's params hold JSON values only, so every SDK and a server's response can carry them.
-			if stray := strayParams(more); stray != "" {
-				*outcome, *failure = CodeRefineError, fmt.Errorf("check %q gave params that hold more than JSON values, at %s", c.key, strayParams(more))
+			if stray := strayParam(more); stray != "" {
+				*outcome, *failure = CodeRefineError, fmt.Errorf("check %q gave params that hold more than JSON values, at %s", c.key, stray)
 				return false
 			}
 			*outcome, *params = CodeRefine, more
@@ -1864,54 +1865,52 @@ func ParseAs[T any](handle *Handle, value any, options ...ValidateOptions) (T, e
 	return typed, nil
 }
 
-// strayParams gives the first param of a check's params that holds more than JSON values, or empty.
-func strayParams(params map[string]any) string {
+// strayParam gives the first param a check gave that holds more than JSON values, such as a function, a
+// time or NaN, or empty. A typed list or map, such as []string, holds them where its items do.
+func strayParam(params map[string]any) string {
 	for _, key := range sortedKeys(params) {
-		if notJSON(params[key], key, 0) != "" {
+		if !holdsJSON(params[key], 0) {
 			return key
 		}
 	}
 	return ""
 }
 
-// notJSON gives where a check's params hold more than JSON values, such as a function, a time or NaN,
-// as the name of the param, or empty where they hold JSON values only: text, finite numbers, booleans,
-// null, and lists and objects of them.
-func notJSON(value any, at string, depth int) string {
+// holdsJSON reports whether a value is text, a finite number, a boolean, null, or a list or an object of them.
+func holdsJSON(value any, depth int) bool {
 	if depth > 64 {
-		return at + "!"
+		return false
 	}
-	switch v := value.(type) {
-	case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
-		return ""
-	case float32:
-		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-			return at + "!"
-		}
-		return ""
-	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return at + "!"
-		}
-		return ""
-	case []any:
-		for _, item := range v {
-			if found := notJSON(item, at, depth+1); found != "" {
-				return found
-			}
-		}
-		return ""
-	case map[string]any:
-		for _, key := range sortedKeys(v) {
-			name := at
-			if name == "" {
-				name = key
-			}
-			if found := notJSON(v[key], name, depth+1); found != "" {
-				return found
-			}
-		}
-		return ""
+	if value == nil {
+		return true
 	}
-	return at + "!"
+	held := reflect.ValueOf(value)
+	if _, writesItself := value.(json.Marshaler); writesItself {
+		return false
+	}
+	switch held.Kind() {
+	case reflect.String, reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return true
+	case reflect.Float32, reflect.Float64:
+		return !math.IsNaN(held.Float()) && !math.IsInf(held.Float(), 0)
+	case reflect.Slice, reflect.Array:
+		for index := 0; index < held.Len(); index++ {
+			if !holdsJSON(held.Index(index).Interface(), depth+1) {
+				return false
+			}
+		}
+		return true
+	case reflect.Map:
+		if held.Type().Key().Kind() != reflect.String {
+			return false
+		}
+		for _, key := range held.MapKeys() {
+			if !holdsJSON(held.MapIndex(key).Interface(), depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }

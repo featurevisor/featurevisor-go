@@ -108,10 +108,36 @@ func parsePath(path string) []step {
 	return steps
 }
 
-// quotedKey writes a key in brackets, quoted as JSON quotes text.
+// quotedKey writes a key in brackets, quoted as JSON quotes text in every SDK. encoding/json is not used,
+// since it also escapes &, <, > and the line separators, so a key would be written as no other SDK writes it.
 func quotedKey(key string) string {
-	encoded, _ := json.Marshal(key)
-	return "[" + string(encoded) + "]"
+	var out strings.Builder
+	out.WriteString(`["`)
+	for _, character := range key {
+		switch character {
+		case '"', '\\':
+			out.WriteByte('\\')
+			out.WriteRune(character)
+		case '\b':
+			out.WriteString(`\b`)
+		case '\f':
+			out.WriteString(`\f`)
+		case '\n':
+			out.WriteString(`\n`)
+		case '\r':
+			out.WriteString(`\r`)
+		case '\t':
+			out.WriteString(`\t`)
+		default:
+			if character < 0x20 {
+				fmt.Fprintf(&out, `\u%04x`, character)
+			} else {
+				out.WriteRune(character)
+			}
+		}
+	}
+	out.WriteString(`"]`)
+	return out.String()
 }
 
 // joinKey gives a path with a key after it: by a dot, or quoted in brackets where a path would read the key otherwise.
@@ -219,10 +245,6 @@ func messagePath(field string) []string {
 }
 
 func partText(part any) string { return fmt.Sprint(part) }
-
-// FormatPath writes a path of keys and row indexes as Field takes it, a key quoted in brackets where a path
-// would read it otherwise, such as labels["member.joined"], so a path is never joined with dots by hand.
-func FormatPath(path []any) string { return formatPath(path) }
 
 // formatPath writes a concrete path with dots, such as items.0.name: indexes by dots, and keys as formatSteps writes them.
 func formatPath(path []any) string {

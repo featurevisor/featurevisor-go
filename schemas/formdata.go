@@ -267,10 +267,10 @@ func rulesFor(object any, value any, resolve resolver, adjust adjustFunc) node {
 // settle settles a value read from a form by its schema. A row of objects no input named reads as an
 // empty object, so every row keeps its index, while other lists close their gaps. An unchecked box
 // reads as false, and a required list with nothing chosen as an empty one, since neither sends
-// anything. That holds at every depth, so an object nothing was sent for holds them too, unless it is
-// one of the objects around it, as in a schema that references itself. An optional one is filled only
-// when that is all it requires, so one that needs a text field stays absent. above names those
-// objects: a schema by its hash, which a view's copies keep, and any other object by itself.
+// anything. That holds at every depth, so a required object nothing was sent for holds them too,
+// unless it is one of the objects around it, as in a schema that references itself. An optional object
+// nothing was sent for stays absent, whatever it requires. above names those objects: a schema by its
+// hash, which a view's copies keep, and any other object by itself.
 func settle(object any, value any, resolve resolver, adjust adjustFunc, above []any, absentRow bool) any {
 	rules := rulesFor(object, value, resolve, adjust)
 	if list, isList := value.([]any); isList {

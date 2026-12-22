@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
 )
@@ -215,5 +216,40 @@ func TestSubscribeFollowsTheVersionAContextTheRulesReadIncluded(t *testing.T) {
 	f.SetContext(featurevisor.Context{"depositLimit": 100})
 	if calls.Load() != 1 {
 		t.Fatal("stopped")
+	}
+}
+
+func TestKeysAreQuotedAsEverySDKQuotesThem(t *testing.T) {
+	for key, want := range map[string]string{
+		"a.b&c": `["a.b&c"]`, "a.<b>": `["a.<b>"]`, "a./b": `["a./b"]`, "é.ü": `["é.ü"]`, "a.😀": `["a.😀"]`,
+		`a."q"`: `["a.\"q\""]`, `a.\b`: `["a.\\b"]`, "a.\nb": `["a.\nb"]`, "a.\u2028b": "[\"a.\u2028b\"]",
+		"a.\x7fb": "[\"a.\x7fb\"]", "a.\x01b": `["a.\u0001b"]`,
+	} {
+		written := Issue{Path: []any{key}}.Field()
+		if written != want {
+			t.Errorf("%q is written %s, not %s", key, written, want)
+		}
+		if steps := parsePath(written); len(steps) != 1 || steps[0].key != key {
+			t.Errorf("%s reads as %v, not %q", written, steps, key)
+		}
+	}
+}
+
+func TestParamsMayBeTypedListsAndMaps(t *testing.T) {
+	for name, each := range map[string]struct {
+		params map[string]any
+		stray  string
+	}{
+		"text":          {map[string]any{"taken": "ada"}, ""},
+		"typed list":    {map[string]any{"suggestions": []string{"ada1", "ada2"}}, ""},
+		"typed map":     {map[string]any{"limits": map[string]int{"nl": 2}}, ""},
+		"a nil inside":  {map[string]any{"list": []any{nil, 1.5}}, ""},
+		"a time":        {map[string]any{"at": time.Now()}, "at"},
+		"a function":    {map[string]any{"call": func() {}}, "call"},
+		"NaN in a list": {map[string]any{"list": []float64{math.NaN()}}, "list"},
+	} {
+		if stray := strayParam(each.params); stray != each.stray {
+			t.Errorf("%s: %q, not %q", name, stray, each.stray)
+		}
 	}
 }

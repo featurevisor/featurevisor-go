@@ -1324,7 +1324,7 @@ func ruleOf(rules any, path []any, issue Issue, resolve resolver) ([]any, bool) 
 		if object == nil {
 			object = node{}
 		}
-		// Which variant it is, is always asked for, and a variant can ask for its own fields.
+		// A variant can ask for its own fields.
 		// Which variant it is, is always asked for while there are variants, so only a change to which
 		// branches there are is about it, never one inside a branch.
 		if found := variantsOf(object, resolve); found != nil && found.key == key {
