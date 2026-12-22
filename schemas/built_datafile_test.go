@@ -23,6 +23,8 @@ type builtExpectations struct {
 		Value   any                  `json:"value"`
 		Context featurevisor.Context `json:"context"`
 		Issues  []map[string]any     `json:"issues"`
+		// Flattened is what flattening the issues gives, as JSON.
+		Flattened any `json:"flattened"`
 	} `json:"cases"`
 	Members map[string]map[string]any `json:"members"`
 	Starts  []struct {
@@ -39,9 +41,43 @@ type builtExpectations struct {
 	} `json:"paths"`
 	Forms []struct {
 		Schema string      `json:"schema"`
+		Body   string      `json:"body"`
 		Data   [][2]string `json:"data"`
 		Value  any         `json:"value"`
 	} `json:"forms"`
+	Merged []struct {
+		Schema string `json:"schema"`
+		Value  any    `json:"value"`
+		Extra  []struct {
+			Path    []any  `json:"path"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"extra"`
+		Ordered   [][]any `json:"ordered"`
+		Flattened any     `json:"flattened"`
+	} `json:"merged"`
+	FarIndexes []struct {
+		Schema string `json:"schema"`
+		Input  any    `json:"input"`
+		Field  string `json:"field"`
+		Value  any    `json:"value"`
+		Issues []any  `json:"issues"`
+	} `json:"farIndexes"`
+	Translations []struct {
+		Schema   string   `json:"schema"`
+		Value    any      `json:"value"`
+		Messages []string `json:"messages"`
+	} `json:"translations"`
+	Updates []struct {
+		Datafile json.RawMessage `json:"datafile"`
+		Schema   string          `json:"schema"`
+		Value    any             `json:"value"`
+		Issues   []any           `json:"issues"`
+	} `json:"updates"`
+	Codes struct {
+		Issues   []string `json:"issues"`
+		RenderAs []string `json:"renderAs"`
+	} `json:"codes"`
 }
 
 func readBuiltExpectations(t *testing.T) builtExpectations {

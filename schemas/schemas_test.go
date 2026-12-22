@@ -209,7 +209,7 @@ func TestWordsIssuesFromTheFormTheApplicationAndTheTranslator(t *testing.T) {
 	if got := messages(s.Validate("signUp", short)); !reflect.DeepEqual(got, []string{"At least 8", "Username is needed"}) {
 		t.Fatalf("app messages %v", got)
 	}
-	form := s.Get("signUp", HandleOptions{Messages: map[string]map[Code]Message{"password": {CodeMinLength: Template("Use {minLength} characters or more")}}})
+	form := s.Get("signUp", HandleOptions{Messages: map[string]any{"password": map[Code]Message{CodeMinLength: Template("Use {minLength} characters or more")}}})
 	if got := messages(form.Validate(short)); !reflect.DeepEqual(got, []string{"Use 8 characters or more", "Username is needed"}) {
 		t.Fatalf("form messages %v", got)
 	}
@@ -482,7 +482,7 @@ func TestAnApplicationMessageThatIsNotThereIsPassedOverAsAFormsIs(t *testing.T) 
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("messages %v", got)
 	}
-	form := s.Get("signUp", HandleOptions{Messages: map[string]map[Code]Message{"": {CodeRequired: nothing}}})
+	form := s.Get("signUp", HandleOptions{Messages: map[string]any{"": map[Code]Message{CodeRequired: nothing}}})
 	if issues := form.Validate(map[string]any{"password": "long enough"}).Issues; len(issues) != 1 || issues[0].Message != `Username is required.` {
 		t.Fatalf("form %v", issues)
 	}

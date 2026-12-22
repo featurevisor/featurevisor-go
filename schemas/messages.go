@@ -31,18 +31,75 @@ type sources struct {
 
 const messageSeparator = "\x1f"
 
-func formMessages(messages map[string]map[Code]Message) map[string]map[Code]Message {
+// formMessages reads a form's messages as a schema's are written: a key holding a message is an issue
+// code, and a key holding a map is a field path, read as Field reads one, so "address.city" written out
+// and {"address": {"city": ...}} nested word the same field. Messages come out by the joined message path.
+func formMessages(messages map[string]any) map[string]map[Code]Message {
 	byPath := map[string]map[Code]Message{}
-	for field, codes := range messages {
-		key := strings.Join(messagePath(field), messageSeparator)
+	collectMessages(byPath, nil, messages, 0)
+	return byPath
+}
+
+// maxMessageDepth bounds how deep a form's messages nest, which an application writes and not a request.
+const maxMessageDepth = 64
+
+func asMessage(value any) (Message, bool) {
+	switch m := value.(type) {
+	case Template:
+		return m, true
+	case MessageFunc:
+		return m, true
+	case string:
+		return Template(m), true
+	case func(map[string]any, *MessageInfo) string:
+		return MessageFunc(m), true
+	}
+	return nil, false
+}
+
+func collectMessages(byPath map[string]map[Code]Message, at []string, messages any, depth int) {
+	put := func(code string, message Message) {
+		key := strings.Join(at, messageSeparator)
 		if byPath[key] == nil {
 			byPath[key] = map[Code]Message{}
 		}
-		for code, message := range codes {
-			byPath[key][code] = message
+		byPath[key][Code(code)] = message
+	}
+	descend := func(field string, inner any) {
+		if depth < maxMessageDepth {
+			collectMessages(byPath, append(append([]string{}, at...), messagePath(field)...), inner, depth+1)
 		}
 	}
-	return byPath
+	switch entries := messages.(type) {
+	case map[string]any:
+		for key, value := range entries {
+			if message, isMessage := asMessage(value); isMessage {
+				put(key, message)
+			} else {
+				descend(key, value)
+			}
+		}
+	case map[string]Message:
+		for key, message := range entries {
+			put(key, message)
+		}
+	case map[string]string:
+		for key, message := range entries {
+			put(key, Template(message))
+		}
+	case map[Code]Message:
+		for code, message := range entries {
+			put(string(code), message)
+		}
+	case map[string]map[Code]Message:
+		for field, inner := range entries {
+			descend(field, inner)
+		}
+	case map[string]map[string]any:
+		for field, inner := range entries {
+			descend(field, inner)
+		}
+	}
 }
 
 func navigate(messages map[string]any, steps []string, from int) map[string]any {

@@ -123,6 +123,19 @@ type Result struct {
 	Issues []Issue
 }
 
+// MarshalJSON writes a result as Standard Schema does: {"value": ...} when it passed and
+// {"issues": [...]} when it failed, and nothing else.
+func (result Result) MarshalJSON() ([]byte, error) {
+	if len(result.Issues) == 0 {
+		return json.Marshal(struct {
+			Value any `json:"value"`
+		}{result.Value})
+	}
+	return json.Marshal(struct {
+		Issues []Issue `json:"issues"`
+	}{result.Issues})
+}
+
 // Valid reports whether the value passed.
 func (result Result) Valid() bool { return len(result.Issues) == 0 }
 
@@ -245,10 +258,12 @@ type OptionSource struct {
 
 // HandleOptions are what a form brings to a schema's handle.
 type HandleOptions struct {
-	// Messages word issues by field path, then code. An empty path is the value
-	// itself, "items[].name" every item's name, and "labels.*" every value of an
-	// open object.
-	Messages map[string]map[Code]Message
+	// Messages word issues as a schema's messages do: a key holding a message, a Template, a MessageFunc or
+	// a string, is an issue code, and a key holding a map is a field path, read as Field reads one. So
+	// {"address.city": {"minLength": "..."}} and {"address": {"city": {"minLength": "..."}}} word the same
+	// field. The value itself is the top level, "items[]" every item and "labels.*" every value of an open
+	// object. A map[Code]Message or a map[string]map[Code]Message is read too.
+	Messages map[string]any
 	// Refine are checks in code, named as JavaScript's refine option.
 	Refine        []Refinement
 	OptionSources []OptionSource

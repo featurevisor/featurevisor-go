@@ -1,6 +1,7 @@
 package schemas
 
 import (
+	"fmt"
 	"math"
 	"net/url"
 	"regexp"
@@ -8,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 var numberPattern = regexp.MustCompile(`^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$`)
@@ -358,9 +360,26 @@ func entriesOf(data any) []formEntry {
 		return mapEntries(v)
 	case map[string][]string:
 		return mapEntries(v)
+	case [][2]string:
+		entries := make([]formEntry, len(v))
+		for index, pair := range v {
+			entries[index] = formEntry{pair[0], pair[1]}
+		}
+		return entries
+	case []FormPair:
+		entries := make([]formEntry, len(v))
+		for index, pair := range v {
+			entries[index] = formEntry{pair.Name, pair.Value}
+		}
+		return entries
+	case nil:
+		return nil
 	}
-	return nil
+	panic(fmt.Sprintf("schemas: FromFormData reads url.Values, a map[string][]string, a raw body as a string or []byte, or ordered pairs as [][2]string or []FormPair, not %T", data))
 }
+
+// FormPair is one name and value of a posted form, for pairs in the order they were posted.
+type FormPair struct{ Name, Value string }
 
 func mapEntries(data map[string][]string) []formEntry {
 	names := make([]string, 0, len(data))
@@ -416,7 +435,7 @@ func hexValue(c byte) int {
 
 func formUnescape(text string) string {
 	if !strings.ContainsAny(text, "%+") {
-		return text
+		return wellFormed(text)
 	}
 	out := make([]byte, 0, len(text))
 	for index := 0; index < len(text); index++ {
@@ -430,7 +449,60 @@ func formUnescape(text string) string {
 			out = append(out, c)
 		}
 	}
+	return wellFormed(string(out))
+}
+
+// wellFormed reads bytes as UTF-8 as URLSearchParams does: each maximal run of an incomplete sequence is one U+FFFD.
+func wellFormed(text string) string {
+	if utf8.ValidString(text) {
+		return text
+	}
+	out := make([]byte, 0, len(text)+8)
+	for index := 0; index < len(text); {
+		r, size := utf8.DecodeRuneInString(text[index:])
+		if r != utf8.RuneError || size > 1 {
+			out = append(out, text[index:index+size]...)
+			index += size
+			continue
+		}
+		out = append(out, "\uFFFD"...)
+		index += invalidLength(text[index:])
+	}
 	return string(out)
+}
+
+// invalidLength is the length of the maximal start of a valid sequence at the front of text, or 1.
+func invalidLength(text string) int {
+	lower, upper := byte(0x80), byte(0xBF)
+	needed := 0
+	switch lead := text[0]; {
+	case lead >= 0xC2 && lead <= 0xDF:
+		needed = 1
+	case lead >= 0xE0 && lead <= 0xEF:
+		needed = 2
+		if lead == 0xE0 {
+			lower = 0xA0
+		} else if lead == 0xED {
+			upper = 0x9F
+		}
+	case lead >= 0xF0 && lead <= 0xF4:
+		needed = 3
+		if lead == 0xF0 {
+			lower = 0x90
+		} else if lead == 0xF4 {
+			upper = 0x8F
+		}
+	default:
+		return 1
+	}
+	length := 1
+	for ; length <= needed && length < len(text); length++ {
+		if text[length] < lower || text[length] > upper {
+			break
+		}
+		lower, upper = 0x80, 0xBF
+	}
+	return length
 }
 
 // readFormData reads what a browser posts by a schema's types: names such as address.city or
