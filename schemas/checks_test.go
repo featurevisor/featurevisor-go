@@ -12,7 +12,7 @@ import (
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
 )
 
-const tutorialSchemas = `{
+const registerSchemas = `{
   "register": {"hash": "r1", "type": "object", "required": ["name"], "properties": {
     "name": {"type": "string", "annotations": {"title": "Name"}},
     "email": {"type": "string"},
@@ -21,13 +21,13 @@ const tutorialSchemas = `{
     "operations": [{"op": "set", "path": ["properties", "nick"], "value": {"type": "string", "annotations": {"title": "Nickname"}}}]}]}
 }`
 
-func tutorialInstance(t *testing.T) *Schemas {
+func registerInstance(t *testing.T) *Schemas {
 	t.Helper()
-	return New(testInstanceOf(t, nil, tutorialSchemas))
+	return New(testInstanceOf(t, nil, registerSchemas))
 }
 
 func TestAFailedCheckGivesParamsToItsIssueAndMessage(t *testing.T) {
-	s := tutorialInstance(t)
+	s := registerInstance(t)
 	handle := s.Get("register", HandleOptions{Refine: []Refinement{{
 		Key: "free", Path: "name", Message: "{taken} is taken, try {suggestion}",
 		Verify: func(context.Context, any, CheckInfo) (bool, map[string]any, error) {
@@ -41,7 +41,7 @@ func TestAFailedCheckGivesParamsToItsIssueAndMessage(t *testing.T) {
 }
 
 func TestChecksOnOnePlaceRunInOrderAndStopAtTheFirstFailure(t *testing.T) {
-	s := tutorialInstance(t)
+	s := registerInstance(t)
 	var calls atomic.Int32
 	var order []string
 	check := func(name string, passes bool) func(context.Context, any, CheckInfo) (bool, error) {
@@ -75,7 +75,7 @@ func TestChecksOnOnePlaceRunInOrderAndStopAtTheFirstFailure(t *testing.T) {
 }
 
 func TestACheckOnAFieldAMutationAddsHasItsTitle(t *testing.T) {
-	s := tutorialInstance(t)
+	s := registerInstance(t)
 	handle := s.Get("register", HandleOptions{Refine: []Refinement{{
 		Key: "free", Path: "nick", Message: "{title} is taken",
 		Check: func(context.Context, any, CheckInfo) (bool, error) { return false, nil },
@@ -87,7 +87,7 @@ func TestACheckOnAFieldAMutationAddsHasItsTitle(t *testing.T) {
 }
 
 func TestWhatChecksReadIsReadAndDependedOn(t *testing.T) {
-	s := tutorialInstance(t)
+	s := registerInstance(t)
 	handle := s.Get("register", HandleOptions{Refine: []Refinement{{
 		Key: "free", Path: "email", Reads: []string{"name"},
 		Check: func(context.Context, any, CheckInfo) (bool, error) { return true, nil },
@@ -167,7 +167,7 @@ func TestParamsThatAreNotJSONFailTheCheckClosed(t *testing.T) {
 	var recorded []string
 	var mu sync.Mutex
 	level := featurevisor.LogLevelError
-	f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{Datafile: testDatafile("1", tutorialSchemas), LogLevel: &level,
+	f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{Datafile: testDatafile("1", registerSchemas), LogLevel: &level,
 		OnDiagnostic: func(diagnostic featurevisor.FeaturevisorDiagnostic) {
 			mu.Lock()
 			recorded = append(recorded, diagnostic.Code)
