@@ -7,7 +7,7 @@ Changes for anyone upgrading, in the SDK and in the schemas package. Update both
 - A validation's `Value`, and what `Parse` returns, is now the value as the rules read it, where it was always the value you gave. A value they read as it is comes back as it was given, a request struct included. One they change, by leaving out an excluded or blank field, trimming text or dropping the fields of a variant that was not chosen, comes back as the maps and slices the package works with. A value you gave never changes. A result that failed still holds the value you gave.
 - A value is read once before any rule sees it, so a field that is `excluded` is not there and never required, a field that says `blank: absent` is not there when it is `nil`, `NaN`, empty or all white space, and text that says `trim: true` has none around it. White space is the set JavaScript trims, which differs from Go's at U+0085 and U+FEFF. Rules, conditions, lookups, checks in code and option sources all see what was read, and a check's `info.Input` is read the same way.
 - A schema node with a keyword or a `format` this release does not read now fails every value closed with a `refineError` issue and one `schema_keyword_unsupported` diagnostic, where it was ignored before. `format` reads `date`, `date-time` and `semver`, and any other name, such as `email`, is a project's own `pattern`.
-- An issue about a field with a `title` is worded in the form's words, such as `Display name must be at least 2 characters long.`, where it named the path and what it found. An untitled field keeps its message.
+- A `title` that is empty or all white space is no title. An issue about a field with a real `title` is worded in the form's words, such as `Display name must be at least 2 characters long.`, where it named the path and what it found. An untitled field keeps its message.
 - A `Constraints` of an `integer` has `Step` of its `multipleOf`, or 1, and `Min` and `Max` follow exclusive limits and the multiple, where `Step` was always 1. A `number` has no `Step`.
 - `before` and `after` read a date alone, such as `2026-12-24`, on either side, as midnight UTC. A date alone did not match before, so a condition that relied on that now matches.
 - The schemas module's CLI registers its validator with a new signature, `SchemaValidator` taking the paths of the fields a spec expects constraints for and answering a `SchemaChecked`. Only code that wires its own CLI notices.
@@ -15,6 +15,7 @@ Changes for anyone upgrading, in the SDK and in the schemas package. Update both
 New:
 
 - A package's evaluation reads values with `scope.Read(source)`, the attribute, global variable or feature's variable a condition's `valueFrom` reads, in the same session and with the entry as what asked. It says `false` for a source with no value, and a read that fails fails the whole of `Evaluate` and only itself in `Read`.
+- Conditions written as JSON text may start with white space, as the SDK reads them, for a schema's `Reads` and `Dependents` too.
 - Schemas judge `oneOf` variants, objects told apart by one field, as one object for a value. The field is required, an unknown choice is an `enum` issue, and the fields of other variants are left out.
 - A mutation's path can go on past a `schema` reference and changes that use of the schema alone.
 - Limits, lengths, counts and an `enum` can be read from an attribute, a variable or a table, with `ifMissing` saying what to do without a value, and so can a field's `default` and an issues entry's `params`.
@@ -22,7 +23,7 @@ New:
 - An issue names the mutation that asked for its rule, and a mutation that adds one key to `required` is never named for the others.
 - A handle has `Excluded`, `Payload`, `Progress`, `Dependents`, `Version`, `Hash`, `StartingValues` and `FromFormData`, to render a form, show what is left, validate again at the right time, start a form from a saved record and read what a browser posts. `OrderIssues` puts issues in the order of the form.
 - Schema specs take `stickyFeatures`, `stickyVariables` and `expectedConstraints`.
-- Go does not keep the order a datafile wrote an object's keys in, so `Progress` lists follow an object's `required` list and then name order, and a `required` issue brought by several keys names the first in name order.
+- `Progress` lists an object's fields in the order `required` lists them, then those `dependentRequired` brings, then what the fields hold by name, and a `required` issue brought by several keys names the first by name, in order of code points, as in every SDK.
 
 ## 4.3.0
 

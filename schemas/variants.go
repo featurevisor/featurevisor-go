@@ -116,6 +116,12 @@ func knownOf(object node, resolve resolver) *knownVariants {
 	for index, branch := range branches {
 		nodes[index] = followNode(branch, resolve, nil)
 	}
+	// A branch that is the node itself would be a variant of itself without end, which lint refuses.
+	for _, each := range nodes {
+		if each != nil && identity(each) == identity(object) {
+			return nil
+		}
+	}
 	return resolve.variants(object, func(entry *knownVariants) bool { return sameNodes(entry.nodes, nodes) }, func() *knownVariants {
 		return &knownVariants{object: object, nodes: nodes, found: findVariants(nodes, resolve), settled: map[int]node{}}
 	})

@@ -807,7 +807,7 @@ Validation reports every issue it finds, so a form can mark every field at once.
 | `refineError`                          | A check in code fails with an error, or the schema cannot be applied      |
 | `schemaNotFound`                       | The datafile has no such schema or field                                  |
 
-A `required` issue's `Params` hold `key`, and `dependentOn` when the key is [brought by another](https://featurevisor.com/docs/schemas/#require-keys-together). Where several keys bring it, the first in name order is named, since Go does not keep the order a datafile wrote them in.
+A `required` issue's `Params` hold `key`, and `dependentOn` when the key is [brought by another](https://featurevisor.com/docs/schemas/#require-keys-together). Where several keys bring it, the first by name, in order of code points, is named.
 
 Each code is a constant too, such as `schemas.CodeRequired`. `result.Flatten()` groups the messages by field, in the shape of Zod's `flattenError`, for an error response.
 
@@ -979,7 +979,7 @@ progress.Required // [displayName email country accountType taxId]
 progress.Missing  // [email country taxId]
 ```
 
-Go does not keep the order a datafile wrote an object's fields in, so within an object the fields a `required` list names come in its order, and the others in name order.
+Within an object, the fields come in the order `required` lists them, then those `dependentRequired` brings, then what the fields hold, by field name in order of code points, and rows by index.
 
 ### Validate again at the right time
 

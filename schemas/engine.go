@@ -246,7 +246,15 @@ func annotationsOf(value any, resolve resolver, seen map[string]bool) map[string
 }
 
 func titleOf(value any, resolve resolver) string {
-	title, _ := annotationsOf(value, resolve, nil)["title"].(string)
+	return ownTitle(annotationsOf(value, resolve, nil))
+}
+
+// ownTitle gives the title annotations hold, which text that is empty or all white space is not.
+func ownTitle(annotations map[string]any) string {
+	title, _ := annotations["title"].(string)
+	if trimmed(title) == "" {
+		return ""
+	}
 	return title
 }
 
@@ -1340,6 +1348,10 @@ func atOrInside(inner []any, outer []string) bool {
 // conditionTree gives conditions as a tree, since datafiles can carry them as JSON text, as features' are.
 func conditionTree(conditions any) any {
 	text, isText := conditions.(string)
+	// As the SDK reads it, white space may come first.
+	if isText {
+		text = strings.TrimLeftFunc(text, isSpace)
+	}
 	if !isText || text == "" || !strings.ContainsRune("{[\"", rune(text[0])) {
 		return conditions
 	}
@@ -1612,7 +1624,7 @@ func compileNode(value any, resolve resolver) validator {
 		rules = compileIssues(object, rules, resolve)
 	}
 	messages := asMap(object["messages"])
-	title, _ := asMap(object["annotations"])["title"].(string)
+	title := ownTitle(asMap(object["annotations"]))
 	if messages == nil && title == "" {
 		return rules
 	}

@@ -64,14 +64,14 @@ func TestSchemasAgreementConformance(t *testing.T) {
 			result := handle.Validate(expected.Value)
 			actual, wanted := []string{}, []string{}
 			for _, issue := range result.Issues {
-				actual = append(actual, canonical(forComparison(map[string]any{"message": issue.Message, "path": issue.Path, "code": string(issue.Code), "params": issue.Params, "mutation": issue.Mutation, "schema": issue.Schema})))
+				actual = append(actual, canonical(map[string]any{"message": issue.Message, "path": issue.Path, "code": string(issue.Code), "params": issue.Params, "mutation": issue.Mutation, "schema": issue.Schema}))
 			}
 			for _, issue := range expected.Issues {
 				issue["schema"] = "form"
 				if _, found := issue["mutation"]; !found {
 					issue["mutation"] = ""
 				}
-				wanted = append(wanted, canonical(forComparison(issue)))
+				wanted = append(wanted, canonical(issue))
 			}
 			if canonical(sortedTexts(actual)) != canonical(sortedTexts(wanted)) {
 				fail("issues", sortedTexts(actual), sortedTexts(wanted))
@@ -83,18 +83,9 @@ func TestSchemasAgreementConformance(t *testing.T) {
 			if canonical(view.Payload()) != canonical(expected.Payload) {
 				fail("payload", view.Payload(), expected.Payload)
 			}
-			// Fields come in key order, since a datafile's own order is lost, so the lists are compared as sets.
 			progress := view.Progress()
-			wantedProgress := map[string]any{}
-			for name, list := range expected.Progress {
-				texts := []string{}
-				for _, item := range list.([]any) {
-					texts = append(texts, item.(string))
-				}
-				wantedProgress[name] = sortedTexts(texts)
-			}
-			if got := map[string]any{"required": sortedTexts(append([]string{}, progress.Required...)), "missing": sortedTexts(append([]string{}, progress.Missing...))}; canonical(got) != canonical(wantedProgress) {
-				fail("progress", got, wantedProgress)
+			if got := map[string]any{"required": progress.Required, "missing": progress.Missing}; canonical(got) != canonical(expected.Progress) {
+				fail("progress", got, expected.Progress)
 			}
 			if starting := handle.StartingValues(expected.Value); canonical(starting) != canonical(expected.Starting) {
 				fail("starting values", starting, expected.Starting)
@@ -134,26 +125,4 @@ func TestSchemasAgreementConformance(t *testing.T) {
 			}
 		}
 	}
-}
-
-// forComparison leaves out what a datafile's key order decides, which Go does not have: the key that
-// brings a required key along when several do, and the mutation named for it.
-func forComparison(issue map[string]any) map[string]any {
-	params, _ := issue["params"].(map[string]any)
-	if _, brought := params["dependentOn"]; !brought || issue["code"] != "required" {
-		return issue
-	}
-	reduced := map[string]any{}
-	for key, value := range issue {
-		reduced[key] = value
-	}
-	withoutTrigger := map[string]any{}
-	for key, value := range params {
-		if key != "dependentOn" {
-			withoutTrigger[key] = value
-		}
-	}
-	reduced["params"] = withoutTrigger
-	reduced["mutation"] = ""
-	return reduced
 }
