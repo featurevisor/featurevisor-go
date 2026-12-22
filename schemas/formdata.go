@@ -595,10 +595,9 @@ func placedSteps(steps []step, places *rowPlaces) []step {
 			position := -1
 			var next *rowPlaces
 			if at != nil && at.rows != nil {
-				for order, posted := range at.rows.order {
-					if posted == each.index {
-						position = order
-					}
+				// The indexes are sorted, so a body of many rows is never searched through for each of its names.
+				if order := sort.SearchInts(at.rows.order, each.index); order < len(at.rows.order) && at.rows.order[order] == each.index {
+					position = order
 				}
 				next = at.rows.at[each.index]
 			}
