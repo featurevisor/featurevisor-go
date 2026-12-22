@@ -1000,6 +1000,23 @@ func executeReportSpec(test map[string]interface{}, segments map[string]interfac
 	spec := reportSpec{Type: typeName, Key: entityKey, Source: source, Set: set, Passed: true, Cases: []reportCase{}}
 	collectors := []*coverageCollector{}
 	assertions, assertionsOK := test["assertions"].([]interface{})
+	// A spec lint refuses fails every case without a datafile, a reference or a getter, and the rest run.
+	if refusal := specRefusal(test, source); len(refusal) > 0 {
+		cases := assertions
+		if !assertionsOK || len(cases) == 0 {
+			cases = []interface{}{map[string]interface{}{}}
+		}
+		for index, raw := range cases {
+			assertion, _ := raw.(map[string]interface{})
+			if assertion == nil {
+				assertion = map[string]interface{}{}
+			}
+			id, matrixValues := reportCaseMetadata(assertion, set, typeName, storageKey, index)
+			spec.Cases = append(spec.Cases, newReportCase(assertion, id, matrixValues, set, opts, refusal))
+		}
+		spec.Passed = false
+		return spec, collectors
+	}
 	if discriminatorErr != nil || !assertionsOK || len(assertions) == 0 {
 		message := "test must contain a nonempty assertions array"
 		if discriminatorErr != nil {
@@ -1071,6 +1088,35 @@ func executeReportSpec(test map[string]interface{}, segments map[string]interfac
 		}
 	}
 	return spec, collectors
+}
+
+// specRefusal gives one error for each thing lint says about a spec, from _test.refusal, as the source,
+// a comma and the path joined with dots, a colon and lint's message, with no path part for an empty path.
+func specRefusal(test map[string]interface{}, source string) []reportError {
+	metadata, _ := test["_test"].(map[string]interface{})
+	entries, _ := metadata["refusal"].([]interface{})
+	errors := []reportError{}
+	for _, raw := range entries {
+		entry, _ := raw.(map[string]interface{})
+		if entry == nil {
+			continue
+		}
+		path, _ := entry["path"].([]interface{})
+		message, _ := entry["message"].(string)
+		parts := make([]string, len(path))
+		for index, part := range path {
+			parts[index] = fmt.Sprint(part)
+			if number, isNumber := part.(float64); isNumber {
+				parts[index] = fmt.Sprint(int(number))
+			}
+		}
+		text := source
+		if len(parts) > 0 {
+			text += ", " + strings.Join(parts, ".")
+		}
+		errors = append(errors, reportError{Message: text + ": " + message, Type: "spec", Path: path, Details: map[string]interface{}{"code": "invalid_test_spec"}})
+	}
+	return errors
 }
 
 func reportAssertionIndex(assertion map[string]interface{}, fallback int) int {

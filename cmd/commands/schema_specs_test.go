@@ -136,3 +136,38 @@ func TestExcludedLinesNameWhatIsMissingAndWhatIsNot(t *testing.T) {
 		t.Fatalf("%q", got)
 	}
 }
+
+func TestASpecLintRefusesFailsEveryCaseWithItsRefusalsAndRunsNothing(t *testing.T) {
+	refused := map[string]interface{}{
+		"segment": "paid",
+		"assertions": []interface{}{
+			map[string]interface{}{"description": "The ${{ row.plan }} plan", "_case": map[string]interface{}{"id": "one"}},
+			map[string]interface{}{"description": "Other", "_case": map[string]interface{}{"id": "two"}},
+		},
+		"_test": map[string]interface{}{
+			"source": "tests/segments/paidMatrix.spec.yml", "set": nil, "entityType": "segment",
+			"refusal": []interface{}{
+				map[string]interface{}{"path": []interface{}{"assertions", 0.0, "description"}, "message": "Unknown matrix value \"row.plan\""},
+				map[string]interface{}{"path": []interface{}{}, "message": "Not a spec"},
+			},
+		},
+	}
+	// No datafile, no segments and no instance exist, so any case that ran would fail another way.
+	spec, collectors := executeReportSpec(refused, map[string]interface{}{}, map[string]interface{}{}, CLIOptions{}, "")
+	if spec.Passed || len(spec.Cases) != 2 || len(collectors) != 0 {
+		t.Fatalf("%+v", spec)
+	}
+	for _, testCase := range spec.Cases {
+		if testCase.Passed || len(testCase.Errors) != 2 ||
+			testCase.Errors[0].Message != "tests/segments/paidMatrix.spec.yml, assertions.0.description: Unknown matrix value \"row.plan\"" ||
+			testCase.Errors[1].Message != "tests/segments/paidMatrix.spec.yml: Not a spec" ||
+			testCase.Errors[0].Type != "spec" || testCase.Errors[0].Details["code"] != "invalid_test_spec" {
+			t.Fatalf("%+v", testCase.Errors)
+		}
+	}
+	// A spec without an assertion fails as one case, and a spec nobody refused is run as before.
+	bare := map[string]interface{}{"segment": "paid", "_test": map[string]interface{}{"source": "s.yml", "refusal": []interface{}{map[string]interface{}{"path": []interface{}{}, "message": "x"}}}}
+	if spec, _ := executeReportSpec(bare, nil, nil, CLIOptions{}, ""); len(spec.Cases) != 1 || spec.Passed {
+		t.Fatalf("%+v", spec)
+	}
+}
