@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -866,9 +867,18 @@ func (h *Handle) checks() []check {
 			return
 		}
 		// A field's handle carries the checks at or inside it. One that reads other
-		// fields needs the whole input, which only a view from the schema's root holds.
-		if (len(c.reads) > 0 && !h.inRootView()) || len(ownerSteps) < len(h.steps) {
+		// fields needs the whole input, which only a view from the schema's root holds,
+		// unless it reads only inside the field, where the issues it is matched against are.
+		whole := h.inRootView()
+		if len(ownerSteps) < len(h.steps) {
 			return
+		}
+		if !whole {
+			for _, read := range c.reads {
+				if !startsWith(read, h.steps) {
+					return
+				}
+			}
 		}
 		for index, own := range h.steps {
 			if !reachesStep(ownerSteps[index], own) {
@@ -876,6 +886,13 @@ func (h *Handle) checks() []check {
 			}
 		}
 		c.steps = ownerSteps[len(h.steps):]
+		if !whole && len(c.reads) > 0 {
+			relative := make([][]step, len(c.reads))
+			for index, read := range c.reads {
+				relative[index] = read[len(h.steps):]
+			}
+			c.reads = relative
+		}
 		checks = append(checks, c)
 	}
 	for index := range h.options.OptionSources {
@@ -1321,12 +1338,15 @@ func (h *Handle) Version() string {
 // Dependents gives the fields, relative to this handle, whose rules read the field at path, so a form
 // validates them again when it changes: where a mutation's or an issue entry's conditions read it,
 // the fields that mutation changes and the field that entry reports at, matching now or not. A row's
-// path, such as items.2.room, gives that row's fields, items.2.price.
+// path, such as items.2.room, gives that row's fields, items.2.price. After what reads the path itself
+// come what reads around it, the nearest prefix first, and what reads inside it, bar the fields at or
+// inside the path.
 func (h *Handle) Dependents(path string) []string {
 	index, _ := h.derive("dependents", false, func(described, resolver) any {
 		return dependentsOf(h.written(), h.store())
 	}).(map[string][]string)
-	read, indexes := canonicalRead(parsePath(path))
+	own := parsePath(path)
+	read, indexes := canonicalRead(own)
 	found := []string{}
 	for _, dependent := range index[read] {
 		found = append(found, placeIndexes(dependent, read, indexes))
@@ -1334,12 +1354,68 @@ func (h *Handle) Dependents(path string) []string {
 	// What a check in code or an option source reads makes its field one to validate again. A check reads
 	// every row its Reads name, so its field stays every row's, and one that reads its own field across
 	// rows, such as a unique email, makes the other rows' fields dependents.
-	for _, each := range h.checkReads() {
-		if each.read == read && (each.target != read || strings.Contains(each.target, "[]")) && !contains(found, each.target) {
-			found = append(found, each.target)
+	checks := h.checkReads()
+	readBy := func(at string) []string {
+		targets := []string{}
+		for _, each := range checks {
+			if each.read == at && (each.target != at || strings.Contains(each.target, "[]")) {
+				targets = append(targets, each.target)
+			}
+		}
+		return targets
+	}
+	// A change here changes everything inside it, so what reads a field inside is a dependent too,
+	// except the fields at or inside this one, which validating it covers.
+	readSteps := parsePath(read)
+	within := func(inner string) bool {
+		return len(inner) > len(read) && strings.HasPrefix(inner, read) && (inner[len(read)] == '.' || inner[len(read)] == '[') &&
+			startsWith(parsePath(inner), readSteps)
+	}
+	outside := func(dependent string) bool { return !startsWith(parsePath(dependent), own) }
+	// A change inside what a rule reads changes what it reads, so what reads around this field is a
+	// dependent too, the nearest first and never the whole value. Only the prefixes are looked up.
+	around := []string{}
+	for length := len(own) - 1; length > 0; length-- {
+		key, _ := canonicalRead(own[:length])
+		for _, dependent := range index[key] {
+			around = append(around, placeIndexes(dependent, key, indexes))
+		}
+		around = append(around, readBy(key)...)
+	}
+	inner := []string{}
+	keys := make([]string, 0, len(index))
+	for key := range index {
+		if within(key) {
+			keys = append(keys, key)
 		}
 	}
-	return found
+	sort.Strings(keys)
+	for _, key := range keys {
+		for _, dependent := range index[key] {
+			inner = append(inner, placeIndexes(dependent, key, indexes))
+		}
+	}
+	for _, each := range checks {
+		if within(each.read) && (each.target != each.read || strings.Contains(each.target, "[]")) {
+			inner = append(inner, each.target)
+		}
+	}
+	list := []string{}
+	for _, group := range [][]string{found, readBy(read)} {
+		for _, dependent := range group {
+			if !contains(list, dependent) {
+				list = append(list, dependent)
+			}
+		}
+	}
+	for _, group := range [][]string{around, inner} {
+		for _, dependent := range group {
+			if outside(dependent) && !contains(list, dependent) {
+				list = append(list, dependent)
+			}
+		}
+	}
+	return list
 }
 
 // Progress gives every field required now, relative to this handle, under the mutations that match

@@ -358,6 +358,17 @@ func TestFixtureStartsByTheValue(t *testing.T) {
 	}
 }
 
+func TestFixtureAChangeToAGroupAListOrARowHasTheDependentsRecorded(t *testing.T) {
+	s := byValueSchemas(t, nil)
+	for _, testCase := range readBuiltExpectations(t).ByValue.Dependents {
+		actual := sortedTexts(append([]string{}, s.Get(testCase.Schema).Dependents(testCase.Path)...))
+		wanted := sortedTexts(append([]string{}, testCase.Dependents...))
+		if canonical(actual) != canonical(wanted) {
+			t.Fatalf("%s %s dependents %v, expected %v", testCase.Schema, testCase.Path, canonical(actual), canonical(wanted))
+		}
+	}
+}
+
 func TestFixtureAKeptRevisionChangesTheVersion(t *testing.T) {
 	kept := readBuiltExpectations(t).KeptRevision
 	level := featurevisor.LogLevelFatal

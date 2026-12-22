@@ -129,6 +129,11 @@ type builtExpectations struct {
 			Saved          any    `json:"saved"`
 			StartingValues any    `json:"startingValues"`
 		} `json:"starts"`
+		Dependents []struct {
+			Schema     string   `json:"schema"`
+			Path       string   `json:"path"`
+			Dependents []string `json:"dependents"`
+		} `json:"dependents"`
 	} `json:"byValue"`
 	KeptRevision struct {
 		Context featurevisor.Context `json:"context"`

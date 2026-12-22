@@ -296,6 +296,24 @@ func matchesSteps(path []any, steps []step) bool {
 	return true
 }
 
+// sameStep reports whether two steps are the same: the same key, the same index, or [] with [].
+func sameStep(s step, other step) bool {
+	return s.kind == other.kind && (s.kind != stepKey || s.key == other.key) && (s.kind != stepIndex || s.index == other.index)
+}
+
+// startsWith reports whether steps start with the given ones, each the same.
+func startsWith(steps []step, start []step) bool {
+	if len(steps) < len(start) {
+		return false
+	}
+	for index, s := range start {
+		if !sameStep(s, steps[index]) {
+			return false
+		}
+	}
+	return true
+}
+
 // stepsOf gives the steps of a concrete path, for finding the field it names in a schema.
 func stepsOf(path []any) []step {
 	steps := make([]step, len(path))

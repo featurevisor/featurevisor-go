@@ -852,6 +852,9 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 	// The fields whose exclusion a field decides, by that field.
 	type hide struct{ by, field string }
 	var hides []hide
+	// The places whose required a mutation writes, and those it writes whole, which can change what
+	// an object always requires.
+	rewritten := []string{}
 	add := func(read string, target string) {
 		if target == "" || target == read {
 			return
@@ -886,6 +889,9 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 			fields := changedFields(each.operation, each.written, listedBy, resolve)
 			// A field written whole is excluded, or not, as what is written says.
 			excludes := len(each.written.rest) == 0 || has(each.written.part, "excluded")
+			if len(each.written.rest) == 0 || each.written.rest[0] == "required" {
+				rewritten = append(rewritten, placed(at, each.written.at))
+			}
 			inputsOf(each.mutation["conditions"], func(path string) {
 				for _, field := range fields {
 					add(join(path), placed(at, field))
@@ -1018,7 +1024,16 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 		}
 		childrenOf(held, func(child any, name string, many string) bool {
 			path := childPath(at, name, many)
-			if name != "" && holdsObjectField(child) {
+			// An object the parent always requires is there whatever its fields hold, so they decide
+			// nothing about it, unless a mutation can change what the parent requires.
+			always := false
+			if required, _ := asList(held["required"]); name != "" && !contains(rewritten, at) {
+				for _, each := range required {
+					always = always || each == name
+				}
+				always = always && !takesNull(child, resolve, map[uintptr]bool{})
+			}
+			if name != "" && !always && holdsObjectField(child) {
 				own := []string{}
 				ownFields(child, seen, &own)
 				found := []string{}
