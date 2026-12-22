@@ -42,8 +42,10 @@ type view struct {
 }
 
 type viewShared struct {
-	entry    uintptr
-	version  string
+	entry uintptr
+	// changes and revision are what the context and the datafile were when it was made.
+	changes  uint64
+	revision string
 	adjusted *adjusted
 	// read is the values as the rules read them, once a handle has asked.
 	read    any
@@ -66,7 +68,6 @@ type derivedMembers struct {
 
 	once      sync.Once
 	described described
-	found     bool
 	mu        sync.Mutex
 	made      map[string]any
 }
@@ -477,11 +478,11 @@ func (h *Handle) valuesOf(v *view, root any, adjust adjustFunc) any {
 func (h *Handle) sharedOf(v *view) *viewShared {
 	s := h.store()
 	entry := identity(s.entry(h.key))
-	version := strconv.FormatUint(s.contextVersion(), 10) + " " + s.api.GetRevision()
+	changes, revision := s.contextVersion(), s.api.GetRevision()
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.shared == nil || v.shared.entry != entry || v.shared.version != version {
-		v.shared = &viewShared{entry: entry, version: version, adjusted: &adjusted{}}
+	if v.shared == nil || v.shared.entry != entry || v.shared.changes != changes || v.shared.revision != revision {
+		v.shared = &viewShared{entry: entry, changes: changes, revision: revision, adjusted: &adjusted{}}
 	}
 	return v.shared
 }
@@ -574,8 +575,9 @@ func (h *Handle) derive(kind string, needsNode bool, make func(d described, reso
 	s := h.store()
 	if needsNode {
 		current.once.Do(func() {
-			current.described, current.found = h.describe(h.view, s.readsValues(h.key), false)
-			if !current.found {
+			var found bool
+			current.described, found = h.describe(h.view, s.readsValues(h.key), false)
+			if !found {
 				current.described = described{value: absent}
 			}
 		})
