@@ -219,9 +219,13 @@ func fieldOf(value any, key string) any {
 // the values of an open object resolve for no value, since each is its own, and keep every variant to
 // choose from, as a node does outside a view. read is what its keywords read, or nil for a schema
 // that reads nothing, whose nodes hold their values, around the object the node's value sits in, and
-// open whether the node stands for no one value.
-func resolveTree(object any, value any, adjust adjustFunc, resolve resolver, read reader, around any, open bool, seen []string) any {
+// open whether the node stands for no one value. hops counts the steps taken since the walk last went
+// into a field, which a schema that is a variant of itself would take without end.
+func resolveTree(object any, value any, adjust adjustFunc, resolve resolver, read reader, around any, open bool, seen []string, hops int) any {
 	adjusted := adjust(object, value)
+	if hops > maxReferenceDepth {
+		return adjusted
+	}
 	rules := asMap(adjusted)
 	if rules == nil {
 		return adjusted
@@ -233,7 +237,7 @@ func resolveTree(object any, value any, adjust adjustFunc, resolve resolver, rea
 	key, isReference := asString(current["schema"])
 	if !open && !isReference {
 		if variant := variantFor(current, value, resolve); variant != nil {
-			return resolveTree(variant, value, adjust, resolve, read, around, open, seen)
+			return resolveTree(variant, value, adjust, resolve, read, around, open, seen, hops+1)
 		}
 	}
 	if !isReference {
@@ -256,7 +260,7 @@ func resolveTree(object any, value any, adjust adjustFunc, resolve resolver, rea
 			if name != "" || many == "*" {
 				childAround = value
 			}
-			return resolveTree(child, childValue, adjust, resolve, read, childAround, open || many != "", seen)
+			return resolveTree(child, childValue, adjust, resolve, read, childAround, open || many != "", seen, 0)
 		})
 	}
 	var target node
@@ -266,7 +270,7 @@ func resolveTree(object any, value any, adjust adjustFunc, resolve resolver, rea
 	if target == nil {
 		return current
 	}
-	inner := asMap(resolveTree(target, value, adjust, resolve, read, around, open, append(append([]string{}, seen...), key)))
+	inner := asMap(resolveTree(target, value, adjust, resolve, read, around, open, append(append([]string{}, seen...), key), hops+1))
 	// The reference's own annotations win over the referenced schema's, as they do outside a view.
 	found := merged(inner, map[string]any{"annotations": merged(inner["annotations"], current["annotations"])})
 	through := []any{key}

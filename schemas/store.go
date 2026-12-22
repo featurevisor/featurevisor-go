@@ -99,8 +99,9 @@ type store struct {
 	// uses holds what each reference with overrides leads to, and known what each oneOf's branches came to.
 	uses  nodeMemo[useNode]
 	known nodeMemo[*knownVariants]
-	// facts are what each schema's rules say of it, worked out once per datafile.
-	facts map[string]*schemaFacts
+	// facts are what each schema's rules say of it, worked out once per datafile, and read on every validation.
+	factsMu sync.RWMutex
+	facts   map[string]*schemaFacts
 	// reported and revision hold what was said for the datafile of revision, dropped for a new one.
 	reported map[string]bool
 	revision string
@@ -158,8 +159,10 @@ func newStore(f *featurevisor.Featurevisor) *store {
 		s.mutated.rotate()
 		s.uses.rotate()
 		s.known.rotate()
-		s.facts = map[string]*schemaFacts{}
 		s.mu.Unlock()
+		s.factsMu.Lock()
+		s.facts = map[string]*schemaFacts{}
+		s.factsMu.Unlock()
 	})
 	return s
 }
@@ -209,10 +212,6 @@ func (s *store) version(key string) any {
 
 func identity(object node) uintptr {
 	return reflect.ValueOf(object).Pointer()
-}
-
-func sameMap(first map[string]any, second map[string]any) bool {
-	return identity(first) == identity(second)
 }
 
 // node gives a schema's node, without compiling it.
@@ -540,10 +539,15 @@ func (f *fact) get(work func() bool) bool {
 
 // factsOf gives what a schema's rules say of it, which a new datafile makes again.
 func (s *store) factsOf(key string) *schemaFacts {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.factsMu.RLock()
 	facts := s.facts[key]
-	if facts == nil {
+	s.factsMu.RUnlock()
+	if facts != nil {
+		return facts
+	}
+	s.factsMu.Lock()
+	defer s.factsMu.Unlock()
+	if facts = s.facts[key]; facts == nil {
 		facts = &schemaFacts{}
 		s.facts[key] = facts
 	}

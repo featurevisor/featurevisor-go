@@ -347,21 +347,6 @@ func variantWith(object node, key string, resolve resolver) node {
 	return settledAt(object, entry, index, resolve)
 }
 
-// variantObjects gives each variant as one object, with its own constant, for what describes every one, such as types.
-func variantObjects(object node, resolve resolver) []node {
-	entry := knownOf(object, resolve)
-	if entry == nil || entry.found == nil {
-		return nil
-	}
-	objects := make([]node, len(entry.found.branches))
-	for index, branch := range entry.found.branches {
-		settled := settledAt(object, entry, index, resolve)
-		properties := merged(settled["properties"], map[string]any{entry.found.key: fieldsOf(branch.node)[entry.found.key]})
-		objects[index] = merged(settled, map[string]any{"properties": properties})
-	}
-	return objects
-}
-
 // ofVariant reports whether a field belongs to one of a node's variants, rather than to them all.
 func ofVariant(object node, key string, resolve resolver) bool {
 	found := variantsOf(object, resolve)

@@ -153,15 +153,18 @@ func newReading(adjust adjustFunc, resolve resolver) *reading {
 // settled together: each round reads the value given under the mutations that matched the round
 // before, until the same ones match. Lint refuses a field whose exclusion depends on itself, which
 // is all that could keep them from settling, and one round per mutation is then enough.
-func (g *reading) read(object any, value any) any { return g.readAt(object, value, 0) }
+func (g *reading) read(object any, value any) any { return g.readAt(object, value, 0, 0) }
 
-func (g *reading) readAt(object any, value any, depth int) any {
-	if value == nil {
+// readAt reads a value at a node. depth counts the references followed, and hops the steps taken
+// since the walk last went into the value, which a schema that is a variant of itself would take
+// without end, so past the same limit a value is left as it is.
+func (g *reading) readAt(object any, value any, depth int, hops int) any {
+	if value == nil || value == absent || hops > maxReferenceDepth {
 		return value
 	}
 	// It was read before it was judged, so the mutations that match it now are those that did.
 	if g.settling {
-		return g.under(g.adjust(object, value), value, depth)
+		return g.under(g.adjust(object, value), value, depth, hops)
 	}
 	rounds := 0
 	if list, isList := asList(child(object, "mutations")); isList {
@@ -169,7 +172,7 @@ func (g *reading) readAt(object any, value any, depth int) any {
 	}
 	rules := g.adjust(object, value)
 	for round := 0; round < rounds; round++ {
-		found := g.under(rules, value, depth)
+		found := g.under(rules, value, depth, hops)
 		if identical(found, value) {
 			return found
 		}
@@ -179,10 +182,10 @@ func (g *reading) readAt(object any, value any, depth int) any {
 		}
 		rules = next
 	}
-	return g.under(rules, value, depth)
+	return g.under(rules, value, depth, hops)
 }
 
-func (g *reading) follow(reference node, value any, depth int) any {
+func (g *reading) follow(reference node, value any, depth int, hops int) any {
 	target := referenceOf(reference, g.resolve)
 	// Validating fails closed at the same depth, so nothing past it needs reading.
 	if target == nil || depth >= maxReferenceDepth {
@@ -190,13 +193,13 @@ func (g *reading) follow(reference node, value any, depth int) any {
 	}
 	key, isObject := objectKeyOf(value)
 	if !isObject {
-		return g.readAt(target, value, depth+1)
+		return g.readAt(target, value, depth+1, hops+1)
 	}
 	entryKey := readKey{value: key, target: identity(target)}
 	if entry, found := g.known[entryKey]; found {
 		return entry.read
 	}
-	found := g.readAt(target, value, depth+1)
+	found := g.readAt(target, value, depth+1, hops+1)
 	g.known[entryKey] = readEntry{value: value, target: target, read: found}
 	return found
 }
@@ -217,7 +220,7 @@ func (g *reading) fieldsOf(object node, value map[string]any, depth int) any {
 		absent := isExcluded(field) || (isBlank(given) && child(resolveNode(field, g.resolve), "blank") == "absent")
 		var found any
 		if !absent {
-			found = g.readAt(field, given, depth)
+			found = g.readAt(field, given, depth, 0)
 			if identical(found, given) {
 				continue
 			}
@@ -237,13 +240,13 @@ func (g *reading) fieldsOf(object node, value map[string]any, depth int) any {
 	return value
 }
 
-func (g *reading) under(rules any, value any, depth int) any {
+func (g *reading) under(rules any, value any, depth int, hops int) any {
 	object := asMap(rules)
 	if object == nil {
 		return value
 	}
 	if _, isReference := object["schema"].(string); isReference {
-		return g.follow(object, value, depth)
+		return g.follow(object, value, depth, hops)
 	}
 	if variant := variantFor(object, value, g.resolve); variant != nil {
 		// Fields of a variant the value is not are left over from another choice, as an excluded one is.
@@ -255,15 +258,15 @@ func (g *reading) under(rules any, value any, depth int) any {
 			}
 			own = copied
 		}
-		return g.readAt(variant, own, depth)
+		return g.readAt(variant, own, depth, hops+1)
 	}
 	if _, isOneOf := asList(object["oneOf"]); isOneOf {
 		if branch := soleBranch(object, value, g.resolve); branch != nil {
-			return g.readAt(branch, value, depth)
+			return g.readAt(branch, value, depth, hops+1)
 		}
 		if g.settling {
 			if entry, found := g.taken[takenKey{oneOf: identity(object), value: takenKeyOf(value)}]; found {
-				return g.readAt(entry.branch, entry.read, depth)
+				return g.readAt(entry.branch, entry.read, depth, hops+1)
 			}
 		}
 		return value
@@ -281,7 +284,7 @@ func (g *reading) under(rules any, value any, depth int) any {
 		}
 		var read []any
 		for index, item := range v {
-			found := g.readAt(items, item, depth)
+			found := g.readAt(items, item, depth, 0)
 			if read == nil && !identical(found, item) {
 				read = make([]any, len(v))
 				copy(read, v[:index])
@@ -342,7 +345,7 @@ func (g *reading) settled(object any, value any) any {
 	}
 	g.known = map[readKey]readEntry{}
 	g.settling = true
-	found := g.readAt(object, value, 0)
+	found := g.readAt(object, value, 0, 0)
 	g.settling = false
 	g.known = map[readKey]readEntry{}
 	return found

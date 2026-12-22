@@ -450,7 +450,8 @@ func (h *Handle) applyRules(value any, r *run, root compiledNode, rootFound bool
 			report(r, missingField([]any{}, found.lookup.mpath, found.lookup.scopes, found.node, h.store()), CodeRequired, missingParams(h.Name(), found.dependentOn, found.dependentOn != ""))
 		}
 	} else {
-		found.validate(found.value, r, position{path: []any{}, lookup: found.lookup, around: found.around})
+		r.around = found.around
+		found.validate(found.value, r, position{path: []any{}, lookup: found.lookup})
 	}
 	// Last, once mutations have named their issues.
 	translateIssues(r, 0)
@@ -508,7 +509,7 @@ func (h *Handle) describe(v *view, reads bool, open bool) (described, bool) {
 			if walk != nil {
 				adjust = walk.adjust
 			}
-			return described{node: resolveTree(field.node, absent, adjust, s, read, nil, true, nil), required: field.required, excluded: field.excluded, value: absent}
+			return described{node: resolveTree(field.node, absent, adjust, s, read, nil, true, nil, 0), required: field.required, excluded: field.excluded, value: absent}
 		}
 		if !reads {
 			return describeWith(nil), true
@@ -533,7 +534,7 @@ func (h *Handle) describe(v *view, reads bool, open bool) (described, bool) {
 		if reads {
 			read = given.scope.Read
 		}
-		result = described{node: resolveTree(field.node, field.value, adjust, s, read, field.around, open || field.open, nil), required: field.required, excluded: field.excluded, value: field.value}
+		result = described{node: resolveTree(field.node, field.value, adjust, s, read, field.around, open || field.open, nil, 0), required: field.required, excluded: field.excluded, value: field.value}
 		ok = true
 	})
 	return result, ok

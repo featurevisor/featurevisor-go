@@ -1,10 +1,12 @@
 package schemas
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"net/url"
 	"reflect"
+	"sort"
 	"sync"
 	"testing"
 
@@ -389,5 +391,131 @@ func TestAValueNestedBeyondAnyLimitIsNotWalkedToItsEnd(t *testing.T) {
 	// The items are lists, which this schema refuses, and finding that must not run out of stack.
 	if issues := s.Validate("rows", []any{deep, deep}).Issues; len(issues) == 0 {
 		t.Fatal("two deep lists are the same item twice")
+	}
+}
+
+func TestChecksInCodeSeeWhatTheRulesRead(t *testing.T) {
+	_, s := readingInstance(t, `{"form": {"hash": "f", "type": "object", "required": ["name"], "properties": {
+	  "name": {"type": "string", "trim": true, "minLength": 2},
+	  "nick": {"type": "string", "blank": "absent"},
+	  "secret": {"type": "string", "excluded": true},
+	  "age": {"type": "integer", "blank": "absent"}}}}`, nil)
+	var mutex sync.Mutex
+	seen := []string{}
+	note := func(name string) func(ctx context.Context, value any, info CheckInfo) (bool, error) {
+		return func(_ context.Context, value any, info CheckInfo) (bool, error) {
+			mutex.Lock()
+			seen = append(seen, name+" "+canonical(value)+" "+canonical(info.Input))
+			mutex.Unlock()
+			return name != "whole" || canonical(value) == `{"name":"Ada"}`, nil
+		}
+	}
+	handle := s.Get("form", HandleOptions{Refinements: []Refinement{
+		{Key: "name", Path: "name", Check: note("name")}, {Key: "nick", Path: "nick", Check: note("nick")},
+		{Key: "secret", Path: "secret", Check: note("secret")}, {Key: "whole", Check: note("whole")},
+	}})
+	result := handle.Validate(map[string]any{"name": " Ada ", "nick": "  ", "secret": "x", "age": ""})
+	sort.Strings(seen)
+	want := []string{`name "Ada" {"name":"Ada"}`, `whole {"name":"Ada"} {"name":"Ada"}`}
+	if !result.Valid() || !reflect.DeepEqual(seen, want) || canonical(result.Value) != `{"name":"Ada"}` {
+		t.Fatalf("seen %v issues %v value %v", seen, result.Issues, canonical(result.Value))
+	}
+	seen = nil
+	view := handle.WithInput(map[string]any{"name": " Ada ", "nick": "", "secret": "x"})
+	if issues := view.Field("name").Validate(" B ").Issues; len(issues) != 1 || issues[0].Code != CodeMinLength || len(seen) != 0 {
+		t.Fatalf("a field read as the rules read it %v %v", issues, seen)
+	}
+	if !view.Field("nick").Validate("").Valid() || !view.Field("secret").Validate("x").Valid() || len(seen) != 0 {
+		t.Fatalf("a blank field and an excluded one run no check %v", seen)
+	}
+}
+
+func TestAFormStartsOneLevelDeepInASchemaThatComesBackToItself(t *testing.T) {
+	_, s := readingInstance(t, `{"tree": {"hash": "t", "type": "object", "required": ["name"], "properties": {
+	  "name": {"type": "string", "annotations": {"default": "node"}},
+	  "child": {"schema": "tree"},
+	  "children": {"type": "array", "items": {"schema": "tree"}},
+	  "meta": {"type": "object", "properties": {"note": {"type": "string", "annotations": {"default": "n"}}}, "annotations": {"default": {"note": "set", "more": {"schema": "x"}}}}}}}`, nil)
+	tree := s.Get("tree")
+	// Where nothing is saved it starts no deeper than once, and a default's own content is left as written.
+	if got := canonical(tree.StartingValues(nil)); got != `{"meta":{"note":"set"},"name":"node"}` {
+		t.Fatalf("starts with %v", got)
+	}
+	saved := map[string]any{"name": "a", "child": map[string]any{"child": map[string]any{"name": "c"}}, "children": []any{map[string]any{}, map[string]any{"name": "z", "children": []any{map[string]any{}}}, nil}}
+	want := `{"child":{"child":{"meta":{"note":"set"},"name":"c"},"meta":{"note":"set"},"name":"node"},"children":[{"meta":{"note":"set"},"name":"node"},` +
+		`{"children":[{"meta":{"note":"set"},"name":"node"}],"meta":{"note":"set"},"name":"z"},null],"meta":{"note":"set"},"name":"a"}`
+	if got := canonical(tree.StartingValues(saved)); got != want {
+		t.Fatalf("saved %v", got)
+	}
+	// What is saved is followed as far as validating follows it, and no further.
+	var deep any = map[string]any{"name": "leaf"}
+	for index := 0; index < 3*maxReferenceDepth; index++ {
+		deep = map[string]any{"name": "n", "child": deep}
+	}
+	if started, isObject := tree.StartingValues(deep).(map[string]any); !isObject || started["name"] != "n" {
+		t.Fatalf("a deep record %v", started)
+	}
+}
+
+func TestAPathThroughANullableSchemaThatReferencesItselfEnds(t *testing.T) {
+	_, s := readingInstance(t, `{"a": {"hash": "a", "oneOf": [{"schema": "a"}, {"const": null}]},
+	  "form": {"hash": "f", "type": "object", "properties": {"x": {"schema": "a"}}}}`, nil)
+	// Lint rejects it, and a datafile it never saw can hold it. JavaScript's walk never ends.
+	if issues := s.Get("form").Field("x.y").Validate(1).Issues; len(issues) != 1 || issues[0].Code != CodeSchemaNotFound {
+		t.Fatalf("issues %v", issues)
+	}
+	if s.Get("form").Validate(map[string]any{"x": 1}).Valid() {
+		t.Fatal("a value no branch takes")
+	}
+}
+
+func TestASchemaThatIsAVariantOfItselfEnds(t *testing.T) {
+	_, s := readingInstance(t, `{"a": {"hash": "a", "type": "object", "properties": {"kind": {"const": "x"}},
+	  "oneOf": [{"schema": "a"}, {"type": "object", "properties": {"kind": {"const": "y"}}}]}}`, nil)
+	for _, value := range []any{map[string]any{"kind": "x"}, map[string]any{"kind": "y"}, map[string]any{}} {
+		s.Validate("a", value)
+		view := s.Get("a").WithInput(value)
+		view.Progress()
+		view.Fields()
+		view.Reads()
+		view.Dependents("kind")
+		view.StartingValues(value)
+		view.FromFormData(url.Values{"kind": {"x"}})
+		view.Field("kind").Options()
+		view.Excluded()
+		view.Payload()
+	}
+}
+
+func TestSchemasThatReferenceThemselvesNeverRunOutOfStack(t *testing.T) {
+	// Lint rejects every one, and a datafile it never saw can hold them. A walk that never ends cannot be recovered in Go.
+	for name, schemas := range map[string]string{
+		"itself":      `{"a": {"hash": "a", "schema": "a"}}`,
+		"each other":  `{"a": {"hash": "a", "oneOf": [{"schema": "b"}, {"type": "string"}]}, "b": {"hash": "b", "oneOf": [{"schema": "a"}, {"type": "number"}]}}`,
+		"a property":  `{"a": {"hash": "a", "type": "object", "properties": {"x": {"schema": "a"}, "k": {"const": "x"}}}}`,
+		"a nullable":  `{"a": {"hash": "a", "oneOf": [{"schema": "a"}, {"const": null}]}}`,
+		"a mutation":  `{"a": {"hash": "a", "type": "object", "properties": {"x": {"type": "string"}}, "mutations": [{"key": "m", "conditions": "*", "operations": [{"op": "set", "path": ["properties", "x"], "value": {"schema": "a"}}]}]}}`,
+		"an override": `{"b": {"hash": "b", "type": "object", "properties": {"y": {"type": "string"}}}, "a": {"hash": "a", "type": "object", "properties": {"x": {"schema": "b"}}, "mutations": [{"key": "m", "conditions": "*", "operations": [{"op": "set", "path": ["properties", "x", "properties", "y"], "value": {"schema": "a"}}]}]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, s := readingInstance(t, schemas, nil)
+			for _, value := range []any{nil, map[string]any{}, map[string]any{"x": map[string]any{"x": "y"}, "k": "x"}, []any{1, "a"}, "text"} {
+				for _, handle := range []*Handle{s.Get("a"), s.Get("a").WithInput(value), s.Get("a").Field("x"), s.Get("a").WithInput(value).Field("x.y")} {
+					handle.Validate(value)
+					handle.Progress()
+					handle.Fields()
+					handle.Reads()
+					handle.Dependents("x")
+					handle.StartingValues(value)
+					handle.FromFormData(url.Values{"x.y": {"1"}, "k": {"x"}})
+					handle.Excluded()
+					handle.Payload()
+					handle.Constraints()
+					handle.Options()
+					handle.RenderAs()
+					handle.Annotations()
+				}
+			}
+		})
 	}
 }

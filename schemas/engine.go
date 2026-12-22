@@ -31,6 +31,8 @@ type run struct {
 	facts *schemaFacts
 	// reading is how the value is read, for a schema that does not read every value as given.
 	reading *reading
+	// around is the object the field being judged sits in, whose fields a lookup's key can read.
+	around any
 	// scope is the evaluation a validation answers in, whose Err says a condition failed it: the value
 	// then fails closed whatever the rules find, so no issue is kept or worded, and no application code
 	// runs for one. Its zero value, in a read, never fails.
@@ -41,15 +43,13 @@ type run struct {
 type matcher func(conditions any, input featurevisor.ConditionReader) bool
 
 func (r *run) trialRun() *run {
-	return &run{schema: r.schema, sources: r.sources, translate: r.translate, trial: true, depth: r.depth, match: r.match, reading: r.reading, scope: r.scope, facts: r.facts}
+	return &run{schema: r.schema, sources: r.sources, translate: r.translate, trial: true, depth: r.depth, match: r.match, reading: r.reading, around: r.around, scope: r.scope, facts: r.facts}
 }
 
 // position is where validation is in a value: its path, its message path and the schema messages around it.
 type position struct {
 	path []any
 	lookup
-	// around is the object the field sits in, whose fields a lookup's key can read.
-	around any
 }
 
 // validator is a compiled schema node.
@@ -306,8 +306,8 @@ func resolveNode(value any, resolve resolver) node {
 // variants, its shared fields with those of the variant the value says it is.
 func resolveNodeAt(value any, resolve resolver, at any) node {
 	resolved := followNode(value, resolve, nil)
-	// A variant can have variants of its own.
-	for resolved != nil {
+	// A variant can have variants of its own, and a schema that is a variant of itself has them without end.
+	for turns := 0; resolved != nil && turns < maxReferenceDepth; turns++ {
 		variant := variantFor(resolved, at, resolve)
 		if variant == nil {
 			break
@@ -481,7 +481,15 @@ func compileOneOf(object node, resolve resolver) validator {
 	return func(value any, r *run, at position) {
 		// Objects told apart by a field: the one the value names judges it, with the shared fields.
 		if variant := variantFor(object, value, resolve); variant != nil {
+			// A variant can have variants of its own, and a schema that is a variant of itself has them without end.
+			if r.depth >= maxReferenceDepth {
+				resolve.fail(failure{code: "schema_reference_depth", schema: r.schema})
+				report(r, at, CodeRefineError, map[string]any{})
+				return
+			}
+			r.depth++
 			resolve.compile(variant)(value, r, at)
+			r.depth--
 			return
 		}
 		if now := kindsNow(); now.disjoint {
@@ -663,7 +671,7 @@ func compileArray(object node, resolve resolver) typedValidator {
 		}
 		mpath := appendStrings(at.mpath, "[]")
 		for index, item := range list {
-			itemAt := position{path: appendPath(at.path, index), lookup: lookup{mpath: mpath, scopes: at.scopes}, around: at.around}
+			itemAt := position{path: appendPath(at.path, index), lookup: lookup{mpath: mpath, scopes: at.scopes}}
 			if items != nil {
 				items(item, r, itemAt)
 			} else if _, isText := item.(string); !isText {
@@ -755,15 +763,18 @@ func compileObject(object node, resolve resolver) validator {
 			}
 			report(r, missingField(appendPath(at.path, need.key), appendStrings(at.mpath, need.key), at.scopes, field, resolve), CodeRequired, missingParams(need.key, need.dependent, need.brought))
 		}
+		// Its fields read the object around them, and what is around this object is back once they are judged.
+		outer := r.around
+		r.around = values
 		// Keys in a stable order, since Go's maps have none.
 		for _, key := range sortedKeys(values) {
 			item := values[key]
 			if property, found := compiled[key]; found {
-				property(item, r, position{path: appendPath(at.path, key), lookup: lookup{mpath: appendStrings(at.mpath, key), scopes: at.scopes}, around: values})
+				property(item, r, position{path: appendPath(at.path, key), lookup: lookup{mpath: appendStrings(at.mpath, key), scopes: at.scopes}})
 			} else if openKeys {
 				continue
 			} else if compiledAdditional != nil {
-				compiledAdditional(item, r, position{path: appendPath(at.path, key), lookup: lookup{mpath: appendStrings(at.mpath, "*"), scopes: at.scopes}, around: values})
+				compiledAdditional(item, r, position{path: appendPath(at.path, key), lookup: lookup{mpath: appendStrings(at.mpath, "*"), scopes: at.scopes}})
 			} else if properties != nil || hasAdditional {
 				// Anything but true or a schema, false included, takes no key beyond properties.
 				// An extra key has no field of its own, so the object that rejects it words its issue, without a title.
@@ -773,6 +784,7 @@ func compileObject(object node, resolve resolver) validator {
 				report(r, untitled(at, key), CodeType, map[string]any{"type": "primitive", "received": kindOf(item)})
 			}
 		}
+		r.around = outer
 	}
 }
 
@@ -854,7 +866,7 @@ func compileRules(object node, resolve resolver) validator {
 	}
 	if names := readKeywords(object); len(names) > 0 {
 		return func(value any, r *run, at position) {
-			found := resolveKeywords(object, names, r.scope.Read, at.around)
+			found := resolveKeywords(object, names, r.scope.Read, r.around)
 			if found.problem != nil {
 				resolve.fail(failure{code: found.problem.code, schema: r.schema, keyword: found.problem.keyword, read: found.problem.read})
 				report(r, at, CodeRefineError, map[string]any{})
