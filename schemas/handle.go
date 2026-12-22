@@ -2,9 +2,9 @@ package schemas
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"reflect"
 	"strconv"
 	"sync"
@@ -712,8 +712,8 @@ func (h *Handle) checks() []check {
 			add(check{key: source.Key, path: source.Path, message: source.Message, kind: checkLookup, reads: parseReads(source.Reads), source: source}, source.Path)
 		}
 	}
-	for index := range h.options.Refinements {
-		refinement := &h.options.Refinements[index]
+	for index := range h.options.Refine {
+		refinement := &h.options.Refine[index]
 		add(check{key: refinement.Key, path: refinement.Path, message: refinement.Message, kind: checkRefine, reads: parseReads(refinement.Reads), refinement: refinement}, refinement.Path)
 	}
 	return checks
@@ -1316,10 +1316,11 @@ func (h *Handle) RenderAs() RenderAs {
 }
 
 // FromFormData reads what a browser posts, each name by the type of the field it leads to, under
-// the mutations that match in a view, for Validate to check. Names are path as Field takes them,
-// and url.Values keeps no order across names, so they are read in name order, the values of a name
-// in the order they were posted.
-func (h *Handle) FromFormData(data url.Values) any {
+// the mutations that match in a view, for Validate to check. Names are paths as Field takes them.
+// Give it the raw application/x-www-form-urlencoded body as a string, which is read in the order
+// posted, or what net/http parsed: url.Values (r.PostForm) or a map[string][]string. Those keep no
+// order across names, so they are read in name order, the values of a name in the order posted.
+func (h *Handle) FromFormData(data any) any {
 	// The data says which variant it is, whatever a view's values do.
 	form := h.derive("form", false, func(described, resolver) any {
 		found, ok := h.describe(h.view, h.store().readsValues(h.key), true)
@@ -1328,7 +1329,7 @@ func (h *Handle) FromFormData(data url.Values) any {
 		}
 		return found.node
 	})
-	return readFormData(form, data, h.store())
+	return readFormData(form, entriesOf(data), h.store())
 }
 
 // source gives the option source for this handle's field, the first whose path names it, or names the items of the list it is.
@@ -1464,4 +1465,29 @@ func (h *Handle) Subscribe(listener func()) featurevisor.Unsubscribe {
 			listener()
 		}
 	})
+}
+
+// ParseAs validates a value as Parse does, then decodes the value Parse answers with, never the input,
+// into a T through encoding/json, so a handler reads a request struct whether or not the rules changed
+// the value. It returns a *ValidationError when the value fails, and a *DecodeError when it passes and
+// does not fit T.
+func ParseAs[T any](handle *Handle, value any, options ...ValidateOptions) (T, error) {
+	var typed T
+	parsed, err := handle.Parse(value, options...)
+	if err != nil {
+		return typed, err
+	}
+	// The value Parse answers with is what the rules read, which is T itself when they read all of it as given.
+	if already, ok := parsed.(T); ok {
+		return already, nil
+	}
+	encoded, err := json.Marshal(parsed)
+	if err == nil {
+		err = json.Unmarshal(encoded, &typed)
+	}
+	if err != nil {
+		var none T
+		return none, &DecodeError{Schema: handle.key, Err: err}
+	}
+	return typed, nil
 }

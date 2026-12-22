@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 )
 
 var numberPattern = regexp.MustCompile(`^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$`)
@@ -310,15 +311,26 @@ func settle(object any, value any, resolve resolver, above []any, absentRow bool
 	return value
 }
 
-// readFormData reads what a browser posts by a schema's types: names such as address.city or
-// items[0].name nest, a name given several times fills an array field, an empty string is absent, or
-// null for a nullable field, numbers and booleans are read from their text, and names the schema does
-// not describe are left out. So is a name with an index no smaller than the number of entries, and
-// one that would leave the lists more gaps than that number, since no form sends either. Names are
-// read in name order, since url.Values keeps none across names.
-func readFormData(object any, data url.Values, resolve resolver) any {
-	result := map[string]any{}
-	type entry struct{ name, raw string }
+// formEntry is one name and text of a posted form.
+type formEntry struct{ name, raw string }
+
+// entriesOf lists form data as it was posted: a raw body as its pairs in order, and url.Values, which
+// keeps no order across names, in name order, the values of a name in the order they were posted.
+func entriesOf(data any) []formEntry {
+	switch v := data.(type) {
+	case string:
+		return bodyEntries(v)
+	case []byte:
+		return bodyEntries(string(v))
+	case url.Values:
+		return mapEntries(v)
+	case map[string][]string:
+		return mapEntries(v)
+	}
+	return nil
+}
+
+func mapEntries(data map[string][]string) []formEntry {
 	names := make([]string, 0, len(data))
 	count := 0
 	for name, values := range data {
@@ -326,12 +338,77 @@ func readFormData(object any, data url.Values, resolve resolver) any {
 		count += len(values)
 	}
 	sort.Strings(names)
-	entries := make([]entry, 0, count)
+	entries := make([]formEntry, 0, count)
 	for _, name := range names {
 		for _, raw := range data[name] {
-			entries = append(entries, entry{name, raw})
+			entries = append(entries, formEntry{name, raw})
 		}
 	}
+	return entries
+}
+
+// bodyEntries reads an application/x-www-form-urlencoded body as URLSearchParams does: pairs split at
+// & in the order posted, + as a space, and a % that is not followed by two hex digits kept as it is.
+func bodyEntries(body string) []formEntry {
+	entries := make([]formEntry, 0, strings.Count(body, "&")+1)
+	for len(body) > 0 {
+		pair := body
+		if cut := strings.IndexByte(body, '&'); cut >= 0 {
+			pair, body = body[:cut], body[cut+1:]
+		} else {
+			body = ""
+		}
+		if pair == "" {
+			continue
+		}
+		name, raw := pair, ""
+		if cut := strings.IndexByte(pair, '='); cut >= 0 {
+			name, raw = pair[:cut], pair[cut+1:]
+		}
+		entries = append(entries, formEntry{formUnescape(name), formUnescape(raw)})
+	}
+	return entries
+}
+
+func hexValue(c byte) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	}
+	return -1
+}
+
+func formUnescape(text string) string {
+	if !strings.ContainsAny(text, "%+") {
+		return text
+	}
+	out := make([]byte, 0, len(text))
+	for index := 0; index < len(text); index++ {
+		switch c := text[index]; {
+		case c == '+':
+			out = append(out, ' ')
+		case c == '%' && index+2 < len(text) && hexValue(text[index+1]) >= 0 && hexValue(text[index+2]) >= 0:
+			out = append(out, byte(hexValue(text[index+1])<<4|hexValue(text[index+2])))
+			index += 2
+		default:
+			out = append(out, c)
+		}
+	}
+	return string(out)
+}
+
+// readFormData reads what a browser posts by a schema's types: names such as address.city or
+// items[0].name nest, a name given several times fills an array field, an empty string is absent, or
+// null for a nullable field, numbers and booleans are read from their text, and names the schema does
+// not describe are left out. So is a name with an index no smaller than the number of entries, and
+// one that would leave the lists more gaps than that number, since no form sends either. Names are
+// read in the order posted for a raw body, and in name order for url.Values, which keeps none.
+func readFormData(object any, entries []formEntry, resolve resolver) any {
+	result := map[string]any{}
 	left := &room{gaps: len(entries)}
 
 	for _, each := range entries {

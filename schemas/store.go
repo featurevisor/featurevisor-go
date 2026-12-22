@@ -557,7 +557,10 @@ func (s *store) factsOf(key string) *schemaFacts {
 	defer s.factsMu.Unlock()
 	if facts = s.facts[key]; facts == nil {
 		facts = &schemaFacts{}
-		s.facts[key] = facts
+		// A key the datafile lacks keeps nothing, so keys a request names cost no memory.
+		if s.entry(key) != nil {
+			s.facts[key] = facts
+		}
 	}
 	return facts
 }

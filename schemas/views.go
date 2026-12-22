@@ -922,9 +922,9 @@ func placeIndexes(dependent string, changed string, indexes []int) string {
 // Progress is what a form has yet to fill: every field required now, and those of them without a value.
 type Progress struct {
 	// Required are the fields required now, by dots with each row's index, such as guests.1.email.
-	Required []string
+	Required []string `json:"required"`
 	// Missing are those of them without a value.
-	Missing []string
+	Missing []string `json:"missing"`
 }
 
 // progressOf gives the fields required now in a value, by dots with each row's index, with each

@@ -16,6 +16,10 @@ type FlattenedIssues struct {
 	FieldErrors map[string][]string `json:"fieldErrors"`
 }
 
+// FlattenIssues groups any list of issues by field, such as the schema's issues merged with the
+// application's own, "That email is registered" among them, built as Issue{Path: ..., Code: ..., Message: ...}.
+func FlattenIssues(issues []Issue) FlattenedIssues { return flatten(issues) }
+
 func flatten(issues []Issue) FlattenedIssues {
 	flattened := FlattenedIssues{FormErrors: []string{}, FieldErrors: map[string][]string{}}
 	for _, issue := range issues {

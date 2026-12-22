@@ -2,6 +2,7 @@ package schemas
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync"
 
@@ -80,16 +81,28 @@ var noIssues = []EvaluationIssue{}
 // Issue is one problem with a value, with what an application needs to word it.
 type Issue struct {
 	// Message comes from the form's, the schema's or the application's messages, or the default.
-	Message string
+	Message string `json:"message"`
 	// Path is where the issue is in the value: keys as strings and list indexes as ints. Empty for the value itself.
-	Path []any
-	Code Code
+	Path []any `json:"path"`
+	Code Code  `json:"code"`
 	// Params are what a message can name, such as minLength and length, and the field's title.
-	Params map[string]any
+	Params map[string]any `json:"params"`
 	// Schema is the key of the schema validated, such as "signUp".
-	Schema string
+	Schema string `json:"schema"`
 	// Mutation is the key of the mutation that set or changed the rule, or empty when none did.
-	Mutation string
+	Mutation string `json:"mutation,omitempty"`
+}
+
+// MarshalJSON writes an issue as JavaScript's SchemaIssue is, with an empty path and params as [] and {}.
+func (issue Issue) MarshalJSON() ([]byte, error) {
+	type plainIssue Issue
+	if issue.Path == nil {
+		issue.Path = []any{}
+	}
+	if issue.Params == nil {
+		issue.Params = map[string]any{}
+	}
+	return json.Marshal(plainIssue(issue))
 }
 
 // Field gives the path as a field name with dots, such as "items.0.name".
@@ -241,8 +254,9 @@ type HandleOptions struct {
 	// Messages word issues by field path, then code. An empty path is the value
 	// itself, "items[].name" every item's name, and "labels.*" every value of an
 	// open object.
-	Messages      map[string]map[Code]Message
-	Refinements   []Refinement
+	Messages map[string]map[Code]Message
+	// Refine are checks in code, named as JavaScript's refine option.
+	Refine        []Refinement
 	OptionSources []OptionSource
 }
 
@@ -256,15 +270,15 @@ type ValidateOptions struct {
 // required and maxlength. A nil pointer means the rules do not set one.
 type Constraints struct {
 	// Required is whether an input left empty fails the rules.
-	Required  bool
-	MinLength *int
-	MaxLength *int
-	Min       *float64
-	Max       *float64
-	// Step is 1 for an integer.
-	Step *float64
+	Required  bool     `json:"required,omitempty"`
+	MinLength *int     `json:"minLength,omitempty"`
+	MaxLength *int     `json:"maxLength,omitempty"`
+	Min       *float64 `json:"min,omitempty"`
+	Max       *float64 `json:"max,omitempty"`
+	// Step is 1 for an integer, and a multipleOf as it is.
+	Step *float64 `json:"step,omitempty"`
 	// Multiple is whether the field is a list, as a multiple select is.
-	Multiple bool
+	Multiple bool `json:"multiple,omitempty"`
 }
 
 // Attributes gives the constraints as HTML attributes, only those set.
@@ -301,6 +315,14 @@ type Option struct {
 	Fields map[string]any
 }
 
+// MarshalJSON writes an option as JavaScript's SchemaOption is: its fields as members, "value" among them.
+func (option Option) MarshalJSON() ([]byte, error) {
+	if len(option.Fields) == 0 {
+		return json.Marshal(map[string]any{"value": option.Value})
+	}
+	return json.Marshal(option.Fields)
+}
+
 func newOption(value any, entry map[string]any) Option {
 	fields := make(map[string]any, len(entry)+1)
 	for key, field := range entry {
@@ -331,3 +353,14 @@ const (
 	RenderAsObject      RenderAs = "object"
 	RenderAsList        RenderAs = "list"
 )
+
+// DecodeError is what ParseAs returns when a value passes its rules and cannot be decoded into the type asked for.
+type DecodeError struct {
+	// Schema is the key of the schema validated, such as "signUp".
+	Schema string
+	Err    error
+}
+
+func (err *DecodeError) Error() string { return err.Schema + ": " + err.Err.Error() }
+
+func (err *DecodeError) Unwrap() error { return err.Err }

@@ -23,6 +23,12 @@ New:
 - An issue names the mutation that asked for its rule, and a mutation that adds one key to `required` is never named for the others.
 - A handle has `Excluded`, `Payload`, `Progress`, `Dependents`, `Version`, `Hash`, `StartingValues` and `FromFormData`, to render a form, show what is left, validate again at the right time, start a form from a saved record and read what a browser posts. `OrderIssues` puts issues in the order of the form.
 - Schema specs take `stickyFeatures`, `stickyVariables` and `expectedConstraints`.
+- Issues, flattened issues, constraints, options and progress marshal to JSON with JavaScript's names (`formErrors`, `fieldErrors`, `minLength` and the rest), leaving out what is unset, so a front end reads them as it does from a JavaScript server.
+- `schemas.FlattenIssues` groups any list of issues, such as the schema's merged with your own, and `OrderIssues` orders them by a handle, as before.
+- `HandleOptions.Refinements` is now `Refine`, as JavaScript's option is named.
+- `schemas.ParseAs[T](handle, value)` validates and decodes what `Parse` answers with into your type through `encoding/json`, with a `*DecodeError` when it does not fit.
+- `FromFormData` also takes the raw `application/x-www-form-urlencoded` body as a string or bytes, read in the order posted, and a `map[string][]string`.
+- A key the datafile lacks leaves nothing behind, in any cache.
 - `Progress` lists an object's fields in the order `required` lists them, then those `dependentRequired` brings, then what the fields hold by name, and a `required` issue brought by several keys names the first by name, in order of code points, as in every SDK.
 
 ## 4.3.0

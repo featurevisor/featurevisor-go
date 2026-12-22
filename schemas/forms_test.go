@@ -411,7 +411,7 @@ func TestChecksInCodeSeeWhatTheRulesRead(t *testing.T) {
 			return name != "whole" || canonical(value) == `{"name":"Ada"}`, nil
 		}
 	}
-	handle := s.Get("form", HandleOptions{Refinements: []Refinement{
+	handle := s.Get("form", HandleOptions{Refine: []Refinement{
 		{Key: "name", Path: "name", Check: note("name")}, {Key: "nick", Path: "nick", Check: note("nick")},
 		{Key: "secret", Path: "secret", Check: note("secret")}, {Key: "whole", Check: note("whole")},
 	}})

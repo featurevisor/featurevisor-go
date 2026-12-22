@@ -774,6 +774,7 @@ if !result.Valid() {
 - The rules [read what people enter](https://featurevisor.com/docs/schemas/#read-what-people-enter) first, so an empty field counts as missing. `Value` is the value as they read it, without what the schema [leaves out](https://featurevisor.com/docs/schemas/#send-what-was-checked) and with text trimmed. A value they read as it is comes back as it was given, a request struct included. One they change comes back as the maps and slices the package works with, and the value you gave never changes. A result with issues holds the value you gave.
 - `s.IsValid(key, value)` returns a boolean.
 - `s.Parse(key, value)` returns that same `Value`, or a `*schemas.ValidationError`, for a handler that wants a value or a stop.
+- `schemas.ParseAs[SignUp](handle, value)` validates as `Parse` does, then decodes the value `Parse` answers with, never the input, into your own type through `encoding/json`. It returns the `*schemas.ValidationError` when the value fails, and a `*schemas.DecodeError` when it passes and does not fit the type, so a handler never casts a map that is a struct on one request and a map on the next.
 - All three take `schemas.ValidateOptions{Context: ...}`, merged over the instance's context, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
 - A validation runs as the schema's own evaluation, through every [module](#modules) phase, with `Type` `schema` and the schema's `Key`, so context a module adds reaches every condition, as it does for flags. Its `Reason` is `valid`, `invalid` or `schema_not_found`, and its `Details` a `schemas.EvaluationDetails`: `Valid`, the schema's `Hash` and each issue by `Path`, `Code` and `Mutation`, never a value or a message. The result follows what `AfterEvaluation` returns: `valid` passes the value, and `error`, or `invalid` with no issues, fails it closed with one `refineError`, worded like any other issue. A condition that fails, such as one reading a dependency cycle, fails the value closed too.
 - `s.Keys()` lists the schemas the datafile has, and `s.Has(key)` says whether it has one.
@@ -811,6 +812,10 @@ A `required` issue's `Params` hold `key`, and `dependentOn` when the key is [bro
 
 Each code is a constant too, such as `schemas.CodeRequired`. `result.Flatten()` groups the messages by field, in the shape of Zod's `flattenError`, for an error response.
 
+Issues, flattened issues, constraints, options and progress marshal with JavaScript's names, so a front end reads what a JavaScript server would send: `{"formErrors": [...], "fieldErrors": {...}}`, and an issue as `{"message", "path", "code", "params", "schema", "mutation"}` with `mutation` left out when no mutation set the rule. Constraints are `required`, `minLength`, `maxLength`, `min`, `max`, `step` and `multiple`, each left out when unset, and an option is its fields with its `value`.
+
+A server often adds issues of its own, such as "That email is registered" from a unique index. Build one as `schemas.Issue{Path: []any{"email"}, Code: "unique", Message: "That email is registered"}`, put it with the schema's issues, and `schemas.FlattenIssues(issues)` groups any list the way `Flatten()` does, after `schemas.OrderIssues(issues, handle)` orders it by the form.
+
 Validation promises no order. `schemas.OrderIssues` puts issues in the order of the form, by a handle's fields in their [order](#read-annotations), for a summary at the top or for focusing the first field with one:
 
 ```go
@@ -842,7 +847,7 @@ A handle is stable, and reads the current datafile whenever it is used, so keep 
 | `RenderAs()`                                   | What its rules say the field renders as, such as `schemas.RenderAsSelect`                                                  |
 | `Annotations()`                                | Its [annotations](#read-annotations)                                                                                       |
 | `StartingValues(saved)`                        | The values [a form starts with](#start-a-form)                                                                             |
-| `FromFormData(values)`                         | A value read from [form data](#read-form-data)                                                                             |
+| `FromFormData(data)`                           | A value read from [form data](#read-form-data)                                                                             |
 | `WithInput(input)`                             | The same handle with an [input](#follow-the-values-typed-so-far)                                                           |
 | `Excluded()`                                   | Whether the field [does not apply](#leave-out-what-does-not-apply) now                                                     |
 | `Payload()`                                    | With an input, that input [as the rules read it](#leave-out-what-does-not-apply)                                           |
@@ -1023,11 +1028,11 @@ s := schemas.New(f, schemas.Options{
 
 ### Check in code
 
-Some checks need your application, such as whether a display name is taken. Give them to a handle in `Refinements`, each with a `Key` and a `Check`, and the `Path` it checks, a `Message` and `Reads` as it needs them:
+Some checks need your application, such as whether a display name is taken. Give them to a handle in `Refine`, each with a `Key` and a `Check`, and the `Path` it checks, a `Message` and `Reads` as it needs them:
 
 ```go
 signUp := s.Get("signUp", schemas.HandleOptions{
-    Refinements: []schemas.Refinement{{
+    Refine: []schemas.Refinement{{
         Key:     "nameAvailable",
         Path:    "displayName",
         Message: "That display name is taken",
@@ -1079,11 +1084,14 @@ suggestions, err := city.Search(ctx, "am")
 
 ### Read form data
 
-A form posted to a server arrives as `url.Values`, all text. Validation never coerces, so read them by the schema's types first:
+A form posted to a server arrives as text. Validation never coerces, so read it by the schema's types first. `FromFormData` takes what `net/http` parsed (`r.PostForm`, a `url.Values`, or a `map[string][]string`) or the raw `application/x-www-form-urlencoded` body as a string or `[]byte`:
 
 ```go
 form := signUp.FromFormData(r.PostForm)
 result := signUp.Validate(form)
+
+body, _ := io.ReadAll(r.Body)
+form = signUp.FromFormData(string(body))
 ```
 
 | Form data                                      | Value                                          |
@@ -1113,7 +1121,7 @@ signUp.FromFormData(url.Values{
 // map[accountType:business email:user-1@example.com invites:[map[name:Grace] map[]] newsletter:true seats:10]
 ```
 
-Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. An optional object no input names is filled in only when that is all it requires, so an optional address that needs a city stays absent rather than failing. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. An index must be below the number of entries the form data holds, so one field cannot build a list of thousands. `url.Values` keeps no order across names, so they are read in name order, and the values of one name in the order they were posted.
+Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. An optional object no input names is filled in only when that is all it requires, so an optional address that needs a city stays absent rather than failing. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. An index must be below the number of entries the form data holds, so one field cannot build a list of thousands. `url.Values` keeps no order across names, so they are read in name order, and the values of one name in the order they were posted. A raw body is read in the order posted, as `URLSearchParams` does, with `+` as a space and a `%` that no two hex digits follow kept as it is.
 
 ### Validate on the server
 

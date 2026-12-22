@@ -161,7 +161,7 @@ func TestAChecksFailureIsToldOncePerSchemaCheckAndDatafile(t *testing.T) {
 	panics := Refinement{Key: "boom", Path: "city", Check: func(context.Context, any, CheckInfo) (bool, error) { panic("down") }}
 	fails := Refinement{Key: "err", Path: "username", Check: func(context.Context, any, CheckInfo) (bool, error) { return false, errors.New("nope") }}
 	source := OptionSource{Key: "cities", Path: "country", Lookup: func(context.Context, any, CheckInfo) (any, error) { return nil, errors.New("offline") }}
-	signUp := New(f).Get("signUp", HandleOptions{Refinements: []Refinement{panics, fails}, OptionSources: []OptionSource{source}})
+	signUp := New(f).Get("signUp", HandleOptions{Refine: []Refinement{panics, fails}, OptionSources: []OptionSource{source}})
 	value := map[string]any{"username": "ada", "password": "long enough", "city": "x", "country": "nl"}
 	for round := 0; round < 2; round++ {
 		result := signUp.Validate(value)
@@ -191,7 +191,7 @@ func TestAChecksFailureIsToldOncePerSchemaCheckAndDatafile(t *testing.T) {
 	// A validation that was cancelled tells nothing.
 	f.SetDatafile(testDatafile("3", testSchemas))
 	ctx, cancel := context.WithCancel(context.Background())
-	cancelled := New(f).Get("signUp", HandleOptions{Refinements: []Refinement{{Key: "slow", Path: "username", Check: func(ctx context.Context, _ any, _ CheckInfo) (bool, error) {
+	cancelled := New(f).Get("signUp", HandleOptions{Refine: []Refinement{{Key: "slow", Path: "username", Check: func(ctx context.Context, _ any, _ CheckInfo) (bool, error) {
 		cancel()
 		<-ctx.Done()
 		return false, ctx.Err()
@@ -298,7 +298,7 @@ func TestAnOptionSourceMayGiveSchemasOptions(t *testing.T) {
 func TestValidateContextWaitsForEveryCheckThenReturnsTheContextsError(t *testing.T) {
 	var finished sync.WaitGroup
 	finished.Add(1)
-	signUp := New(testInstance(t, nil)).Get("signUp", HandleOptions{Refinements: []Refinement{{Key: "late", Path: "username",
+	signUp := New(testInstance(t, nil)).Get("signUp", HandleOptions{Refine: []Refinement{{Key: "late", Path: "username",
 		Check: func(ctx context.Context, _ any, _ CheckInfo) (bool, error) {
 			<-ctx.Done()
 			finished.Done()
