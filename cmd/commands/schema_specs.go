@@ -8,11 +8,20 @@ import (
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
 )
 
+// SchemaChecked is what a schemas package found for a value: its issues, each a map
+// of "path", "code", "mutation" when a mutation set the rule, "message" and
+// "params", in the order validation found them, and the constraints a form reads
+// at each field a spec expects some for, as a map with the names a spec uses:
+// required, minLength, maxLength, min, max, step and multiple.
+type SchemaChecked struct {
+	Issues      []map[string]interface{}
+	Constraints []map[string]interface{}
+}
+
 // SchemaValidator validates a value with a schema of an instance's datafile, for
-// schema specs. It returns the issues found, each a map of "path", "code",
-// "mutation" when a mutation set the rule, "message" and "params", in the order
-// validation found them.
-type SchemaValidator func(f *featurevisor.Featurevisor, schema string, value interface{}) []map[string]interface{}
+// schema specs. constraintPaths lists the fields a spec expects constraints for,
+// each a path of keys and row indexes, and is empty when it expects none.
+type SchemaValidator func(f *featurevisor.Featurevisor, schema string, value interface{}, constraintPaths [][]interface{}) SchemaChecked
 
 var schemaValidator SchemaValidator
 
@@ -58,26 +67,107 @@ func runSchemaAssertion(assertion map[string]interface{}, schema string, datafil
 			Actual:   reportValuePointer(actual),
 		})
 	}
-	if _, found := datafile.Section("schemas")[schema]; !found {
-		target, _ := assertion["target"].(string)
-		if target == "" {
-			target = "undefined"
-		}
-		fail(fmt.Sprintf("Target %q does not deliver schema %q. Tag the schema for it, or list it in its includeSchemas.", target, schema), schema, nil)
-		return result
-	}
-	if schemaValidator == nil {
+	expectedConstraints, _ := assertion["expectedConstraints"].([]interface{})
+	var found []map[string]interface{}
+	var issues []map[string]interface{}
+	if _, delivered := datafile.Section("schemas")[schema]; !delivered {
+		fail(undeliveredSchemaMessage(schema, assertion, datafile), schema, nil)
+	} else if schemaValidator == nil {
 		fail("Schema specs need featurevisor-go/schemas. Build the CLI from the schemas module with GOWORK=off go build ./cmd/featurevisor.", "featurevisor-go/schemas", nil)
 		return result
+	} else {
+		level := featurevisor.LogLevelFatal
+		f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{
+			Datafile:        datafile,
+			Context:         contextFromAssertion(assertion),
+			StickyFeatures:  stickyFeaturesFromAssertion(assertion, "stickyFeatures"),
+			StickyVariables: stickyVariablesFromAssertion(assertion),
+			LogLevel:        &level,
+		})
+		paths := [][]interface{}{}
+		for _, item := range expectedConstraints {
+			path, _ := item.(map[string]interface{})["path"].([]interface{})
+			paths = append(paths, path)
+		}
+		checked := schemaValidator(f, schema, assertion["value"], paths)
+		f.Close()
+		issues, found = checked.Issues, checked.Constraints
+		issues = checkIssues(assertion, issues, fail)
 	}
-	level := featurevisor.LogLevelFatal
-	f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{
-		Datafile: datafile,
-		Context:  contextFromAssertion(assertion),
-		LogLevel: &level,
-	})
-	issues := schemaValidator(f, schema, assertion["value"])
-	f.Close()
+	if len(expectedConstraints) > 0 {
+		if lines := constraintLines(expectedConstraints, found); len(lines) > 0 {
+			actual := make([]interface{}, len(found))
+			for index, constraints := range found {
+				actual[index] = constraints
+			}
+			fail("The constraints differ from expectedConstraints:\n"+strings.Join(lines, "\n"), expectedConstraints, actual)
+		}
+	}
+	return result
+}
+
+// undeliveredSchemaMessage says why an assertion's datafile lacks the schema it tests, for each way it can.
+func undeliveredSchemaMessage(schema string, assertion map[string]interface{}, datafile featurevisor.DatafileContent) string {
+	target, _ := assertion["target"].(string)
+	if target != "" && datafile.SchemaVersion == "2" {
+		return fmt.Sprintf("Target %q builds datafiles with schema \"2\", which carry no schemas. Test schema %q without a target, or with one that builds schema \"4\".", target, schema)
+	}
+	if target != "" {
+		return fmt.Sprintf("Target %q does not deliver schema %q. Tag the schema for it, or list it in its includeSchemas.", target, schema)
+	}
+	// A datafile without a target carries every schema, so this one could not be read.
+	where := "The datafile"
+	if environment, _ := assertion["environment"].(string); environment != "" {
+		where += fmt.Sprintf(" for environment %q", environment)
+	}
+	return fmt.Sprintf("%s lacks schema %q, since its file could not be read. Run lint to see why.", where, schema)
+}
+
+// constraintMembers are the constraints a spec can expect, in the order the contract lists them,
+// which a spec's own order is not kept in.
+var constraintMembers = []string{"required", "minLength", "maxLength", "min", "max", "step", "multiple"}
+
+// constraintLines says how each constraint a spec expects differs from what a form reads, with
+// undefined for one the field does not have.
+func constraintLines(expected []interface{}, found []map[string]interface{}) []string {
+	lines := []string{}
+	for index, item := range expected {
+		entry, _ := item.(map[string]interface{})
+		var actual map[string]interface{}
+		if index < len(found) {
+			actual = found[index]
+		}
+		members := append([]string{}, constraintMembers...)
+		for member := range entry {
+			if member != "path" && !containsString(members, member) {
+				members = append(members, member)
+			}
+		}
+		for _, member := range members {
+			want, given := entry[member]
+			if !given {
+				continue
+			}
+			got, has := actual[member]
+			if member == "required" && !has {
+				got, has = false, true
+			}
+			if has && jsonEqual(got, want) {
+				continue
+			}
+			text := "undefined"
+			if has {
+				text = compactJSON(got)
+			}
+			lines = append(lines, fmt.Sprintf("       %s %s: expected %s, found %s", compactJSON(entry["path"]), member, compactJSON(want), text))
+		}
+	}
+	return lines
+}
+
+// checkIssues compares what the schemas package found with what an assertion expects of its
+// validity and its issues, and gives the issues found.
+func checkIssues(assertion map[string]interface{}, issues []map[string]interface{}, fail func(message string, expected interface{}, actual interface{})) []map[string]interface{} {
 
 	valid := len(issues) == 0
 	if expected, ok := assertion["expectedToBeValid"].(bool); ok && expected != valid {
@@ -130,7 +220,7 @@ func runSchemaAssertion(assertion map[string]interface{}, schema string, datafil
 			fail("The issues differ from expectedIssues:\n"+strings.Join(lines, "\n"), expectedIssues, actual)
 		}
 	}
-	return result
+	return issues
 }
 
 // matchesIssue reports whether an issue has every field an expected issue gives, params by JSON equality.

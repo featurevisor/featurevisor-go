@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	featurevisor "github.com/featurevisor/featurevisor-go/v4"
 )
 
 func TestAsksForTestsAgainWithoutSchemaSpecsWhenTheNodeCliPredatesThem(t *testing.T) {
@@ -61,3 +63,62 @@ func TestOnlyTheCliOutputTellsThatItRejectedSchemaSpecs(t *testing.T) {
 type testError struct{ message string }
 
 func (e *testError) Error() string { return e.message }
+
+func schemaDatafile(schemaVersion string, schemas map[string]interface{}) featurevisor.DatafileContent {
+	return datafileContentFromRaw(map[string]interface{}{
+		"schemaVersion": schemaVersion, "revision": "1", "segments": map[string]interface{}{}, "features": map[string]interface{}{},
+		"variables": map[string]interface{}{"limit": map[string]interface{}{"type": "integer", "defaultValue": 3}},
+		"schemas":   schemas,
+	})
+}
+
+func TestASchemaSpecGivesTheValidatorStickyValuesAndTheFieldsItExpectsConstraintsFor(t *testing.T) {
+	previous := schemaValidator
+	defer func() { schemaValidator = previous }()
+	var seenPaths [][]interface{}
+	var seenSticky interface{}
+	RegisterSchemaValidator(func(f *featurevisor.Featurevisor, schema string, value interface{}, paths [][]interface{}) SchemaChecked {
+		seenPaths = paths
+		seenSticky = f.GetGlobalVariable("limit")
+		return SchemaChecked{Issues: []map[string]interface{}{}, Constraints: []map[string]interface{}{{"required": true, "maxLength": 5}, {}}}
+	})
+	datafile := schemaDatafile("4", map[string]interface{}{"form": map[string]interface{}{"hash": "h"}})
+	result := runSchemaAssertion(map[string]interface{}{
+		"stickyVariables": map[string]interface{}{"limit": 9.0},
+		"value":           map[string]interface{}{},
+		"expectedConstraints": []interface{}{
+			map[string]interface{}{"path": []interface{}{"name"}, "required": true, "maxLength": 5.0},
+			map[string]interface{}{"path": []interface{}{"rows", 0.0, "phone"}, "required": false, "step": 1.0, "min": 2.0},
+		},
+	}, "form", datafile)
+	if seenSticky != 9 && seenSticky != 9.0 {
+		t.Fatalf("sticky values did not reach the instance, the variable is %v", seenSticky)
+	}
+	if len(seenPaths) != 2 || len(seenPaths[1]) != 3 {
+		t.Fatalf("paths %v", seenPaths)
+	}
+	want := "      ✘ The constraints differ from expectedConstraints:\n" +
+		"       [\"rows\",0,\"phone\"] min: expected 2, found undefined\n" +
+		"       [\"rows\",0,\"phone\"] step: expected 1, found undefined\n"
+	if !result.HasError || result.Errors != want {
+		t.Fatalf("errors %q", result.Errors)
+	}
+}
+
+func TestASchemaSpecSaysWhyTheDatafileLacksTheSchema(t *testing.T) {
+	for _, testCase := range []struct {
+		assertion map[string]interface{}
+		version   string
+		message   string
+	}{
+		{map[string]interface{}{"target": "web"}, "4", `Target "web" does not deliver schema "form". Tag the schema for it, or list it in its includeSchemas.`},
+		{map[string]interface{}{"target": "web"}, "2", `Target "web" builds datafiles with schema "2", which carry no schemas. Test schema "form" without a target, or with one that builds schema "4".`},
+		{map[string]interface{}{"environment": "production"}, "4", `The datafile for environment "production" lacks schema "form", since its file could not be read. Run lint to see why.`},
+		{map[string]interface{}{}, "4", `The datafile lacks schema "form", since its file could not be read. Run lint to see why.`},
+	} {
+		result := runSchemaAssertion(testCase.assertion, "form", schemaDatafile(testCase.version, map[string]interface{}{}))
+		if result.Errors != "      ✘ "+testCase.message+"\n" {
+			t.Fatalf("%v: %q", testCase.assertion, result.Errors)
+		}
+	}
+}
