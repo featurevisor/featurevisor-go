@@ -780,8 +780,8 @@ if !result.Valid() {
 - `s.Validate(key, value)` returns a `schemas.Result` with its `Issues` and its `Value`. It never coerces, fills defaults or strips keys the schema allows.
 - `Value` is [what was checked](https://featurevisor.com/docs/schemas/#send-what-was-checked), the value as the rules [read it](https://featurevisor.com/docs/schemas/#read-what-people-enter): without what is empty or left out, and with text trimmed. A value they read as it is comes back as it was given, a request struct included. One they change comes back as the maps and slices the package works with, and the value you gave never changes. A result with issues holds the value you gave.
 - `s.IsValid(key, value)` returns a boolean, where you need no value back.
-- `s.Parse(key, value)` returns that same `Value`, or a `*schemas.ValidationError`, for a handler that wants a value or a stop.
-- `schemas.ParseAs[SignUp](handle, value)` validates as `Parse` does, then decodes the value `Parse` answers with, never the input, into your own type through `encoding/json`. It returns the `*schemas.ValidationError` when the value fails, and a `*schemas.DecodeError` when it passes and does not fit the type, so a handler never casts a map that is a struct on one request and a map on the next.
+- `s.Parse(key, value)` returns that same `Value`, or a `*schemas.Error`, for a handler that wants a value or a stop.
+- `schemas.ParseAs[SignUp](handle, value)` validates as `Parse` does, then decodes the value `Parse` answers with, never the input, into your own type through `encoding/json`. It returns the `*schemas.Error` when the value fails, and a `*schemas.DecodeError` when it passes and does not fit the type, so a handler never casts a map that is a struct on one request and a map on the next.
 - All of them take `schemas.ValidateOptions{Context: ...}` last, merged over the instance's context, for the [conditions](https://featurevisor.com/docs/schemas/mutations/#read-the-context) a schema's rules read.
 - A validation runs as the schema's own evaluation, through every [module](#modules) phase, with `Type` `schema` and the schema's `Key`. Context a module adds reaches every condition, as it does for flags. Its `Reason` is `valid`, `invalid` or `schema_not_found`, and its `Details` a `schemas.EvaluationDetails`: `Valid`, the schema's `Hash` and each issue by `Path`, `Code` and `Mutation`, never a value or a message. The validation follows what `AfterEvaluation` returns: `valid` passes the value, and `error`, or `invalid` with no issues, fails it closed with one `refineError`. A condition that fails, such as one reading a dependency cycle, fails the value closed too. Describing a field, its constraints and choices, is a read that nothing observes.
 - `s.Keys()` lists the schemas the datafile has, in name order by code point, and `s.Has(key)` says whether it has one.
@@ -790,7 +790,7 @@ A result writes the JSON Standard Schema does: `{"value": ...}` when it passes a
 
 A key the datafile does not have [fails closed](https://featurevisor.com/docs/schemas/#when-validation-fails-closed): every value fails, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `warn`, once per key. A target that forgot to deliver a schema is noticed rather than letting everything through. A field the schema lacks gives the same issue, with its `field`, but no diagnostic, since the schema is there.
 
-A `*schemas.ValidationError` has the schema's key in `Schema`, its `Issues`, and `Flatten()`, the issues by field, so one handler answers every bad request, as [Validate on the server](#validate-on-the-server) shows.
+A `*schemas.Error` has the schema's key in `Schema`, its `Issues`, and `Flattened()`, the issues by field, so one handler answers every bad request, as [Validate on the server](#validate-on-the-server) shows.
 
 ### Read the issues
 
@@ -829,7 +829,7 @@ Validation reports every issue it finds, so a form can mark every field at once.
 
 Each code is a constant too, such as `schemas.CodeRequired`, and each kind a field renders as, such as `schemas.RenderAsSelect`. Where several keys bring a `required` issue, the first by name, in order of code points, is named. A `required` issue's path is the missing key's, and an `additionalProperties` issue's is the extra key's, so a form shows both beside the field they are about.
 
-`schemas.FlattenIssues` groups the messages by field, in the shape of Zod's `flattenError`, for showing them without a form library. `result.Flatten()` does the same for a result's own issues:
+`schemas.FlattenIssues` groups the messages by field, in the shape of Zod's `flattenError`, for showing them without a form library. `result.Flattened()` does the same for a result's own issues:
 
 ```go
 schemas.FlattenIssues(result.Issues)
@@ -853,7 +853,7 @@ issues := append([]schemas.Issue{taken}, result.Issues...)
 flattened := schemas.FlattenIssues(schemas.OrderIssues(issues, signUp.WithInput(value)))
 ```
 
-`issue.Field()`, `Constraints.Attributes()`, `CheckInfo.Read(path)`, `Result.Flatten()` and `Option.Title()` are this SDK's conveniences, which JavaScript does not have.
+`issue.Field()`, `FieldConstraints.Attributes()`, `CheckInfo.Read(path)`, `Result.Flattened()` and `Option.Title()` are this SDK's conveniences, which JavaScript does not have.
 
 ### Get a handle
 
@@ -899,7 +899,7 @@ Before the datafile has arrived, or when its target does not deliver the schema,
 
 ### Read constraints and choices
 
-`Constraints()` are named after HTML attributes, so a template can print them:
+`Constraints()` gives a `schemas.FieldConstraints`, named after HTML attributes, so a template can print them:
 
 ```go
 signUp.FieldConstraints()
@@ -1244,7 +1244,7 @@ Unchecked boxes and empty required lists read this way at every depth, even insi
 
 ### Validate on the server
 
-`Parse` answers a request with the value as the rules read it, or a `*schemas.ValidationError`, whose `Flatten()` gives the issues by field. Give it the request's context, so a schema whose conditions read who is asking, such as `longerNames` reading `plan`, validates as that user:
+`Parse` answers a request with the value as the rules read it, or a `*schemas.Error`, whose `Flattened()` gives the issues by field. Give it the request's context, so a schema whose conditions read who is asking, such as `longerNames` reading `plan`, validates as that user:
 
 ```go
 func signUpHandler(w http.ResponseWriter, r *http.Request) {
@@ -1257,10 +1257,10 @@ func signUpHandler(w http.ResponseWriter, r *http.Request) {
     value, err := s.Parse("signUp", body, schemas.ValidateOptions{
         Context: featurevisor.Context{"plan": planOf(r)},
     })
-    var invalid *schemas.ValidationError
+    var invalid *schemas.Error
     if errors.As(err, &invalid) {
         w.WriteHeader(http.StatusBadRequest)
-        json.NewEncoder(w).Encode(invalid.Flatten())
+        json.NewEncoder(w).Encode(invalid.Flattened())
         return
     }
 

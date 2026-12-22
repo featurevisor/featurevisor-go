@@ -29,6 +29,7 @@ New:
 - `schemas.ParseAs[T](handle, value)` validates and decodes what `Parse` answers with into your type through `encoding/json`, with a `*DecodeError` when it does not fit.
 - `FromFormData` also takes the raw `application/x-www-form-urlencoded` body as a string or bytes, read in the order posted, and a `map[string][]string`.
 - A key the datafile lacks leaves nothing behind, in any cache.
+- Breaking, in the experimental schemas package, to match JavaScript: `schemas.ValidationError` is `schemas.Error`, `schemas.Constraints` is `schemas.FieldConstraints`, and `Flatten()` on a result and on the error is `Flattened()`. The main SDK is unchanged by them.
 - `HandleOptions.Messages` is now a `map[string]any` in the shape of a schema's messages: a key holding a message is an issue code, and a key holding a map is a field path, so `"address.city"` written out and `"address"` holding `"city"` word the same field. The earlier `map[string]map[Code]Message` still reads when it is a value.
 - `FromFormData` reads ordered pairs, `[][2]string` or `[]schemas.FormPair`, as well as `url.Values`, a raw body and a map of lists, and panics with a message that names them for any other type. A raw body reads bytes that are not UTF-8 as U+FFFD, as `URLSearchParams` does.
 - A `Result` writes the JSON Standard Schema does, `{"value": ...}` or `{"issues": [...]}`.
