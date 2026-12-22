@@ -29,7 +29,12 @@ type ConfigureBucketValue func(options ConfigureBucketValueOptions) BucketValue
 
 // FeaturevisorModuleApi is passed to modules during setup.
 type FeaturevisorModuleApi struct {
-	GetRevision      func() string
+	GetRevision func() string
+	// GetGeneration gives a number that grows whenever what evaluations read can
+	// have changed: the datafile, the context, sticky values or the modules. It
+	// grows before any listener hears of the change, so what a package keeps under
+	// it is never older than what a listener sees, whichever of the two came first.
+	GetGeneration    func() uint64
 	OnDiagnostic     func(handler FeaturevisorDiagnosticHandler, options ...FeaturevisorModuleDiagnosticOptions) FeaturevisorUnsubscribe
 	ReportDiagnostic func(diagnostic FeaturevisorModuleReportedDiagnostic)
 	// GetEntry returns an entry of a datafile section, such as

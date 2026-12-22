@@ -202,3 +202,13 @@ func TestACaseOfARefusedSpecCarriesItsOwnRefusalsAndFallsBackToTheSpecs(t *testi
 		t.Fatalf("%q", got)
 	}
 }
+
+func TestAConstraintPathThatNamesNoFieldFails(t *testing.T) {
+	lines := constraintLines([]interface{}{
+		map[string]interface{}{"path": []interface{}{"nmae"}, "required": false},
+		map[string]interface{}{"path": []interface{}{"name"}, "required": false},
+	}, []map[string]interface{}{nil, {}})
+	if len(lines) != 1 || lines[0] != "       [\"nmae\"] names no field" {
+		t.Fatalf("%q", lines)
+	}
+}

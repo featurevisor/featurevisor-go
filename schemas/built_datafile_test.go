@@ -146,10 +146,27 @@ type builtExpectations struct {
 			Issues         []any           `json:"issues"`
 		} `json:"steps"`
 	} `json:"keptRevision"`
+	KeptRevisionMerged struct {
+		Schema string          `json:"schema"`
+		First  json.RawMessage `json:"first"`
+		Merge  json.RawMessage `json:"merge"`
+		Values []any           `json:"values"`
+		Before mergedAnswers   `json:"before"`
+		After  mergedAnswers   `json:"after"`
+	} `json:"keptRevisionMerged"`
 	Codes struct {
 		Issues   []string `json:"issues"`
 		RenderAs []string `json:"renderAs"`
 	} `json:"codes"`
+}
+
+// mergedAnswers is what a handle says of a schema on one side of a merge.
+type mergedAnswers struct {
+	Constraints any `json:"constraints"`
+	Results     []struct {
+		Value  any   `json:"value"`
+		Issues []any `json:"issues"`
+	} `json:"results"`
 }
 
 func readBuiltExpectations(t *testing.T) builtExpectations {

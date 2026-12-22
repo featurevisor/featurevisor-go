@@ -36,6 +36,10 @@ func (s step) part() string {
 	return "*"
 }
 
+// maxPathSteps is the most steps of a path a form name or a field can place a value by, twice what a
+// value can nest through references, so a path a request makes up costs nothing.
+const maxPathSteps = 256
+
 var indexPattern = regexp.MustCompile(`^(0|[1-9][0-9]{0,8})$`)
 
 // readsAsKey reports whether parsePath reads a key as that one key, so 2fa does and 2, * and a.b do not.
@@ -277,6 +281,41 @@ func isAtOrInside(inner []any, outer []any) bool {
 		}
 	}
 	return true
+}
+
+// pathTree holds paths by their steps, which says whether any of them sits at or inside a place
+// without looking at each, since a long list can have as many issues as it has places to ask about.
+type pathTree struct {
+	root pathPart
+	any  bool
+}
+
+type pathPart struct{ inside map[string]*pathPart }
+
+func (t *pathTree) add(path []any) {
+	part := &t.root
+	t.any = true
+	for _, step := range path {
+		key := partText(step)
+		next := part.inside[key]
+		if next == nil {
+			next = &pathPart{}
+			if part.inside == nil {
+				part.inside = map[string]*pathPart{}
+			}
+			part.inside[key] = next
+		}
+		part = next
+	}
+}
+
+// reaches reports whether a path added is this one, or one inside it.
+func (t *pathTree) reaches(path []any) bool {
+	part := &t.root
+	for index := 0; part != nil && index < len(path); index++ {
+		part = part.inside[partText(path[index])]
+	}
+	return t.any && part != nil
 }
 
 // matchesSteps reports whether a concrete path matches a path with [] and * steps, at or inside it.

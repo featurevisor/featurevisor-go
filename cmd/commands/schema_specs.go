@@ -12,7 +12,8 @@ import (
 // of "path", "code", "mutation" when a mutation set the rule, "message" and
 // "params", in the order validation found them, and the constraints a form reads
 // at each field a spec expects some for, as a map with the names a spec uses:
-// required, minLength, maxLength, min, max, step and multiple.
+// required, minLength, maxLength, min, max, step, multiple, minItems and maxItems,
+// or nil for a path that names no field.
 type SchemaChecked struct {
 	Issues      []map[string]interface{}
 	Constraints []map[string]interface{}
@@ -148,7 +149,10 @@ func constraintLines(expected []interface{}, found []map[string]interface{}) []s
 		entry, _ := item.(map[string]interface{})
 		var actual map[string]interface{}
 		if index < len(found) {
-			actual = found[index]
+			if actual = found[index]; actual == nil {
+				lines = append(lines, "       "+compactJSON(entry["path"])+" names no field")
+				continue
+			}
 		}
 		members := append([]string{}, constraintMembers...)
 		for member := range entry {

@@ -48,6 +48,12 @@ type run struct {
 	scope featurevisor.PackageEvaluationScope
 	// context is what the evaluation's modules left, for the message info made when something needs it.
 	context featurevisor.Context
+	// changes is the store's count before the evaluation took its context.
+	changes uint64
+	// trials is what each branch of a oneOf tried said of a value.
+	trials map[trialKey]trial
+	// entries, when set, has the walk note only where an issue entry reports, without wording anything.
+	entries *pathTree
 	// ready says the run was set up for its validation, which a failed evaluation may not have reached.
 	ready bool
 	// at, found and read are what the walk found for the value, kept here so one validation allocates them once.
@@ -145,7 +151,7 @@ type followed struct {
 type matcher func(conditions any, input featurevisor.ConditionReader) bool
 
 func (r *run) trialRun() *run {
-	return &run{schema: r.schema, sources: r.sources, translate: r.translate, trial: true, depth: r.depth, following: r.following, match: r.matcherFunc(), reading: r.reading, around: r.around, scope: r.scope, facts: r.facts}
+	return &run{schema: r.schema, sources: r.sources, translate: r.translate, trial: true, depth: r.depth, following: r.following, match: r.matcherFunc(), reading: r.reading, around: r.around, scope: r.scope, facts: r.facts, trials: r.trials}
 }
 
 // position is where validation is in a value: its path, its message path and the schema messages around it.
@@ -193,6 +199,8 @@ type resolver interface {
 	use(reference node, target node, build func() node) node
 	// variants gives what a oneOf's branches came to, made again once a branch leads to another schema.
 	variants(object node, valid func(*knownVariants) bool, build func() *knownVariants) *knownVariants
+	// edition moves when any schema does, so what references led to stands while it stays.
+	edition() uint64
 	fail(failed failure)
 	// unsupported gives the first construct in the conditions of a node's mutations and issues entries that the SDK does not know, or empty.
 	unsupported(object node) string
@@ -225,6 +233,12 @@ func reportOwn(r *run, at position, code Code, params map[string]any, ownMessage
 		r.shapes = append(r.shapes, append([]any{}, at.path...))
 	}
 	if r.trial || r.scope.Err() != nil {
+		return
+	}
+	if r.entries != nil {
+		if code == CodeRefine {
+			r.entries.add(at.path)
+		}
 		return
 	}
 	// The field's title, so a message can say {title} is required.
@@ -556,9 +570,9 @@ func soleBranch(object node, value any, resolve resolver) any {
 	return sole
 }
 
-// oneOfKinds is what a oneOf's branches resolve to now, and the branch that takes each kind of value when no two take the same.
+// oneOfKinds is the branch that takes each kind of value when no two take the same, and the edition it was worked out in.
 type oneOfKinds struct {
-	nodes    []node
+	edition  uint64
 	selected map[string]int
 	disjoint bool
 }
@@ -589,37 +603,26 @@ func compileOneOfBranches(object node, resolve resolver) validator {
 	branchNodes, _ := asList(object["oneOf"])
 	branches := make([]validator, len(branchNodes))
 	for index, branch := range branchNodes {
-		branches[index] = compileNode(branch, resolve)
+		branches[index] = resolve.compile(branch)
 	}
-	// The kinds each branch takes are read when a branch's reference resolves to another schema, since it can after a datafile change.
+	// The kinds each branch takes, kept until a schema changes, since a branch, or a field that tells a
+	// branch's own branches apart, can reference one.
 	var mu sync.Mutex
 	var cached *oneOfKinds
-	// Branches written in place lead nowhere else, so what they take is worked out once.
-	fixed := true
-	for _, branch := range branchNodes {
-		fixed = fixed && asMap(branch)["schema"] == nil
-	}
 	kindsNow := func() *oneOfKinds {
-		if fixed {
-			mu.Lock()
-			current := cached
-			mu.Unlock()
-			if current != nil {
-				return current
-			}
+		edition := resolve.edition()
+		mu.Lock()
+		current := cached
+		mu.Unlock()
+		if current != nil && current.edition == edition {
+			return current
 		}
 		nodes := make([]node, len(branchNodes))
 		for index, branch := range branchNodes {
 			nodes[index] = resolveNode(branch, resolve)
 		}
-		mu.Lock()
-		current := cached
-		mu.Unlock()
-		if current != nil && sameNodes(current.nodes, nodes) {
-			return current
-		}
 		// Disjoint when every branch can say what it takes and no kind repeats across them.
-		current = &oneOfKinds{nodes: nodes, selected: map[string]int{}, disjoint: true}
+		current = &oneOfKinds{edition: edition, selected: map[string]int{}, disjoint: true}
 		for index := 0; current.disjoint && index < len(nodes); index++ {
 			kinds := branchKinds(nodes[index])
 			if kinds == nil {
@@ -662,27 +665,96 @@ func compileOneOfBranches(object node, resolve resolver) validator {
 		}
 		matches := 0
 		var tookBranch, tookRead any
-		reading := r.reading
 		for index, branch := range branches {
-			trial := r.trialRun()
-			// Each branch can exclude, trim or leave blank other fields than the next.
-			read := value
-			if reading != nil {
-				read = reading.read(branchNodes[index], value)
-			}
-			branch(read, trial, at)
-			if trial.failed {
+			tried := tryBranch(branchNodes[index], branch, value, r, at, resolve)
+			if tried.failed {
 				continue
 			}
 			matches++
-			tookBranch, tookRead = branchNodes[index], read
+			tookBranch, tookRead = branchNodes[index], tried.read
 		}
 		if matches != 1 {
 			report(r, at, CodeOneOf, map[string]any{"matches": matches})
-		} else if reading != nil {
-			reading.took(object, value, tookBranch, tookRead)
+		} else if r.reading != nil {
+			r.reading.took(object, value, tookBranch, tookRead)
 		}
 	}
+}
+
+// trialKey is what a branch's answer about a map or a list can depend on: the branch, the value, how
+// deep it is, the reference depth, the references followed at this value, and what is beside the value
+// where the branch can read it.
+type trialKey struct {
+	branch   uintptr
+	value    objectKey
+	isMap    bool
+	around   objectKey
+	level    int
+	depth    int
+	followed string
+}
+
+// trial is whether a branch of a oneOf took a value, and the value as the branch read it. It holds what
+// its key names by address, so no address is given to another value while it is kept.
+type trial struct {
+	branch, value, around any
+	failed                bool
+	read                  any
+}
+
+// looksBeside reports whether a branch can read what is beside its value, as a limit looked up by a
+// field there does.
+func looksBeside(branch any, resolve resolver) bool {
+	found := resolveNode(branch, resolve)
+	if found == nil {
+		return false
+	}
+	_, hasOneOf := found["oneOf"]
+	return hasOneOf || hasMutations(found) || len(readKeywords(found)) > 0
+}
+
+// tryBranch says whether a branch takes a value. Branches that lead to the same schema again, as a
+// filter's or a tree's do, try what is inside the value once for each branch around it, twice as often
+// with every level, so a map or a list is tried once by each branch, and answers the same from then on.
+func tryBranch(branch any, validate validator, value any, r *run, at position, resolve resolver) trial {
+	found, nests := objectKeyOf(value)
+	// An empty list holds nothing to try again, and every one has the same key.
+	list, isList := value.([]any)
+	nests = nests && (!isList || len(list) > 0)
+	var key trialKey
+	var around any
+	if nests {
+		// The items of a list see what is around the list, whatever the branch itself reads.
+		if isList || looksBeside(branch, resolve) {
+			around = r.around
+		}
+		beside, _ := objectKeyOf(around)
+		level := len(at.path)
+		// A reference followed at this very value is one the branch cannot come back to.
+		followed := ""
+		for index := len(r.following) - 1; index >= 0 && r.following[index].level == level; index-- {
+			followed += strconv.Quote(r.following[index].key)
+		}
+		key = trialKey{branch: identity(asMap(branch)), value: found, isMap: !isList, around: beside, level: level, depth: r.depth, followed: followed}
+		if kept, ok := r.trials[key]; ok {
+			return kept
+		}
+		if r.trials == nil {
+			r.trials = map[trialKey]trial{}
+		}
+	}
+	// Each branch can exclude, trim or leave blank other fields than the next.
+	read := value
+	if r.reading != nil {
+		read = r.reading.read(branch, value)
+	}
+	own := r.trialRun()
+	validate(read, own, at)
+	tried := trial{branch: branch, value: value, around: around, failed: own.failed, read: read}
+	if nests {
+		r.trials[key] = tried
+	}
+	return tried
 }
 
 // numberKeyword gives a keyword that holds a number, and false without one.
@@ -815,7 +887,7 @@ func compileArray(object node, resolve resolver) typedValidator {
 	})
 	var items validator
 	if itemsNode, found := object["items"]; found {
-		items = compileNode(itemsNode, resolve)
+		items = resolve.compile(itemsNode)
 	}
 	unique := object["uniqueItems"] == true
 	return func(value any, r *run, at position, rules node) {
@@ -905,7 +977,7 @@ func compileObject(object node, resolve resolver) validator {
 	}
 	compiled := make(map[string]property, len(properties))
 	for key, node := range properties {
-		compiled[key] = property{compileNode(node, resolve), key, key}
+		compiled[key] = property{resolve.compile(node), key, key}
 	}
 	// Without dependentRequired, what an object requires is the same for every value.
 	var required []requiredKey
@@ -917,7 +989,7 @@ func compileObject(object node, resolve resolver) validator {
 	openKeys := hasAdditional && additional == true
 	var compiledAdditional validator
 	if asMap(additional) != nil {
-		compiledAdditional = compileNode(additional, resolve)
+		compiledAdditional = resolve.compile(additional)
 	}
 	// Properties in key order, so a value whose keys are all properties walks them without sorting its own.
 	sortedProperties := make([]property, 0, len(compiled))
@@ -1612,9 +1684,14 @@ type variant struct {
 	err      error
 }
 
+// maxCombinations is how many combinations of matching mutations a node keeps, since values choose them
+// and their number doubles with each mutation. Another one starts again, and shares the validators of
+// every field its mutations leave alone.
+const maxCombinations = 256
+
 // compileMutations compiles a node whose rules change under conditions: each value is validated
 // against the node with every mutation whose conditions match applied, in order. Each combination of
-// matches compiles once and is kept for the node. An issue whose rule a matching mutation set or
+// matches compiles once while the node keeps it. An issue whose rule a matching mutation set or
 // changed names the last such mutation.
 func compileMutations(object node, resolve resolver) validator {
 	mutations, _ := asList(object["mutations"])
@@ -1648,6 +1725,10 @@ func compileMutations(object node, resolve resolver) validator {
 				current.validate = compileNode(current.rules, resolve)
 			}
 			mu.Lock()
+			if len(byMask) >= maxCombinations || len(variants) >= maxCombinations {
+				clear(byMask)
+				clear(variants)
+			}
 			if small {
 				byMask[mask] = current
 			} else {

@@ -3,6 +3,7 @@ package schemas
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"regexp"
 	"runtime/debug"
@@ -44,7 +45,14 @@ func (m *memo[K, V]) get(key K) (V, bool) {
 	return value, found
 }
 
+// maxMemo is how many entries a generation of a memo holds before it starts the next, since the rules
+// mutations make are new nodes, which values choose.
+const maxMemo = 8192
+
 func (m *memo[K, V]) put(key K, value V) {
+	if len(m.current) >= maxMemo {
+		m.rotate()
+	}
 	if m.current == nil {
 		m.current = map[K]V{}
 	}
@@ -58,20 +66,17 @@ func (m *memo[K, V]) rotate() {
 // nodeMemo keeps a value for each node object, by the node's identity.
 type nodeMemo[V any] struct{ memo[uintptr, V] }
 
-type mutationKey struct {
-	node uintptr
-	id   string
-}
-
 // mutatedNode is a node's rules under the mutations an id names, or why they cannot be had.
 type mutatedNode struct {
-	source node
-	rules  node
-	err    error
+	rules node
+	err   error
 }
 
-// mutatedMemo keeps a node's rules for each id of matching mutations.
-type mutatedMemo struct{ memo[mutationKey, mutatedNode] }
+// nodeRules keeps a node's rules for the ids of matching mutations.
+type nodeRules struct {
+	source node
+	byID   map[string]mutatedNode
+}
 
 // useNode is the schema a reference with overrides leads to, as the reference has it.
 type useNode struct {
@@ -134,15 +139,21 @@ type store struct {
 	compiled nodeMemo[compiledNode]
 	// mutated holds a node's rules under the mutations an id names, so a view's nodes are the same maps
 	// from one call to the next, and their validators are found again.
-	mutated mutatedMemo
+	mutated nodeMemo[*nodeRules]
 	// uses holds what each reference with overrides leads to, and known what each oneOf's branches came to.
 	// unknown holds each node's unsupported conditions, found once.
 	unknownConditions nodeMemo[unknownConditions]
 	uses              nodeMemo[useNode]
 	known             nodeMemo[*knownVariants]
 	// facts are what each schema's rules say of it, worked out once per datafile, and read on every validation.
-	factsMu sync.RWMutex
-	facts   map[string]*schemaFacts
+	// numbered and seen are the schemas' edition and the SDK's count they were last compared at, and
+	// entries are what they were then, held so no address is given to another schema meanwhile.
+	editionMu sync.RWMutex
+	entries   map[string]node
+	numbered  uint64
+	seen      uint64
+	factsMu   sync.RWMutex
+	facts     map[string]*schemaFacts
 	// outside and fingerprints are what each schema reads from outside its value, and the version it last made of it.
 	outside      map[string]outsideEntry
 	fingerprints map[string]fingerprint
@@ -151,13 +162,6 @@ type store struct {
 	// datafiles counts the datafiles set, which moves even when one keeps the revision of the last.
 	datafiles  atomic.Uint64
 	generation uint64
-	// contextChanges counts the instance's context and sticky changes, which a view's conditions read.
-	// It counts from the first view on, which is when the store starts listening.
-	contextChanges atomic.Uint64
-	watching       atomic.Bool
-	// watchMu keeps two first calls from both listening.
-	watchMu    sync.Mutex
-	watchStops []featurevisor.Unsubscribe
 }
 
 type compiledNode struct {
@@ -196,7 +200,7 @@ func newStore(f *featurevisor.Featurevisor) *store {
 	}
 	// Validations answer through every module phase since the evaluation
 	// contract, which renamed the earlier Evaluate to Read.
-	if api.Read == nil || api.Evaluate == nil {
+	if api.Read == nil || api.Evaluate == nil || api.GetGeneration == nil {
 		s.close()
 		panic("schemas need a featurevisor-go whose modules answer package evaluations, the release published with this one or later")
 	}
@@ -209,9 +213,6 @@ func newStore(f *featurevisor.Featurevisor) *store {
 		s.unknownConditions.rotate()
 		s.known.rotate()
 		s.mu.Unlock()
-		s.factsMu.Lock()
-		s.facts = map[string]*schemaFacts{}
-		s.factsMu.Unlock()
 		// Last, so whoever sees the new count sees the caches already dropped.
 		s.datafiles.Add(1)
 	})
@@ -219,13 +220,6 @@ func newStore(f *featurevisor.Featurevisor) *store {
 }
 
 func (s *store) close() {
-	s.mu.Lock()
-	stops := s.watchStops
-	s.watchStops = nil
-	s.mu.Unlock()
-	for _, stop := range stops {
-		stop()
-	}
 	if s.forget != nil {
 		s.forget()
 	}
@@ -301,18 +295,28 @@ func (s *store) compiledNode(value any) compiledNode {
 	return compiled
 }
 
-// rules gives a node's rules with the mutations an id names applied, the same map for the same node and id.
+// rules gives a node's rules with the mutations an id names applied, the same map for the same node and
+// id while the node keeps it, which it does for at most maxCombinations.
 func (s *store) rules(object node, id string) (node, error) {
-	key := mutationKey{node: identity(object), id: id}
+	address := identity(object)
 	s.mu.Lock()
-	cached, found := s.mutated.get(key)
+	var cached mutatedNode
+	kept, found := s.mutated.get(address)
+	if found {
+		cached, found = kept.byID[id]
+	}
 	s.mu.Unlock()
 	if found {
 		return cached.rules, cached.err
 	}
 	rules, err := mutatedRules(object, id)
 	s.mu.Lock()
-	s.mutated.put(key, mutatedNode{source: object, rules: rules, err: err})
+	kept, found = s.mutated.get(address)
+	if !found || len(kept.byID) >= maxCombinations {
+		kept = &nodeRules{source: object, byID: map[string]mutatedNode{}}
+		s.mutated.put(address, kept)
+	}
+	kept.byID[id] = mutatedNode{rules: rules, err: err}
 	s.mu.Unlock()
 	return rules, err
 }
@@ -469,29 +473,10 @@ func matcherOf(scope featurevisor.PackageEvaluationScope) matcher {
 	}
 }
 
-// contextVersion gives a number that changes when the instance's context or sticky values do, which a
-// view's conditions read. It listens from the first call on, so an instance without a view never makes
-// the SDK work out what changed.
-func (s *store) contextVersion() uint64 {
-	if s.watching.Load() {
-		return s.contextChanges.Load()
-	}
-	s.watchMu.Lock()
-	if !s.watching.Load() {
-		bump := func(featurevisor.EventDetails) { s.contextChanges.Add(1) }
-		stops := []featurevisor.Unsubscribe{
-			s.f.On(featurevisor.EventNameContextSet, bump),
-			s.f.On(featurevisor.EventNameStickyFeaturesSet, bump),
-			s.f.On(featurevisor.EventNameStickyVariablesSet, bump),
-		}
-		s.mu.Lock()
-		s.watchStops = append(s.watchStops, stops...)
-		s.mu.Unlock()
-		s.watching.Store(true)
-	}
-	s.watchMu.Unlock()
-	return s.contextChanges.Load()
-}
+// changes gives the SDK's count of what evaluations read: the datafile, the context, sticky values
+// and modules. It moves before any listener hears of a change, so what is kept under it is never
+// older than what a listener sees. Read it before what is kept, never after.
+func (s *store) changes() uint64 { return s.api.GetGeneration() }
 
 // maxReported is how many reports are remembered as made, before they start again.
 const maxReported = 1024
@@ -588,6 +573,8 @@ func (s *store) reportMissing(key string) {
 
 // schemaFacts are what a schema's rules say of it, each worked out once per datafile and read without a lock.
 type schemaFacts struct {
+	// made is the edition the facts were worked out at.
+	made                                                               uint64
 	values, input, always, context, mutations, contextMutates, entries fact
 }
 
@@ -607,18 +594,49 @@ func (f *fact) get(work func() bool) bool {
 	return found
 }
 
-// factsOf gives what a schema's rules say of it, which a new datafile makes again.
+// edition gives a number that changes when any schema does, whatever revision the datafile keeps, so
+// what rests on the schemas is kept while only the context or sticky values change. It is read before
+// what is kept, never after.
+func (s *store) edition() uint64 {
+	changes := s.changes()
+	s.editionMu.RLock()
+	seen, numbered := s.seen, s.numbered
+	s.editionMu.RUnlock()
+	if seen == changes {
+		return numbered
+	}
+	// Read outside the lock, after the count, so they are never older than it says.
+	keys := s.keys()
+	entries := make(map[string]node, len(keys))
+	for _, key := range keys {
+		entries[key] = s.entry(key)
+	}
+	s.editionMu.Lock()
+	defer s.editionMu.Unlock()
+	// Another goroutine may have compared at a later count, whose schemas these must not replace.
+	if s.seen < changes {
+		if !maps.EqualFunc(s.entries, entries, func(first node, second node) bool { return identity(first) == identity(second) }) {
+			s.numbered++
+			s.entries = entries
+		}
+		s.seen = changes
+	}
+	return s.numbered
+}
+
+// factsOf gives what a schema's rules say of it, made again once a schema changes.
 func (s *store) factsOf(key string) *schemaFacts {
+	made := s.edition()
 	s.factsMu.RLock()
 	facts := s.facts[key]
 	s.factsMu.RUnlock()
-	if facts != nil {
+	if facts != nil && facts.made == made {
 		return facts
 	}
 	s.factsMu.Lock()
 	defer s.factsMu.Unlock()
-	if facts = s.facts[key]; facts == nil {
-		facts = &schemaFacts{}
+	if facts = s.facts[key]; facts == nil || facts.made != made {
+		facts = &schemaFacts{made: made}
 		// A key the datafile lacks keeps nothing, so keys a request names cost no memory.
 		if s.entry(key) != nil {
 			s.facts[key] = facts
@@ -672,19 +690,20 @@ func (s *store) contextualVersion(key string, context featurevisor.Context) any 
 		return version
 	}
 	// Worked out again only once the context, a sticky value or the datafile has changed.
-	stamp := strconv.FormatUint(s.contextVersion(), 10) + " " + strconv.FormatUint(s.datafiles.Load(), 10) + " " + textOf(map[string]any(context))
+	stamp := strconv.FormatUint(s.changes(), 10) + " " + textOf(map[string]any(context))
 	s.mu.Lock()
 	kept, found := s.fingerprints[key]
 	s.mu.Unlock()
 	if found && kept.version == text && kept.stamp == stamp {
 		return kept.made
 	}
-	entry := s.entry(key)
+	// Read before the schema, so an older one is never kept as a newer count's.
+	at := s.edition()
 	s.mu.Lock()
 	known, found := s.outside[key]
 	s.mu.Unlock()
-	if !found || identity(known.node) != identity(entry) {
-		known = outsideEntry{node: entry, reads: outsideReadsOf(entry, s)}
+	if !found || known.at != at {
+		known = outsideEntry{at: at, reads: outsideReadsOf(s.entry(key), s)}
 		s.mu.Lock()
 		if len(s.outside) >= maxReported {
 			s.outside = map[string]outsideEntry{}
@@ -714,9 +733,9 @@ func (s *store) contextualVersion(key string, context featurevisor.Context) any 
 	return made
 }
 
-// outsideEntry is what a schema's node reads from outside its value, kept while the node is the same.
+// outsideEntry is what a schema reads from outside its value, its referenced schemas included, kept until a schema changes.
 type outsideEntry struct {
-	node  node
+	at    uint64
 	reads outsideReads
 }
 

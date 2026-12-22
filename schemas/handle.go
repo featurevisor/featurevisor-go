@@ -48,17 +48,18 @@ type view struct {
 
 type viewShared struct {
 	entry uintptr
-	// changes and revision are what the context and the datafile were when it was made.
-	changes    uint64
-	generation uint64
-	adjusted   *adjusted
+	// changes is the store's count when it was made.
+	changes  uint64
+	adjusted *adjusted
 	// read is the values as the rules read them, once a handle has asked.
 	read    any
 	hasRead bool
+	judged  *judged
 }
 
 type compiledField struct {
-	version  any
+	// edition is the one the field was located in.
+	edition  uint64
 	validate validator
 	location location
 }
@@ -66,10 +67,9 @@ type compiledField struct {
 // derivedMembers are the members a handle derives from its node, kept until the datafile, or a
 // view's context, changes: the node, in a view resolved, and what was made from it.
 type derivedMembers struct {
-	version    any
-	generation uint64
-	// context is, in a view, the count of context and sticky changes the members were made at.
-	context uint64
+	version any
+	// changes is the store's count the members were made at.
+	changes uint64
 	// reads is whether the schema reads values, so what describes it follows the context.
 	reads bool
 
@@ -270,6 +270,8 @@ func (h *Handle) answered(given featurevisor.Context, value any) (*run, located,
 	context := h.contextFor(given)
 	r := runs.Get().(*run)
 	r.read = value
+	// Read before the evaluation takes its context, for what is kept of a view's values.
+	r.changes = s.changes()
 	reason := s.evaluate(h.key, context, func(given access) featurevisor.PackageAnswer {
 		root, rootFound := s.resolveRoot(h.key)
 		h.setup(r, given)
@@ -349,6 +351,9 @@ type whole struct {
 	at       position
 	// inside is the field's path from the view's root.
 	inside []any
+	// judged is what is kept of the view's values, where the field's value is the one the view holds.
+	view   *view
+	judged *judged
 }
 
 // plainWalk is how a handle outside a view walks: with the mutations that always apply, for a schema that has any.
@@ -412,7 +417,18 @@ func (h *Handle) locateField(value any, r *run, resolved compiledNode, found boo
 	}
 	inside := h.steps[h.view.from:]
 	placedValues, placed := place(h.view.values, inside, value)
-	values := h.readView(h.view, root, placedValues, r.reading)
+	holdsEntries := placed && s.holdsEntries(h.key)
+	// Reading the input and judging its entries cost as much as the whole form, so the fields that
+	// hold the view's values share them. A field's own map or list is handed on to the caller, which
+	// can change it, so it is read for itself.
+	var kept *judged
+	var values any
+	if _, object := objectKeyOf(value); !object && placed && (r.reading != nil || holdsEntries) && identical(placedValues, h.view.values) {
+		kept = h.judgedOf(h.view, r, root)
+		values = kept.values
+	} else {
+		values = h.readView(h.view, root, placedValues, r.reading)
+	}
 	field, ok := locate(s, root, h.steps, lookup{}, &walk{value: values, from: h.view.from, adjust: adjusterIn(r, s)})
 	if !ok {
 		return located{}, false
@@ -436,7 +452,7 @@ func (h *Handle) locateField(value any, r *run, resolved compiledNode, found boo
 	}
 	// The entries of the objects around a field judge the view's whole input, as validating it would.
 	var around *whole
-	if placedAt && len(inside) > 0 && s.holdsEntries(h.key) {
+	if holdsEntries && placedAt && len(inside) > 0 {
 		var start location
 		ok := true
 		if h.view.from == 0 {
@@ -453,7 +469,7 @@ func (h *Handle) locateField(value any, r *run, resolved compiledNode, found boo
 					path[index] = each.key
 				}
 			}
-			around = &whole{validate: s.compile(start.node), value: values, at: position{path: []any{}, lookup: lookup{mpath: start.mpath, scopes: start.scopes}}, inside: path}
+			around = &whole{validate: s.compile(start.node), value: values, at: position{path: []any{}, lookup: lookup{mpath: start.mpath, scopes: start.scopes}}, inside: path, view: h.view, judged: kept}
 		}
 	}
 	// An optional object the input does not hold, or that holds no values once read, asks for none of
@@ -467,6 +483,10 @@ func (h *Handle) locateField(value any, r *run, resolved compiledNode, found boo
 // listTitleOf gives the title of the nearest list a field's path is an item of, the one an item without
 // a title of its own takes, or empty.
 func listTitleOf(s *store, root any, steps []step, w *walk) string {
+	// Looking through every list around a place costs the square of its path, which a request chooses.
+	if len(steps) > maxPathSteps {
+		return ""
+	}
 	for end := len(steps) - 1; end >= 0; end-- {
 		if steps[end].kind != stepIndex && steps[end].kind != stepItems {
 			break
@@ -527,7 +547,7 @@ func (h *Handle) itemListTitle(root any, r *run, w *walk) string {
 	return listTitleOf(h.store(), root, h.steps, w)
 }
 
-// plainLocation gives where this handle's field sits outside a view, kept until its schema changes.
+// plainLocation gives where this handle's field sits outside a view, kept until a schema changes.
 func (h *Handle) plainLocation(resolved compiledNode, facts *schemaFacts, r *run) (plainField, bool) {
 	s := h.store()
 	if len(h.steps) == 0 && !facts.always.get(func() bool { return alwaysChanges(s.entry(h.key), s) }) {
@@ -541,18 +561,18 @@ func (h *Handle) plainLocation(resolved compiledNode, facts *schemaFacts, r *run
 		}
 		return plainFieldOf(field, s.compile(field.node)), true
 	}
-	version := s.version(h.key)
 	h.mu.Lock()
 	cached := h.compiled
 	h.mu.Unlock()
-	if cached != nil && cached.version == version {
+	edition := s.edition()
+	if cached != nil && cached.edition == edition {
 		return plainFieldOf(cached.location, cached.validate), true
 	}
 	field, ok := locate(s, resolved.node, h.steps, lookup{}, h.plainWalk(nil))
 	if !ok {
 		return plainField{}, false
 	}
-	compiled := &compiledField{version: version, validate: s.compile(field.node), location: field}
+	compiled := &compiledField{edition: edition, validate: s.compile(field.node), location: field}
 	h.mu.Lock()
 	h.compiled = compiled
 	h.mu.Unlock()
@@ -576,11 +596,22 @@ func plainFieldOf(field location, validate validator) plainField {
 		dependentOn: field.dependentOn, around: field.around, excluded: field.excluded}
 }
 
+// aroundRun is a run that judges a whole input again beside a field's own, keeping no issue of it.
+func aroundRun(r *run) *run {
+	return &run{schema: r.schema, sources: r.sources, translate: r.translate, match: r.matcherFunc(), matching: r.matching,
+		reading: r.reading, scope: r.scope, context: r.context, facts: r.facts}
+}
+
 // entriesAround reports the issues a field's own node cannot: those the entries of the objects around it
 // report about the field, or a field inside it, judged on the view's whole input. Their paths start at the field.
 func entriesAround(w *whole, r *run) {
-	around := &run{schema: r.schema, sources: r.sources, translate: r.translate, match: r.matcherFunc(), matching: r.matching,
-		reading: r.reading, scope: r.scope, context: r.context, facts: r.facts, entriesAbove: len(w.inside)}
+	// Every field of a form asks for the same input, so where its entries report is found once, and
+	// only the fields they report about word them.
+	if w.judged != nil && !w.judged.entriesOf(w.view, w, r).reaches(w.inside) {
+		return
+	}
+	around := aroundRun(r)
+	around.entriesAbove = len(w.inside)
 	w.validate(w.value, around, w.at)
 	for _, issue := range around.issues {
 		if issue.Code != CodeRefine || !isAtOrInside(issue.Path, w.inside) {
@@ -642,12 +673,12 @@ func (h *Handle) applyRules(value any, r *run, root compiledNode, rootFound bool
 const pathRoom = 8
 
 // valuesOf gives a view's values as its rules read them, read once for all its handles.
-func (h *Handle) valuesOf(v *view, root any, adjust adjustFunc) any {
+func (h *Handle) valuesOf(v *view, root any, adjust adjustFunc, changes uint64) any {
 	s := h.store()
 	if !s.readsInput(h.key) {
 		return v.values
 	}
-	shared := h.sharedOf(v)
+	shared := h.sharedOf(v, changes)
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if !shared.hasRead {
@@ -656,17 +687,103 @@ func (h *Handle) valuesOf(v *view, root any, adjust adjustFunc) any {
 	return shared.read
 }
 
-// sharedOf gives what a view's handles share, made again once the datafile or the context has changed.
-func (h *Handle) sharedOf(v *view) *viewShared {
-	s := h.store()
-	entry := identity(s.entry(h.key))
-	changes, generation := s.contextVersion(), s.datafiles.Load()
+// sharedOf gives what a view's handles share, made again once the datafile or the context has
+// changed. changes is the store's count, read before what is to be kept was worked out.
+func (h *Handle) sharedOf(v *view, changes uint64) *viewShared {
+	entry := identity(h.store().entry(h.key))
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.shared == nil || v.shared.entry != entry || v.shared.changes != changes || v.shared.generation != generation {
-		v.shared = &viewShared{entry: entry, changes: changes, generation: generation, adjusted: &adjusted{}}
+	if v.shared == nil || v.shared.entry != entry || v.shared.changes != changes {
+		v.shared = &viewShared{entry: entry, changes: changes, adjusted: &adjusted{}}
 	}
 	return v.shared
+}
+
+// judged is what validating the fields of a view needs of its own values, worked out once while each
+// field is validated with the value the view holds for it, as a form's are, and kept for the context
+// the rules were answered with.
+type judged struct {
+	// root is the schema's node the values were read under, and held keeps its address its own.
+	root    uintptr
+	held    any
+	context featurevisor.Context
+	// values are the view's values as validating reads them.
+	values any
+	// entries are where the issue entries report in them, once a field has asked.
+	entries *pathTree
+}
+
+// judgedOf gives what a view keeps of its own values for validating, made again when a module gives
+// another context. Nothing is kept of an evaluation a condition failed.
+func (h *Handle) judgedOf(v *view, r *run, root any) *judged {
+	shared := h.sharedOf(v, r.changes)
+	object := identity(asMap(root))
+	v.mu.Lock()
+	kept := shared.judged
+	v.mu.Unlock()
+	if kept != nil && kept.root == object && sameContext(kept.context, r.context) {
+		return kept
+	}
+	// Read outside the lock, since conditions run the application's modules.
+	made := &judged{root: object, held: root, context: r.context, values: h.readView(v, root, v.values, r.reading)}
+	if r.scope.Err() == nil {
+		v.mu.Lock()
+		shared.judged = made
+		v.mu.Unlock()
+	}
+	return made
+}
+
+// entriesOf gives where the issue entries report in a view's values, found once for all its fields.
+func (j *judged) entriesOf(v *view, w *whole, r *run) *pathTree {
+	v.mu.Lock()
+	found := j.entries
+	v.mu.Unlock()
+	if found != nil {
+		return found
+	}
+	entries := &pathTree{}
+	own := aroundRun(r)
+	own.entries = entries
+	w.validate(w.value, own, w.at)
+	if r.scope.Err() == nil {
+		v.mu.Lock()
+		j.entries = entries
+		v.mu.Unlock()
+	}
+	return entries
+}
+
+// sameContext reports whether two contexts hold the same values, a map or a list by identity.
+func sameContext(one featurevisor.Context, other featurevisor.Context) bool {
+	if len(one) != len(other) {
+		return false
+	}
+	for key, value := range one {
+		found, ok := other[key]
+		if !ok || !sameHeld(value, found) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameHeld is identical, which also knows a list or a map of an application's own type.
+func sameHeld(first any, second any) bool {
+	if identical(first, second) {
+		return true
+	}
+	a, b := reflect.ValueOf(first), reflect.ValueOf(second)
+	if !a.IsValid() || !b.IsValid() || a.Type() != b.Type() {
+		return false
+	}
+	switch a.Kind() {
+	case reflect.Slice:
+		return a.Pointer() == b.Pointer() && a.Len() == b.Len()
+	case reflect.Map:
+		return a.Pointer() == b.Pointer()
+	}
+	return false
 }
 
 // describe gives the node this handle describes, in a view with the matching mutations applied at
@@ -715,9 +832,10 @@ func (h *Handle) describe(v *view, reads bool, open bool) (described, bool) {
 	// A view's mutations match in the schema's evaluation, with the view's context.
 	var result described
 	var ok bool
+	changes := s.changes()
 	s.read(h.key, v.context, func(given access) {
-		adjust := adjustOnce(s.adjuster(given.matcher()), h.sharedOf(v).adjusted)
-		field, found := locate(s, root, h.steps, lookup{}, &walk{value: h.valuesOf(v, root, adjust), from: v.from, adjust: adjust})
+		adjust := adjustOnce(s.adjuster(given.matcher()), h.sharedOf(v, changes).adjusted)
+		field, found := locate(s, root, h.steps, lookup{}, &walk{value: h.valuesOf(v, root, adjust, changes), from: v.from, adjust: adjust})
 		if !found {
 			return
 		}
@@ -732,27 +850,21 @@ func (h *Handle) describe(v *view, reads bool, open bool) (described, bool) {
 }
 
 // members gives what this handle has derived from its node, made again once the datafile changes,
-// since a field's can come from a referenced schema. A view's is made again when the context or
-// sticky values change too, since its mutations' conditions read them, and so is that of a schema
-// whose keywords do.
+// since a field's can come from a referenced schema, and once the context or sticky values do, since
+// conditions and keywords read them.
 func (h *Handle) members() *derivedMembers {
 	s := h.store()
+	changes := s.changes()
 	version := s.version(h.key)
 	if version == nil {
 		return nil
 	}
-	generation := s.datafiles.Load()
-	var changes uint64
 	reads := s.readsValues(h.key)
-	// A handle outside a view follows the context too where mutations read it alone.
-	if h.view != nil || reads || s.contextMutates(h.key) {
-		changes = s.contextVersion()
-	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	current := h.derived
-	if current == nil || current.version != version || current.generation != generation || current.context != changes {
-		current = &derivedMembers{version: version, generation: generation, context: changes, reads: reads}
+	if current == nil || current.version != version || current.changes != changes {
+		current = &derivedMembers{version: version, changes: changes, reads: reads}
 		h.derived = current
 	}
 	return current
@@ -959,9 +1071,23 @@ func (h *Handle) runChecks(ctx context.Context, original any, answer any, given 
 	// In a view from the root, a field's checks see the whole input with the value in its place,
 	// as they would validating the schema, and the issues of the fields they read hold them back.
 	input := at.input
-	readIssues := ruleIssues
-	if h.inRootView() {
-		readIssues = h.rootRuleIssues(input, given)
+	// The rules' issues of the whole input are worked out only for a check that reads other fields.
+	var readIssues []Issue
+	found := false
+	whole := h.inRootView()
+	issuesRead := func() []Issue {
+		if !found {
+			found = true
+			readIssues = ruleIssues
+			if whole {
+				readIssues = h.rootRuleIssues(at.input, given)
+			}
+		}
+		return readIssues
+	}
+	refused := &pathTree{}
+	for _, issue := range ruleIssues {
+		refused.add(issue.Path)
 	}
 	if input == absent {
 		input = nil
@@ -986,7 +1112,7 @@ func (h *Handle) runChecks(ctx context.Context, original any, answer any, given 
 	}
 	for _, c := range checks {
 		// An issue in a field the check reads holds back every target, so it is looked for once.
-		if readsBlocked(c, readIssues) {
+		if len(c.reads) > 0 && readsBlocked(c, issuesRead()) {
 			continue
 		}
 		// A check sees what the rules do, so none runs for a field that is excluded or blank.
@@ -994,7 +1120,7 @@ func (h *Handle) runChecks(ctx context.Context, original any, answer any, given 
 			continue
 		}
 		for _, t := range expand(at.value, c.steps, []any{}, nil) {
-			if ruleBlocked(t, ruleIssues) || !applies(t.path) {
+			if refused.reaches(t.path) || !applies(t.path) {
 				continue
 			}
 			jobs = append(jobs, job{check: c, target: t})
@@ -1109,16 +1235,6 @@ func runCheck(ctx context.Context, c check, t target, info CheckInfo, outcome *C
 		return false
 	}
 	return true
-}
-
-// ruleBlocked reports whether an issue of the rules sits at or inside a target.
-func ruleBlocked(t target, ruleIssues []Issue) bool {
-	for _, issue := range ruleIssues {
-		if isAtOrInside(issue.Path, t.path) {
-			return true
-		}
-	}
-	return false
 }
 
 // readsBlocked reports whether an issue sits at or inside a field the check reads.
@@ -1342,10 +1458,14 @@ func (h *Handle) Version() string {
 // come what reads around it, the nearest prefix first, and what reads inside it, bar the fields at or
 // inside the path.
 func (h *Handle) Dependents(path string) []string {
+	own := parsePath(path)
+	// No form holds a field so deep, so a path a request makes up costs nothing.
+	if len(own) > maxPathSteps {
+		return []string{}
+	}
 	index, _ := h.derive("dependents", false, func(described, resolver) any {
 		return dependentsOf(h.written(), h.store())
 	}).(map[string][]string)
-	own := parsePath(path)
 	read, indexes := canonicalRead(own)
 	found := []string{}
 	for _, dependent := range index[read] {
@@ -1400,22 +1520,20 @@ func (h *Handle) Dependents(path string) []string {
 			inner = append(inner, each.target)
 		}
 	}
-	list := []string{}
+	list := &orderedSet{list: []string{}}
 	for _, group := range [][]string{found, readBy(read)} {
 		for _, dependent := range group {
-			if !contains(list, dependent) {
-				list = append(list, dependent)
-			}
+			list.add(dependent)
 		}
 	}
 	for _, group := range [][]string{around, inner} {
 		for _, dependent := range group {
-			if outside(dependent) && !contains(list, dependent) {
-				list = append(list, dependent)
+			if outside(dependent) {
+				list.add(dependent)
 			}
 		}
 	}
-	return list
+	return list.list
 }
 
 // Progress gives every field required now, relative to this handle, under the mutations that match
@@ -1434,13 +1552,14 @@ func (h *Handle) Progress() Progress {
 			context = h.view.context
 		}
 		result := Progress{Required: []string{}, Missing: []string{}}
+		changes := s.changes()
 		s.read(h.key, context, func(given access) {
 			matching := s.adjuster(given.matcher())
 			adjust := matching
 			var w *walk
 			if h.view != nil {
-				adjust = adjustOnce(matching, h.sharedOf(h.view).adjusted)
-				w = &walk{value: h.valuesOf(h.view, root, adjust), from: h.view.from, adjust: adjust}
+				adjust = adjustOnce(matching, h.sharedOf(h.view, changes).adjusted)
+				w = &walk{value: h.valuesOf(h.view, root, adjust, changes), from: h.view.from, adjust: adjust}
 			}
 			field, ok := locate(s, root, h.steps, lookup{}, w)
 			if !ok {
@@ -1765,9 +1884,10 @@ func (h *Handle) readForm(entries []formEntry, rows *rowPlaces) (any, *rowPlaces
 	}
 	var value any = map[string]any{}
 	var places *rowPlaces
+	changes := s.changes()
 	s.read(h.key, h.view.context, func(given access) {
-		adjust := adjustOnce(s.adjuster(given.matcher()), h.sharedOf(h.view).adjusted)
-		field, ok := locate(s, root, h.steps, lookup{}, &walk{value: h.valuesOf(h.view, root, adjust), from: h.view.from, adjust: adjust})
+		adjust := adjustOnce(s.adjuster(given.matcher()), h.sharedOf(h.view, changes).adjusted)
+		field, ok := locate(s, root, h.steps, lookup{}, &walk{value: h.valuesOf(h.view, root, adjust, changes), from: h.view.from, adjust: adjust})
 		if !ok {
 			return
 		}
@@ -1882,6 +2002,7 @@ func (h *Handle) sourceInfo(given featurevisor.Context) CheckInfo {
 	s := h.store()
 	root, _, found := s.resolve(h.key)
 	var info CheckInfo
+	changes := s.changes()
 	s.read(h.key, h.contextFor(given), func(call access) {
 		info.Context = call.context
 		if h.view != nil && found {
@@ -1890,7 +2011,7 @@ func (h *Handle) sourceInfo(given featurevisor.Context) CheckInfo {
 			if given != nil {
 				v = &view{values: v.values, context: v.context, from: v.from}
 			}
-			if input := h.valuesOf(v, root, s.adjuster(call.matcher())); input != absent {
+			if input := h.valuesOf(v, root, s.adjuster(call.matcher()), changes); input != absent {
 				info.Input = input
 			}
 		}

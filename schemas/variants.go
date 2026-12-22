@@ -1,6 +1,10 @@
 package schemas
 
-import "sync"
+import (
+	"slices"
+	"sync"
+	"sync/atomic"
+)
 
 // variantBranch is one branch of a oneOf whose branches an object tells apart, with the constant it holds.
 type variantBranch struct {
@@ -15,7 +19,7 @@ type variants struct {
 	branches []variantBranch
 }
 
-// knownVariants is what a oneOf's branches came to, kept for the oneOf node until a branch's reference leads to another schema.
+// knownVariants is what a oneOf's branches came to, kept for the oneOf node until a branch or a constant leads elsewhere.
 type knownVariants struct {
 	// object is the oneOf node, kept so the address it is found by stays its own.
 	object node
@@ -24,6 +28,8 @@ type knownVariants struct {
 	// fixed is whether every branch is written in place, so the nodes it leads to never change.
 	fixed bool
 	found *variants
+	// at is the edition the constants were last read at, since a field can reference another schema.
+	at atomic.Uint64
 
 	mu      sync.Mutex
 	settled map[int]node
@@ -109,6 +115,16 @@ func sameNodes(first []node, second []node) bool {
 	return true
 }
 
+// sameVariants reports whether the same field tells the same branches apart by the same constants.
+func sameVariants(first *variants, second *variants) bool {
+	if first == nil || second == nil {
+		return first == second
+	}
+	return first.key == second.key && slices.EqualFunc(first.branches, second.branches, func(one variantBranch, other variantBranch) bool {
+		return identical(one.value, other.value)
+	})
+}
+
 func knownOf(object node, resolve resolver) *knownVariants {
 	branches, isList := asList(object["oneOf"])
 	if !isList {
@@ -124,19 +140,35 @@ func knownOf(object node, resolve resolver) *knownVariants {
 		}
 		return nodes
 	}
+	find := func(nodes []node) *variants {
+		// A branch that is the node itself would be a variant of itself without end, which lint refuses.
+		for _, each := range nodes {
+			if each != nil && identity(each) == identity(object) {
+				return nil
+			}
+		}
+		return findVariants(nodes, resolve)
+	}
 	// Asked on every validation of the node, so branches written in place, which lead nowhere else, are followed once.
-	return resolve.variants(object, func(entry *knownVariants) bool { return entry.fixed || sameNodes(entry.nodes, followed()) }, func() *knownVariants {
-		entry := &knownVariants{object: object, nodes: followed(), fixed: true, settled: map[int]node{}}
+	return resolve.variants(object, func(entry *knownVariants) bool {
+		if !entry.fixed && !sameNodes(entry.nodes, followed()) {
+			return false
+		}
+		if at := resolve.edition(); entry.at.Load() != at {
+			if !sameVariants(entry.found, find(entry.nodes)) {
+				return false
+			}
+			entry.at.Store(at)
+		}
+		return true
+	}, func() *knownVariants {
+		entry := &knownVariants{object: object, fixed: true, settled: map[int]node{}}
+		entry.at.Store(resolve.edition())
+		entry.nodes = followed()
 		for _, branch := range branches {
 			entry.fixed = entry.fixed && asMap(branch)["schema"] == nil
 		}
-		// A branch that is the node itself would be a variant of itself without end, which lint refuses.
-		for _, each := range entry.nodes {
-			if each != nil && identity(each) == identity(object) {
-				return entry
-			}
-		}
-		entry.found = findVariants(entry.nodes, resolve)
+		entry.found = find(entry.nodes)
 		return entry
 	})
 }

@@ -1328,7 +1328,8 @@ Each but the last fails the value closed, with the issue [Read the issues](#read
 
 What a request names is bounded, so none of it can make validation do unbounded work:
 
-- A form name takes at most 256 steps, and a name longer than 256 characters is read once and not kept.
+- A form name or a field's path takes at most 256 steps. A longer name is left out, and a field with a longer path is judged on its own and has no dependents. A name longer than 256 characters is read once and not kept.
+- A branch of a `oneOf` judges a value once in a validation, so a schema whose branches lead back to it takes as long as the value is big. A node keeps the rules of at most 256 combinations of its mutations, since a value chooses the combination.
 - An index in a field path more than 1,024 past the end of its list is judged on its own, so a field's handle for `invites.999999999.name` costs no more than one for `invites.5.name`.
 - A value nested more than 128 references deep fails closed with `schema_reference_depth`, and one nested more than 100,000 levels deep fails with a `refineError` issue before anything walks it. Values of types `encoding/json` encodes are not checked for depth first, so convert one nested deeper than your stack allows yourself.
 - A handle keeps at most 1,024 field handles and the instance reports at most 1,024 missing keys, then both start again.

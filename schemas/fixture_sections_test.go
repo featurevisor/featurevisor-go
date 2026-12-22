@@ -401,3 +401,40 @@ func TestFixtureAKeptRevisionChangesTheVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestFixtureASchemaMergedUnderAKeptRevisionChangesTheSchemaThatReferencesIt(t *testing.T) {
+	merged := readBuiltExpectations(t).KeptRevisionMerged
+	level := featurevisor.LogLevelFatal
+	f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{Datafile: string(merged.First), LogLevel: &level})
+	handle := New(f).Get(merged.Schema)
+	for _, side := range []struct {
+		name string
+		want mergedAnswers
+	}{{"before", merged.Before}, {"after", merged.After}} {
+		if side.name == "after" && !f.SetDatafile(string(merged.Merge)) {
+			t.Fatal("the merge was not accepted")
+		}
+		byField := map[string]any{}
+		for field, value := range handle.FieldConstraints() {
+			byField[field] = constraintsMap(value)
+		}
+		if canonical(byField) != canonical(side.want.Constraints) {
+			t.Fatalf("%s constraints %v, expected %v", side.name, canonical(byField), canonical(side.want.Constraints))
+		}
+		for index, value := range merged.Values {
+			result := handle.Validate(value)
+			issues := result.Issues
+			if issues == nil {
+				issues = []Issue{}
+			}
+			if actual := jsonOf(t, issues); canonical(actual) != canonical(side.want.Results[index].Issues) {
+				t.Fatalf("%s value %d issues %v", side.name, index, canonical(actual))
+			}
+			if wanted := side.want.Results[index].Value; wanted != nil {
+				if got := result.Value; canonical(got) != canonical(wanted) {
+					t.Fatalf("%s value %d read as %v, expected %v", side.name, index, canonical(got), canonical(wanted))
+				}
+			}
+		}
+	}
+}

@@ -554,7 +554,8 @@ func TestACompiledNodeIsKeptForEveryHandleUntilTheDatafileChanges(t *testing.T) 
 	}
 	validate("Ada")
 	validate("Bob")
-	if compiled() != before {
+	// A node compiled as part of another is held by it, so it need not be asked for again.
+	if compiled() > before {
 		t.Fatalf("compiled again: %d then %d", before, compiled())
 	}
 	// What two datafiles leave unused is gone.

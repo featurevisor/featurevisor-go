@@ -668,6 +668,9 @@ func (i *Featurevisor) getModuleApi(module *FeaturevisorModule) FeaturevisorModu
 		GetRevision: func() string {
 			return i.GetRevision()
 		},
+		GetGeneration: func() uint64 {
+			return i.stateGeneration.Load()
+		},
 		OnDiagnostic: func(
 			handler FeaturevisorDiagnosticHandler,
 			options ...FeaturevisorModuleDiagnosticOptions,

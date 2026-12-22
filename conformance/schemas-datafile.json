@@ -10554,6 +10554,367 @@
       }
     ]
   },
+  "keptRevisionMerged": {
+    "schema": "guest",
+    "first": {
+      "schemaVersion": "4",
+      "revision": "1",
+      "segments": {},
+      "features": {},
+      "schemas": {
+        "guest": {
+          "hash": "g1",
+          "type": "object",
+          "properties": {
+            "name": {
+              "schema": "name"
+            },
+            "contact": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "by": {
+                      "schema": "email"
+                    },
+                    "address": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "by",
+                    "address"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "by": {
+                      "const": "phone"
+                    },
+                    "number": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "by",
+                    "number"
+                  ]
+                }
+              ]
+            },
+            "signer": {
+              "oneOf": [
+                {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "by": {
+                          "schema": "role"
+                        },
+                        "name": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "by",
+                        "name"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "by": {
+                          "const": "self"
+                        },
+                        "since": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "by",
+                        "since"
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            }
+          }
+        },
+        "name": {
+          "hash": "n1",
+          "type": "string"
+        },
+        "email": {
+          "hash": "e1",
+          "const": "email"
+        },
+        "role": {
+          "hash": "r1",
+          "type": "string"
+        }
+      }
+    },
+    "merge": {
+      "schemaVersion": "4",
+      "revision": "1",
+      "segments": {},
+      "features": {},
+      "schemas": {
+        "name": {
+          "hash": "n1",
+          "type": "string",
+          "trim": true,
+          "minLength": 2
+        },
+        "email": {
+          "hash": "e2",
+          "const": "mail"
+        },
+        "role": {
+          "hash": "r2",
+          "const": "parent"
+        }
+      }
+    },
+    "values": [
+      {
+        "name": " Ada "
+      },
+      {
+        "name": "A"
+      },
+      {
+        "contact": {
+          "by": "email"
+        }
+      },
+      {
+        "contact": {
+          "by": "mail"
+        }
+      },
+      {
+        "contact": {
+          "by": "mail",
+          "address": "a@b.co"
+        }
+      },
+      {
+        "signer": {
+          "by": "parent"
+        }
+      },
+      {
+        "signer": "Ada"
+      }
+    ],
+    "before": {
+      "constraints": {
+        "name": {},
+        "contact": {},
+        "contact.by": {
+          "required": true
+        },
+        "signer": {}
+      },
+      "results": [
+        {
+          "value": {
+            "name": " Ada "
+          },
+          "issues": []
+        },
+        {
+          "value": {
+            "name": "A"
+          },
+          "issues": []
+        },
+        {
+          "value": null,
+          "issues": [
+            {
+              "message": "Value at \"contact.address\" is required.",
+              "path": [
+                "contact",
+                "address"
+              ],
+              "code": "required",
+              "params": {
+                "key": "address"
+              },
+              "schema": "guest"
+            }
+          ]
+        },
+        {
+          "value": null,
+          "issues": [
+            {
+              "message": "Value at \"contact.by\" must equal \"email\".",
+              "path": [
+                "contact",
+                "by"
+              ],
+              "code": "const",
+              "params": {
+                "const": "email"
+              },
+              "schema": "guest"
+            }
+          ]
+        },
+        {
+          "value": null,
+          "issues": [
+            {
+              "message": "Value at \"contact.by\" must equal \"email\".",
+              "path": [
+                "contact",
+                "by"
+              ],
+              "code": "const",
+              "params": {
+                "const": "email"
+              },
+              "schema": "guest"
+            }
+          ]
+        },
+        {
+          "value": null,
+          "issues": [
+            {
+              "message": "Value at \"signer\" does not match any of the allowed shapes.",
+              "path": [
+                "signer"
+              ],
+              "code": "oneOf",
+              "params": {
+                "matches": 0
+              },
+              "schema": "guest"
+            }
+          ]
+        },
+        {
+          "value": {
+            "signer": "Ada"
+          },
+          "issues": []
+        }
+      ]
+    },
+    "after": {
+      "constraints": {
+        "name": {
+          "minLength": 2
+        },
+        "contact": {},
+        "contact.by": {
+          "required": true
+        },
+        "signer": {}
+      },
+      "results": [
+        {
+          "value": {
+            "name": "Ada"
+          },
+          "issues": []
+        },
+        {
+          "value": null,
+          "issues": [
+            {
+              "message": "Value at \"name\" must be at least 2 characters long (got 1).",
+              "path": [
+                "name"
+              ],
+              "code": "minLength",
+              "params": {
+                "minLength": 2,
+                "length": 1
+              },
+              "schema": "guest"
+            }
+          ]
+        },
+        {
+          "value": null,
+          "issues": [
+            {
+              "message": "Value at \"contact.by\" must equal \"mail\".",
+              "path": [
+                "contact",
+                "by"
+              ],
+              "code": "const",
+              "params": {
+                "const": "mail"
+              },
+              "schema": "guest"
+            }
+          ]
+        },
+        {
+          "value": null,
+          "issues": [
+            {
+              "message": "Value at \"contact.address\" is required.",
+              "path": [
+                "contact",
+                "address"
+              ],
+              "code": "required",
+              "params": {
+                "key": "address"
+              },
+              "schema": "guest"
+            }
+          ]
+        },
+        {
+          "value": {
+            "contact": {
+              "by": "mail",
+              "address": "a@b.co"
+            }
+          },
+          "issues": []
+        },
+        {
+          "value": null,
+          "issues": [
+            {
+              "message": "Value at \"signer.name\" is required.",
+              "path": [
+                "signer",
+                "name"
+              ],
+              "code": "required",
+              "params": {
+                "key": "name"
+              },
+              "schema": "guest"
+            }
+          ]
+        },
+        {
+          "value": {
+            "signer": "Ada"
+          },
+          "issues": []
+        }
+      ]
+    }
+  },
   "translations": [
     {
       "schema": "signUp",
@@ -10679,6 +11040,873 @@
       "multiselect",
       "object",
       "list"
+    ]
+  },
+  "limits": {
+    "datafile": {
+      "schemaVersion": "4",
+      "revision": "1",
+      "segments": {},
+      "features": {},
+      "schemas": {
+        "rule": {
+          "hash": "r1",
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "not": {
+                  "schema": "rule"
+                },
+                "a": {
+                  "type": "string"
+                }
+              },
+              "required": []
+            },
+            {
+              "type": "object",
+              "properties": {
+                "not": {
+                  "schema": "rule"
+                },
+                "b": {
+                  "type": "string",
+                  "trim": true
+                }
+              },
+              "required": [
+                "b"
+              ]
+            }
+          ]
+        },
+        "rows": {
+          "hash": "r2",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "size": {
+                "type": "string"
+              },
+              "tags": {
+                "oneOf": [
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": {
+                      "lookup": {
+                        "table": {
+                          "small": 1,
+                          "large": 2
+                        }
+                      },
+                      "key": {
+                        "input": "size"
+                      }
+                    }
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 9
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "labels": {
+          "hash": "l1",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": {
+                  "lookup": {
+                    "table": {
+                      "small": 1,
+                      "large": 9
+                    }
+                  },
+                  "key": {
+                    "input": "size"
+                  }
+                }
+              }
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              }
+            }
+          ]
+        },
+        "sized": {
+          "hash": "s1",
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "size": {
+                  "type": "string"
+                },
+                "labels": {
+                  "schema": "labels"
+                }
+              },
+              "required": []
+            },
+            {
+              "type": "object",
+              "properties": {
+                "size": {
+                  "type": "string",
+                  "trim": true
+                },
+                "labels": {
+                  "schema": "labels"
+                }
+              },
+              "required": []
+            }
+          ]
+        },
+        "short": {
+          "hash": "s2",
+          "type": "string",
+          "trim": true,
+          "minLength": 2
+        },
+        "again": {
+          "hash": "s3",
+          "schema": "short"
+        },
+        "trims": {
+          "hash": "s4",
+          "type": "object",
+          "properties": {
+            "name": {
+              "schema": "again"
+            },
+            "nick": {
+              "oneOf": [
+                {
+                  "schema": "short"
+                },
+                {
+                  "const": null
+                }
+              ]
+            },
+            "tags": {
+              "type": "array",
+              "items": {
+                "schema": "short"
+              }
+            },
+            "more": {
+              "type": "object",
+              "additionalProperties": {
+                "schema": "short"
+              }
+            }
+          }
+        },
+        "way": {
+          "hash": "w1",
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "by": {
+                  "const": "card"
+                },
+                "holder": {
+                  "type": "string",
+                  "trim": true
+                }
+              },
+              "required": [
+                "by"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "by": {
+                  "const": "bank"
+                },
+                "iban": {
+                  "type": "string",
+                  "trim": true
+                }
+              },
+              "required": [
+                "by",
+                "iban"
+              ]
+            }
+          ]
+        },
+        "paid": {
+          "hash": "p1",
+          "type": "object",
+          "properties": {
+            "way": {
+              "schema": "way"
+            },
+            "ways": {
+              "type": "array",
+              "items": {
+                "schema": "way"
+              }
+            }
+          }
+        },
+        "nest": {
+          "hash": "n1",
+          "type": "object",
+          "properties": {
+            "a": {
+              "schema": "nest"
+            },
+            "b": {
+              "type": "string"
+            },
+            "c": {
+              "type": "string"
+            }
+          },
+          "mutations": [
+            {
+              "key": "both",
+              "conditions": [
+                {
+                  "input": "b",
+                  "operator": "exists"
+                }
+              ],
+              "operations": [
+                {
+                  "op": "append",
+                  "path": [
+                    "required"
+                  ],
+                  "value": "c"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "values": [
+      {
+        "schema": "rule",
+        "value": {
+          "a": "x"
+        },
+        "under": "not",
+        "levels": 40,
+        "issues": []
+      },
+      {
+        "schema": "rule",
+        "value": {
+          "c": 1
+        },
+        "under": "not",
+        "levels": 40,
+        "issues": [
+          {
+            "message": "Value does not match any of the allowed shapes.",
+            "path": [],
+            "code": "oneOf",
+            "params": {
+              "matches": 0
+            },
+            "schema": "rule"
+          }
+        ]
+      },
+      {
+        "schema": "rows",
+        "value": [
+          {
+            "size": "large",
+            "tags": [
+              "a",
+              "b"
+            ]
+          },
+          {
+            "size": "small",
+            "tags": [
+              "a",
+              "b"
+            ]
+          },
+          {
+            "size": "large",
+            "tags": [
+              "a",
+              "b"
+            ]
+          }
+        ],
+        "under": "not",
+        "levels": 0,
+        "issues": [
+          {
+            "message": "Value at \"1.tags\" does not match any of the allowed shapes.",
+            "path": [
+              1,
+              "tags"
+            ],
+            "code": "oneOf",
+            "params": {
+              "matches": 0
+            },
+            "schema": "rows"
+          }
+        ]
+      },
+      {
+        "schema": "sized",
+        "value": {
+          "size": " small ",
+          "labels": [
+            "a"
+          ]
+        },
+        "under": "not",
+        "levels": 0,
+        "issues": []
+      },
+      {
+        "schema": "sized",
+        "value": {
+          "size": "small",
+          "labels": [
+            "a"
+          ]
+        },
+        "under": "not",
+        "levels": 0,
+        "issues": [
+          {
+            "message": "Value must match exactly one of the allowed shapes (matched 2).",
+            "path": [],
+            "code": "oneOf",
+            "params": {
+              "matches": 2
+            },
+            "schema": "sized"
+          }
+        ]
+      },
+      {
+        "schema": "trims",
+        "value": {
+          "name": " x ",
+          "nick": " x ",
+          "tags": [
+            " x "
+          ],
+          "more": {
+            "a": " x "
+          }
+        },
+        "under": "not",
+        "levels": 0,
+        "issues": [
+          {
+            "message": "Value at \"name\" must be at least 2 characters long (got 1).",
+            "path": [
+              "name"
+            ],
+            "code": "minLength",
+            "params": {
+              "minLength": 2,
+              "length": 1
+            },
+            "schema": "trims"
+          },
+          {
+            "message": "Value at \"nick\" must be at least 2 characters long (got 1).",
+            "path": [
+              "nick"
+            ],
+            "code": "minLength",
+            "params": {
+              "minLength": 2,
+              "length": 1
+            },
+            "schema": "trims"
+          },
+          {
+            "message": "Value at \"tags.0\" must be at least 2 characters long (got 1).",
+            "path": [
+              "tags",
+              0
+            ],
+            "code": "minLength",
+            "params": {
+              "minLength": 2,
+              "length": 1
+            },
+            "schema": "trims"
+          },
+          {
+            "message": "Value at \"more.a\" must be at least 2 characters long (got 1).",
+            "path": [
+              "more",
+              "a"
+            ],
+            "code": "minLength",
+            "params": {
+              "minLength": 2,
+              "length": 1,
+              "key": "a"
+            },
+            "schema": "trims"
+          }
+        ]
+      },
+      {
+        "schema": "trims",
+        "value": {
+          "name": " xy ",
+          "nick": null,
+          "tags": [],
+          "more": {
+            "a": " xy "
+          }
+        },
+        "under": "not",
+        "levels": 0,
+        "issues": []
+      },
+      {
+        "schema": "paid",
+        "value": {
+          "way": "card",
+          "ways": [
+            "card"
+          ]
+        },
+        "under": "not",
+        "levels": 0,
+        "issues": [
+          {
+            "message": "Value at \"way\" must be an object (got string).",
+            "path": [
+              "way"
+            ],
+            "code": "type",
+            "params": {
+              "type": "object",
+              "received": "string"
+            },
+            "schema": "paid"
+          },
+          {
+            "message": "Value at \"ways.0\" must be an object (got string).",
+            "path": [
+              "ways",
+              0
+            ],
+            "code": "type",
+            "params": {
+              "type": "object",
+              "received": "string"
+            },
+            "schema": "paid"
+          }
+        ]
+      },
+      {
+        "schema": "paid",
+        "value": {
+          "way": 1,
+          "ways": [
+            1
+          ]
+        },
+        "under": "not",
+        "levels": 0,
+        "issues": [
+          {
+            "message": "Value at \"way\" must be an object (got number).",
+            "path": [
+              "way"
+            ],
+            "code": "type",
+            "params": {
+              "type": "object",
+              "received": "number"
+            },
+            "schema": "paid"
+          },
+          {
+            "message": "Value at \"ways.0\" must be an object (got number).",
+            "path": [
+              "ways",
+              0
+            ],
+            "code": "type",
+            "params": {
+              "type": "object",
+              "received": "number"
+            },
+            "schema": "paid"
+          }
+        ]
+      },
+      {
+        "schema": "paid",
+        "value": {
+          "way": null,
+          "ways": [
+            null
+          ]
+        },
+        "under": "not",
+        "levels": 0,
+        "issues": [
+          {
+            "message": "Value at \"way\" must be an object (got null).",
+            "path": [
+              "way"
+            ],
+            "code": "type",
+            "params": {
+              "type": "object",
+              "received": "null"
+            },
+            "schema": "paid"
+          },
+          {
+            "message": "Value at \"ways.0\" must be an object (got null).",
+            "path": [
+              "ways",
+              0
+            ],
+            "code": "type",
+            "params": {
+              "type": "object",
+              "received": "null"
+            },
+            "schema": "paid"
+          }
+        ]
+      },
+      {
+        "schema": "paid",
+        "value": {
+          "way": true,
+          "ways": [
+            true
+          ]
+        },
+        "under": "not",
+        "levels": 0,
+        "issues": [
+          {
+            "message": "Value at \"way\" must be an object (got boolean).",
+            "path": [
+              "way"
+            ],
+            "code": "type",
+            "params": {
+              "type": "object",
+              "received": "boolean"
+            },
+            "schema": "paid"
+          },
+          {
+            "message": "Value at \"ways.0\" must be an object (got boolean).",
+            "path": [
+              "ways",
+              0
+            ],
+            "code": "type",
+            "params": {
+              "type": "object",
+              "received": "boolean"
+            },
+            "schema": "paid"
+          }
+        ]
+      },
+      {
+        "schema": "paid",
+        "value": {
+          "way": [
+            "card"
+          ],
+          "ways": [
+            [
+              "card"
+            ]
+          ]
+        },
+        "under": "not",
+        "levels": 0,
+        "issues": [
+          {
+            "message": "Value at \"way\" must be an object (got array).",
+            "path": [
+              "way"
+            ],
+            "code": "type",
+            "params": {
+              "type": "object",
+              "received": "array"
+            },
+            "schema": "paid"
+          },
+          {
+            "message": "Value at \"ways.0\" must be an object (got array).",
+            "path": [
+              "ways",
+              0
+            ],
+            "code": "type",
+            "params": {
+              "type": "object",
+              "received": "array"
+            },
+            "schema": "paid"
+          }
+        ]
+      },
+      {
+        "schema": "paid",
+        "value": {
+          "way": {},
+          "ways": [
+            {}
+          ]
+        },
+        "under": "not",
+        "levels": 0,
+        "issues": [
+          {
+            "message": "Value at \"ways.0.by\" is required.",
+            "path": [
+              "ways",
+              0,
+              "by"
+            ],
+            "code": "required",
+            "params": {
+              "key": "by"
+            },
+            "schema": "paid"
+          }
+        ]
+      },
+      {
+        "schema": "paid",
+        "value": {
+          "way": {
+            "by": "bank",
+            "iban": " x "
+          },
+          "ways": [
+            {
+              "by": "bank",
+              "iban": " x "
+            }
+          ]
+        },
+        "under": "not",
+        "levels": 0,
+        "issues": []
+      },
+      {
+        "schema": "paid",
+        "value": {
+          "way": {
+            "by": [
+              "bank"
+            ]
+          },
+          "ways": [
+            {
+              "by": [
+                "bank"
+              ]
+            }
+          ]
+        },
+        "under": "not",
+        "levels": 0,
+        "issues": [
+          {
+            "message": "Value at \"way.by\" must be one of card, bank.",
+            "path": [
+              "way",
+              "by"
+            ],
+            "code": "enum",
+            "params": {
+              "options": [
+                "card",
+                "bank"
+              ]
+            },
+            "schema": "paid"
+          },
+          {
+            "message": "Value at \"ways.0.by\" must be one of card, bank.",
+            "path": [
+              "ways",
+              0,
+              "by"
+            ],
+            "code": "enum",
+            "params": {
+              "options": [
+                "card",
+                "bank"
+              ]
+            },
+            "schema": "paid"
+          }
+        ]
+      },
+      {
+        "schema": "way",
+        "value": "card",
+        "under": "not",
+        "levels": 0,
+        "issues": [
+          {
+            "message": "Value must be an object (got string).",
+            "path": [],
+            "code": "type",
+            "params": {
+              "type": "object",
+              "received": "string"
+            },
+            "schema": "way"
+          }
+        ]
+      }
+    ],
+    "names": [
+      {
+        "schema": "nest",
+        "repeat": "a.",
+        "times": 100,
+        "last": "b",
+        "under": "a",
+        "depth": 100
+      },
+      {
+        "schema": "nest",
+        "repeat": "a.",
+        "times": 255,
+        "last": "b",
+        "under": "a",
+        "depth": 255
+      },
+      {
+        "schema": "nest",
+        "repeat": "a.",
+        "times": 256,
+        "last": "b",
+        "under": "a",
+        "depth": 0
+      },
+      {
+        "schema": "nest",
+        "repeat": "a.",
+        "times": 20000,
+        "last": "b",
+        "under": "a",
+        "depth": 0
+      }
+    ],
+    "fields": [
+      {
+        "schema": "nest",
+        "input": {
+          "b": "x"
+        },
+        "repeat": "a.",
+        "times": 3,
+        "last": "b",
+        "value": 1,
+        "issues": [
+          {
+            "message": "Value must be a string (got number).",
+            "path": [],
+            "code": "type",
+            "params": {
+              "type": "string",
+              "received": "number"
+            },
+            "schema": "nest"
+          }
+        ]
+      },
+      {
+        "schema": "nest",
+        "input": {
+          "b": "x"
+        },
+        "repeat": "a.",
+        "times": 300,
+        "last": "b",
+        "value": 1,
+        "issues": [
+          {
+            "message": "Value must be a string (got number).",
+            "path": [],
+            "code": "type",
+            "params": {
+              "type": "string",
+              "received": "number"
+            },
+            "schema": "nest"
+          }
+        ],
+        "dependents": []
+      },
+      {
+        "schema": "nest",
+        "input": {
+          "b": "x"
+        },
+        "repeat": "a.",
+        "times": 20000,
+        "last": "b",
+        "value": 1,
+        "issues": [
+          {
+            "message": "Value must be a string (got number).",
+            "path": [],
+            "code": "type",
+            "params": {
+              "type": "string",
+              "received": "number"
+            },
+            "schema": "nest"
+          }
+        ],
+        "dependents": []
+      }
     ]
   }
 }

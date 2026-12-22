@@ -513,22 +513,31 @@ func followsContext(object any, resolve resolver) bool {
 	})
 }
 
-// place copies values with a value at a path, so the fields around it read as they will. [] and *
-// name no one place. A value that is absent leaves its key out. An index more than maxPlacedGap past the
-// end of its list is not placed, since a caller's number would otherwise make a list that long, and
-// false says so, for the value to be judged on its own.
+// place gives values with a value at a path, so the fields around it read as they will: the values
+// themselves where they hold it already, as they do for every field of a form but the one that
+// changes, or a copy. [] and * name no one place. A value that is absent leaves its key out. A path of
+// more than maxPathSteps, or an index more than maxPlacedGap past the end of its list, is not placed,
+// since a caller's path or number would otherwise make values that deep or a list that long, and false
+// says so, for the value to be judged on its own.
 func place(values any, steps []step, value any) (any, bool) {
+	if len(steps) > maxPathSteps {
+		return values, false
+	}
 	if len(steps) == 0 {
 		return value, true
 	}
 	s := steps[0]
 	switch s.kind {
 	case stepKey:
-		copied := merged(values)
-		inside, placed := place(fieldOf(values, s.key), steps[1:], value)
+		held := fieldOf(values, s.key)
+		inside, placed := place(held, steps[1:], value)
 		if !placed {
 			return values, false
 		}
+		if _, isObject := values.(map[string]any); isObject && identical(inside, held) {
+			return values, true
+		}
+		copied := merged(values)
 		if inside == absent {
 			delete(copied, s.key)
 		} else {
@@ -536,13 +545,9 @@ func place(values any, steps []step, value any) (any, bool) {
 		}
 		return copied, true
 	case stepIndex:
-		list, _ := asList(values)
+		list, isList := asList(values)
 		if s.index > len(list)+maxPlacedGap {
 			return values, false
-		}
-		copied := append([]any{}, list...)
-		for len(copied) <= s.index {
-			copied = append(copied, nil)
 		}
 		var at any = absent
 		if s.index < len(list) {
@@ -554,6 +559,13 @@ func place(values any, steps []step, value any) (any, bool) {
 		}
 		if inside == absent {
 			inside = nil
+		}
+		if isList && s.index < len(list) && identical(inside, list[s.index]) {
+			return values, true
+		}
+		copied := append([]any{}, list...)
+		for len(copied) <= s.index {
+			copied = append(copied, nil)
 		}
 		copied[s.index] = inside
 		return copied, true
@@ -836,6 +848,23 @@ func changedFields(operation node, w written, listedBy func(at string, keyword s
 	return nil
 }
 
+// orderedSet is strings in the order first added, each once, without searching the list for one.
+type orderedSet struct {
+	list []string
+	has  map[string]bool
+}
+
+func (o *orderedSet) add(item string) {
+	if o.has[item] {
+		return
+	}
+	if o.has == nil {
+		o.has = map[string]bool{}
+	}
+	o.has[item] = true
+	o.list = append(o.list, item)
+}
+
 // dependentsOf gives which fields, relative to a node, to validate again when another changes: for
 // each field the conditions of a mutation or an issue entry read, at any depth and through
 // references, the fields that mutation changes and the field that entry reports at, whether its
@@ -843,7 +872,7 @@ func changedFields(operation node, w written, listedBy func(at string, keyword s
 // message words what they read. An entry also waits while a field it reads is malformed, so what can
 // change that field's rules changes the entry's answer, and any rule reads an excluded field as absent.
 func dependentsOf(object any, resolve resolver) map[string][]string {
-	index := map[string][]string{}
+	index := map[string]*orderedSet{}
 	type issueRead struct {
 		reads  []string
 		target string
@@ -854,14 +883,17 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 	var hides []hide
 	// The places whose required a mutation writes, and those it writes whole, which can change what
 	// an object always requires.
-	rewritten := []string{}
+	rewritten := map[string]bool{}
 	add := func(read string, target string) {
 		if target == "" || target == read {
 			return
 		}
-		if !contains(index[read], target) {
-			index[read] = append(index[read], target)
+		targets := index[read]
+		if targets == nil {
+			targets = &orderedSet{}
+			index[read] = targets
 		}
+		targets.add(target)
 	}
 	var visit func(current any, at string, seen []string, owner *string)
 	visit = func(current any, at string, seen []string, owner *string) {
@@ -890,7 +922,7 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 			// A field written whole is excluded, or not, as what is written says.
 			excludes := len(each.written.rest) == 0 || has(each.written.part, "excluded")
 			if len(each.written.rest) == 0 || each.written.rest[0] == "required" {
-				rewritten = append(rewritten, placed(at, each.written.at))
+				rewritten[placed(at, each.written.at)] = true
 			}
 			inputsOf(each.mutation["conditions"], func(path string) {
 				for _, field := range fields {
@@ -967,8 +999,8 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 		_, hasOneOf := asList(target["oneOf"])
 		return target != nil && (target["type"] == "object" || asMap(target["properties"]) != nil || hasOneOf)
 	}
-	var ownFields func(current any, seen []string, found *[]string)
-	ownFields = func(current any, seen []string, found *[]string) {
+	var ownFields func(current any, seen []string, found *orderedSet)
+	ownFields = func(current any, seen []string, found *orderedSet) {
 		held := asMap(current)
 		if held == nil {
 			return
@@ -980,17 +1012,15 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 			return
 		}
 		for _, name := range sortedKeys(asMap(held["properties"])) {
-			if !contains(*found, name) {
-				*found = append(*found, name)
-			}
+			found.add(name)
 		}
 		branches, _ := asList(held["oneOf"])
 		for _, branch := range branches {
 			ownFields(branch, seen, found)
 		}
 	}
-	var inside func(current any, at string, seen []string, found *[]string)
-	inside = func(current any, at string, seen []string, found *[]string) {
+	var inside func(current any, at string, seen []string, found *orderedSet)
+	inside = func(current any, at string, seen []string, found *orderedSet) {
 		held := asMap(current)
 		if held == nil {
 			return
@@ -1003,8 +1033,8 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 		}
 		childrenOf(held, func(child any, name string, many string) bool {
 			path := childPath(at, name, many)
-			if (name != "" || many != "") && !contains(*found, path) {
-				*found = append(*found, path)
+			if name != "" || many != "" {
+				found.add(path)
 			}
 			inside(child, path, seen, found)
 			return true
@@ -1027,19 +1057,19 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 			// An object the parent always requires is there whatever its fields hold, so they decide
 			// nothing about it, unless a mutation can change what the parent requires.
 			always := false
-			if required, _ := asList(held["required"]); name != "" && !contains(rewritten, at) {
+			if required, _ := asList(held["required"]); name != "" && !rewritten[at] {
 				for _, each := range required {
 					always = always || each == name
 				}
 				always = always && !takesNull(child, resolve, map[uintptr]bool{})
 			}
 			if name != "" && !always && holdsObjectField(child) {
-				own := []string{}
-				ownFields(child, seen, &own)
-				found := []string{}
-				inside(child, path, seen, &found)
-				for _, read := range found {
-					for _, field := range own {
+				own := &orderedSet{}
+				ownFields(child, seen, own)
+				found := &orderedSet{}
+				inside(child, path, seen, found)
+				for _, read := range found.list {
+					for _, field := range own.list {
 						add(read, joinKey(path, field))
 					}
 				}
@@ -1050,17 +1080,21 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 	}
 	optionals(object, "", nil)
 	// Entries judge no shape themselves, so one pass over what the rest can change is enough.
-	shaped := make(map[string][]string, len(index))
+	shaped := make(map[string]map[string]bool, len(index))
 	for changed, fields := range index {
-		shaped[changed] = append([]string{}, fields...)
+		held := make(map[string]bool, len(fields.list))
+		for _, field := range fields.list {
+			held[field] = true
+		}
+		shaped[changed] = held
 	}
 	for _, entry := range entries {
 		for _, read := range entry.reads {
 			add(read, entry.target)
 		}
 		for changed, fields := range shaped {
-			for _, field := range fields {
-				if contains(entry.reads, field) {
+			for _, read := range entry.reads {
+				if fields[read] {
 					add(changed, entry.target)
 					break
 				}
@@ -1072,7 +1106,7 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 	size := func() int {
 		total := 0
 		for _, fields := range index {
-			total += len(fields)
+			total += len(fields.list)
 		}
 		return total
 	}
@@ -1086,14 +1120,18 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 			sort.Strings(reads)
 			for _, read := range reads {
 				if read == each.field || strings.HasPrefix(read, each.field+".") || strings.HasPrefix(read, each.field+"[]") {
-					for _, target := range append([]string{}, index[read]...) {
+					for _, target := range append([]string{}, index[read].list...) {
 						add(each.by, target)
 					}
 				}
 			}
 		}
 	}
-	return index
+	listed := make(map[string][]string, len(index))
+	for read, targets := range index {
+		listed[read] = targets.list
+	}
+	return listed
 }
 
 // canonicalRead gives a path as readsOf writes it, with [] for every index, and the indexes it held in order.

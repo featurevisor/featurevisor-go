@@ -153,9 +153,6 @@ func readText(raw string, kind string) any {
 	return raw
 }
 
-// maxFormSteps is the most steps a form name can have.
-const maxFormSteps = 256
-
 // maxFormName is the longest form name, or field path, kept for the next request.
 const maxFormName = 256
 
@@ -691,7 +688,7 @@ func readFormData(object any, entries []formEntry, resolve resolver, last formWa
 
 	for _, each := range entries {
 		steps := formSteps(each.name)
-		skip := len(steps) == 0 || len(steps) > maxFormSteps
+		skip := len(steps) == 0 || len(steps) > maxPathSteps
 		for _, s := range steps {
 			skip = skip || (s.kind == stepKey && isUnsafeKey(s.key))
 		}

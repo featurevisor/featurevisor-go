@@ -7,8 +7,10 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"sort"
+	"strconv"
 
 	"github.com/featurevisor/featurevisor-go/schemas/v4"
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
@@ -43,7 +45,12 @@ func validate(f *featurevisor.Featurevisor, schema string, value interface{}, co
 	if len(constraintPaths) > 0 {
 		view := s.Get(schema).WithInput(value)
 		for _, path := range constraintPaths {
-			checked.Constraints = append(checked.Constraints, constraintsAt(view, path))
+			// Nil says the path names no field.
+			var found map[string]interface{}
+			if namesField(view, value, path) {
+				found = constraintsAt(view, path)
+			}
+			checked.Constraints = append(checked.Constraints, found)
 		}
 	}
 	if wantExcluded {
@@ -55,51 +62,94 @@ func validate(f *featurevisor.Featurevisor, schema string, value interface{}, co
 // fieldPath writes a path of keys and row indexes as Field takes it, as an issue's own path is written.
 func fieldPath(path []any) string { return schemas.Issue{Path: path}.Field() }
 
-// excludedFields walks the view of a value, taking the paths of the fields that do not apply. For an
-// object the keys are the handle's fields in order, then the value's own keys not among them, and an
+// excludedFields walks the view of a value, taking the paths of the fields that do not apply. A list
+// the handle renders as a list is walked row by row. Otherwise, for the value itself and every object it
+// holds, the keys are the handle's fields in order, then the value's own keys not among them, and an
 // excluded field is recorded and not entered, while any other is entered when its value holds more.
-// A list the handle renders as a list is walked row by row.
 func excludedFields(handle *schemas.Handle, value interface{}, path []interface{}, found [][]interface{}) [][]interface{} {
-	switch held := value.(type) {
-	case map[string]interface{}:
-		seen := map[string]bool{}
-		visit := func(key string, field *schemas.Handle) {
-			here := append(append([]interface{}{}, path...), key)
-			if field.Excluded() {
-				found = append(found, here)
-				return
-			}
-			if inner := held[key]; isHolder(inner) {
-				found = excludedFields(field, inner, here, found)
+	if list, isList := value.([]interface{}); isList && handle.RenderAs() == schemas.RenderAsList {
+		for index, row := range list {
+			if isHolder(row) {
+				here := append(append([]interface{}{}, path...), index)
+				found = excludedFields(handle.Field(fmt.Sprint(index)), row, here, found)
 			}
 		}
-		for _, field := range handle.Fields() {
-			seen[field.Name()] = true
-			visit(field.Name(), field)
+		return found
+	}
+	held, isObject := value.(map[string]interface{})
+	if !isObject && len(path) > 0 {
+		return found
+	}
+	seen := map[string]bool{}
+	visit := func(key string, field *schemas.Handle) {
+		here := append(append([]interface{}{}, path...), key)
+		if field.Excluded() {
+			found = append(found, here)
+			return
 		}
-		keys := make([]string, 0, len(held))
-		for key := range held {
-			if !seen[key] {
-				keys = append(keys, key)
-			}
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
-			visit(key, handle.Field(fieldPath([]any{key})))
-		}
-	case []interface{}:
-		if handle.RenderAs() != schemas.RenderAsList {
-			return found
-		}
-		for index, row := range held {
-			if row == nil {
-				continue
-			}
-			here := append(append([]interface{}{}, path...), index)
-			found = excludedFields(handle.Field(fmt.Sprint(index)), row, here, found)
+		if inner := held[key]; isHolder(inner) {
+			found = excludedFields(field, inner, here, found)
 		}
 	}
+	for _, field := range handle.Fields() {
+		seen[field.Name()] = true
+		visit(field.Name(), field)
+	}
+	keys := make([]string, 0, len(held))
+	for key := range held {
+		if !seen[key] {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		visit(key, handle.Field(fieldPath([]any{key})))
+	}
 	return found
+}
+
+// namesField reports whether each step of a path leads somewhere, so a misspelt one does not read as a
+// field with no constraints. Text is a key the value holds, a field the object lists, or a key whose
+// values the schema describes. A number is a row the value holds, or any row of a list, since a form can
+// add it.
+func namesField(view *schemas.Handle, value interface{}, path []interface{}) bool {
+	at, held := view, value
+	for _, step := range path {
+		var next interface{}
+		if number, isRow := step.(float64); isRow {
+			list, _ := held.([]interface{})
+			if number < 0 || number != math.Trunc(number) || number >= float64(len(list)) {
+				renderAs := at.RenderAs()
+				if (renderAs != schemas.RenderAsList && renderAs != schemas.RenderAsMultiselect) || number < 0 || number != math.Trunc(number) {
+					return false
+				}
+			} else {
+				next = list[int(number)]
+			}
+			at = at.Field(strconv.FormatFloat(number, 'f', -1, 64))
+		} else {
+			key := fmt.Sprint(step)
+			object, _ := held.(map[string]interface{})
+			inner, holds := object[key]
+			child := at.Field(fieldPath([]any{key}))
+			if !holds && child.RenderAs() == "" && !listsField(at, key) {
+				return false
+			}
+			at, next = child, inner
+		}
+		held = next
+	}
+	return true
+}
+
+// listsField reports whether an object's handle lists a field by this key.
+func listsField(handle *schemas.Handle, key string) bool {
+	for _, field := range handle.Fields() {
+		if field.Name() == key {
+			return true
+		}
+	}
+	return false
 }
 
 // isHolder reports whether a value is an object or a list, which can hold fields of its own.

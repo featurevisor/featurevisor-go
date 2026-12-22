@@ -46,3 +46,47 @@ func sameSet(found [][]interface{}, wanted string) bool {
 	}
 	return reflect.DeepEqual(texts(found), texts(list))
 }
+
+func TestAConstraintPathMustNameAField(t *testing.T) {
+	level := featurevisor.LogLevelFatal
+	datafile := `{"schemaVersion":"4","revision":"1","segments":{},"features":{},"variables":{},"schemas":{"order":{"hash":"o","type":"object","properties":{
+		"name":{"type":"string"},"items":{"type":"array","items":{"type":"object","properties":{"note":{"type":"string"}}}},
+		"labels":{"type":"object","additionalProperties":{"type":"string"}},"extras":{"type":"object","additionalProperties":true},
+		"payment":{"type":"object","oneOf":[{"type":"object","properties":{"method":{"const":"card"},"cardToken":{"type":"string"}}},{"type":"object","properties":{"method":{"const":"bank"},"iban":{"type":"string"}}}]}}}}}`
+	f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{Datafile: datafile, LogLevel: &level})
+	var value interface{}
+	_ = json.Unmarshal([]byte(`{"name":"Ada","extras":{"colour":"red"},"payment":{"method":"card"}}`), &value)
+	for text, named := range map[string]bool{
+		`[]`: true, `["name"]`: true, `["items",7,"note"]`: true, `["labels","any"]`: true, `["extras","colour"]`: true,
+		`["payment","cardToken"]`: true, `["payment","iban"]`: true,
+		`["nmae"]`: false, `["items",7,"nte"]`: false, `["name",0]`: false, `["name","first"]`: false,
+		`["items","note"]`: false, `["extras","size"]`: false, `["payment","nope"]`: false,
+	} {
+		var path []interface{}
+		_ = json.Unmarshal([]byte(text), &path)
+		if found := validate(f, "order", value, [][]interface{}{path}, false).Constraints; (found[0] != nil) != named {
+			t.Errorf("%s names a field: %v", text, found[0] != nil)
+		}
+	}
+}
+
+func TestExcludedFieldsWalkTheRowsOfASchemaThatIsAList(t *testing.T) {
+	level := featurevisor.LogLevelFatal
+	datafile := `{"schemaVersion":"4","revision":"1","segments":{},"features":{},"variables":{},"schemas":{
+		"guests":{"hash":"g","type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"age":{"type":"integer","excluded":true}},
+			"mutations":[{"key":"child","conditions":[{"input":"kind","operator":"equals","value":"child"}],"operations":[{"op":"set","path":["properties","age","excluded"],"value":false}]}]}},
+		"person":{"hash":"p","type":"object","properties":{"age":{"type":"integer","excluded":true}}}}}`
+	f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{Datafile: datafile, LogLevel: &level})
+	for _, each := range []struct{ schema, value, want string }{
+		{"guests", `[{"kind":"child","age":7},{"kind":"adult"}]`, `[[1,"age"]]`},
+		// The value itself is walked by its fields, whether or not it is an object.
+		{"person", `null`, `[["age"]]`},
+	} {
+		var value interface{}
+		_ = json.Unmarshal([]byte(each.value), &value)
+		got, _ := json.Marshal(validate(f, each.schema, value, nil, true).Excluded)
+		if string(got) != each.want {
+			t.Errorf("%s %s: %s", each.schema, each.value, got)
+		}
+	}
+}
