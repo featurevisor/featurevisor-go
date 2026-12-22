@@ -5,8 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
+	"math"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -81,6 +82,8 @@ type described struct {
 	node     any
 	required bool
 	excluded bool
+	// readOnly is whether an object it sits in is read only.
+	readOnly bool
 	// value is the field's value in a view, as the rules read it, or absent.
 	value any
 }
@@ -402,7 +405,7 @@ func (h *Handle) locateField(value any, r *run, resolved compiledNode, found boo
 		if r.reading != nil {
 			read = readAlone(field.node, value, h.steps, r.reading)
 		}
-		return located{validate: field.validate, node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes, listTitle: h.itemListTitle(root, r, nil)}, required: field.required,
+		return located{validate: field.validate, node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes, listTitle: h.itemListTitle(root, r, nil), valueKey: h.valueKey(field.mpath)}, required: field.required,
 			dependentOn: field.dependentOn, around: field.around, excluded: field.excluded, value: read, input: read}, true
 	}
 	inside := h.steps[h.view.from:]
@@ -455,7 +458,7 @@ func (h *Handle) locateField(value any, r *run, resolved compiledNode, found boo
 	// its fields, as validating the whole input does not.
 	required := field.required && !(placedAt && len(inside) > 1 && field.around == nil)
 	listTitle := h.itemListTitle(root, r, &walk{value: values, from: h.view.from, adjust: adjusterIn(r, s)})
-	return located{validate: s.compile(field.node), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes, listTitle: listTitle}, required: required,
+	return located{validate: s.compile(field.node), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes, listTitle: listTitle, valueKey: h.valueKey(field.mpath)}, required: required,
 		dependentOn: field.dependentOn, around: field.around, excluded: field.excluded, value: read, input: input, whole: around}, true
 }
 
@@ -473,6 +476,42 @@ func listTitleOf(s *store, root any, steps []step, w *walk) string {
 		}
 	}
 	return ""
+}
+
+// valueKey is the key of the open object's value a field's handle is for, or empty.
+func (h *Handle) valueKey(mpath []string) string {
+	if len(h.steps) == 0 || len(mpath) == 0 || mpath[len(mpath)-1] != "*" {
+		return ""
+	}
+	if last := h.steps[len(h.steps)-1]; last.kind == stepKey {
+		return last.key
+	}
+	return ""
+}
+
+// readsAsNothing reports whether a saved value is an object that holds no value, as an untouched group
+// does: empty, or with every value blank as reading reads it. An excluded field's value is a value, since
+// it starts with it for when it applies.
+func (h *Handle) readsAsNothing(saved any) bool {
+	object, isObject := saved.(map[string]any)
+	if !isObject {
+		return false
+	}
+	if len(object) == 0 {
+		return true
+	}
+	s := h.store()
+	if !s.readsInput(h.key) {
+		return false
+	}
+	described, _ := h.derive("node", true, func(d described, _ resolver) any { return d.node }).(map[string]any)
+	if described == nil {
+		return false
+	}
+	reading := newReading(func(value any, _ any) any { return value }, s)
+	reading.keepExcluded = true
+	read, isMap := reading.read(described, saved).(map[string]any)
+	return isMap && len(read) == 0
 }
 
 // itemListTitle is listTitleOf for this handle's own path, worked out only for an item.
@@ -649,7 +688,7 @@ func (h *Handle) describe(v *view, reads bool, open bool) (described, bool) {
 				return described{}, false
 			}
 			if !reads && walk == nil {
-				return described{node: field.node, required: field.required, excluded: field.excluded, value: absent}, true
+				return described{node: field.node, required: field.required, excluded: field.excluded, readOnly: field.readOnly, value: absent}, true
 			}
 			adjust := adjustFunc(func(value any, _ any) any { return value })
 			if walk != nil {
@@ -659,7 +698,7 @@ func (h *Handle) describe(v *view, reads bool, open bool) (described, bool) {
 			if reads && given != nil {
 				read = given.scope.Read
 			}
-			return described{node: resolveTree(field.node, absent, adjust, s, read, nil, true, nil, 0), required: field.required, excluded: field.excluded, value: absent}, true
+			return described{node: resolveTree(field.node, absent, adjust, s, read, nil, true, nil, 0), required: field.required, excluded: field.excluded, readOnly: field.readOnly, value: absent}, true
 		}
 		// What its keywords read, and the mutations that read the context alone, follow the context
 		// around it, with no condition that reads the input matched.
@@ -684,7 +723,7 @@ func (h *Handle) describe(v *view, reads bool, open bool) (described, bool) {
 		if reads {
 			read = given.scope.Read
 		}
-		result = described{node: resolveTree(field.node, field.value, adjust, s, read, field.around, open || field.open, nil, 0), required: field.required, excluded: field.excluded, value: field.value}
+		result = described{node: resolveTree(field.node, field.value, adjust, s, read, field.around, open || field.open, nil, 0), required: field.required, excluded: field.excluded, readOnly: field.readOnly, value: field.value}
 		ok = true
 	})
 	return result, ok
@@ -916,6 +955,17 @@ func (h *Handle) runChecks(ctx context.Context, original any, answer any, given 
 		target target
 	}
 	jobs := []job{}
+	// A check runs only for a field the value's rules have now, so none runs in a variant the context
+	// does not offer, as none runs behind a rule issue.
+	s := h.store()
+	walkNow := &walk{value: at.value, from: 0, adjust: adjusterIn(r, s)}
+	applies := func(path []any) bool {
+		if len(path) == 0 {
+			return true
+		}
+		field, ok := locate(s, at.node, stepsOf(path), at.lookup, walkNow)
+		return ok && !field.excluded
+	}
 	for _, c := range checks {
 		// An issue in a field the check reads holds back every target, so it is looked for once.
 		if readsBlocked(c, readIssues) {
@@ -926,10 +976,17 @@ func (h *Handle) runChecks(ctx context.Context, original any, answer any, given 
 			continue
 		}
 		for _, t := range expand(at.value, c.steps, []any{}, nil) {
-			if ruleBlocked(t, ruleIssues) {
+			if ruleBlocked(t, ruleIssues) || !applies(t.path) {
 				continue
 			}
 			jobs = append(jobs, job{check: c, target: t})
+		}
+	}
+	// A validation already cancelled asks nothing that can answer later, such as a service, and gives the
+	// context's error, since without its checks it cannot say the value passes.
+	if len(jobs) > 0 {
+		if err := ctx.Err(); err != nil {
+			return Result{Value: original, Issues: ruleIssues}, err
 		}
 	}
 	// Each check's issues keep their place, whatever order answers arrive in.
@@ -962,7 +1019,7 @@ func (h *Handle) runChecks(ctx context.Context, original any, answer any, given 
 		}(places[key])
 	}
 	group.Wait()
-	if err := ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil && len(jobs) > 0 {
 		return Result{Value: original, Issues: ruleIssues}, err
 	}
 	issues := ruleIssues
@@ -1013,6 +1070,11 @@ func runCheck(ctx context.Context, c check, t target, info CheckInfo, outcome *C
 			return false
 		}
 		if !ok {
+			// An issue's params hold JSON values only, so every SDK and a server's response can carry them.
+			if stray := strayParams(more); stray != "" {
+				*outcome, *failure = CodeRefineError, fmt.Errorf("check %q gave params that hold more than JSON values, at %s", c.key, strayParams(more))
+				return false
+			}
 			*outcome, *params = CodeRefine, more
 			return false
 		}
@@ -1264,18 +1326,19 @@ func (h *Handle) Dependents(path string) []string {
 		return dependentsOf(h.written(), h.store())
 	}).(map[string][]string)
 	read, indexes := canonicalRead(parsePath(path))
-	found := append([]string{}, index[read]...)
-	// What a check in code or an option source reads makes its field one to validate again.
+	found := []string{}
+	for _, dependent := range index[read] {
+		found = append(found, placeIndexes(dependent, read, indexes))
+	}
+	// What a check in code or an option source reads makes its field one to validate again. A check reads
+	// every row its Reads name, so its field stays every row's, and one that reads its own field across
+	// rows, such as a unique email, makes the other rows' fields dependents.
 	for _, each := range h.checkReads() {
-		if each.read == read && each.target != read && !contains(found, each.target) {
+		if each.read == read && (each.target != read || strings.Contains(each.target, "[]")) && !contains(found, each.target) {
 			found = append(found, each.target)
 		}
 	}
-	dependents := []string{}
-	for _, dependent := range found {
-		dependents = append(dependents, placeIndexes(dependent, read, indexes))
-	}
-	return dependents
+	return found
 }
 
 // Progress gives every field required now, relative to this handle, under the mutations that match
@@ -1310,7 +1373,7 @@ func (h *Handle) Progress() Progress {
 			if h.view != nil {
 				value = field.value
 			}
-			result = progressOf(field.node, value, adjust, s)
+			result = progressOf(field.node, value, adjust, s, given.scope.Read)
 		})
 		return result
 	}).(Progress)
@@ -1466,7 +1529,14 @@ func (h *Handle) start(saved any, above []string, written bool, optional bool) a
 			return
 		}
 		held, has := constraints[key]
-		if own := h.child(key).start(value, above, written, !(has && held.Required)); own != absent {
+		optional := !(has && held.Required)
+		child := h.child(key)
+		// An optional object saved with no value once read, as a form keeps an untouched group, starts as
+		// one nothing was saved for, as validating reads it as absent.
+		if optional && child.readsAsNothing(value) {
+			value = absent
+		}
+		if own := child.start(value, above, written, optional); own != absent {
 			values[key] = own
 		}
 	}
@@ -1499,7 +1569,11 @@ func (h *Handle) start(saved any, above []string, written bool, optional bool) a
 // Annotations gives its annotations, over those of a schema its field references.
 func (h *Handle) Annotations() map[string]any {
 	annotations, _ := h.derive("annotations", true, func(d described, resolve resolver) any {
-		return merged(annotationsOf(d.node, resolve, nil))
+		own := merged(annotationsOf(d.node, resolve, nil))
+		if d.readOnly && own["readOnly"] != true {
+			own["readOnly"] = true
+		}
+		return own
 	}).(map[string]any)
 	if annotations == nil {
 		return map[string]any{}
@@ -1582,57 +1656,51 @@ func (h *Handle) RenderAs() RenderAs {
 // order across names, so they are read in name order, the values of a name in the order posted.
 func (h *Handle) FromFormData(data any, options ...ValidateOptions) any {
 	entries := entriesOf(data)
-	given := contextOf(options)
-	reader := h
-	if len(given) > 0 {
-		reader = h.inContext(given)
+	// It starts from no input at its own place, whatever a view holds there, so a body reads the same
+	// however it is reached. Around a field of a view, the view's input stays.
+	reading, places := h.WithInput(absent, options...).readForm(entries, nil)
+	// Mutations can bring fields a form posts, such as a variant for business accounts, and the variant
+	// a value chooses says how a field several share reads, so it is read again under a view of what it
+	// read, until a reading comes back. Readings that go round stop at the first one seen again.
+	if !h.store().readsFormAgain(h.key) {
+		return reading
 	}
-	value := reader.readForm(entries)
-	// Mutations can bring fields a form posts, such as a variant for business accounts, so it is read
-	// again under a view of what it read, until two readings agree.
-	if !h.store().holdsMutations(h.key) {
-		return value
-	}
+	seen := []string{textOf(reading)}
 	for round := 1; round < maxStartingRounds; round++ {
-		next := h.WithInput(value, options...).readForm(entries)
-		if same(next, value) {
+		reading, places = h.WithInput(reading, options...).readForm(entries, places)
+		text := textOf(reading)
+		if contains(seen, text) {
 			break
 		}
-		value = next
+		seen = append(seen, text)
 	}
-	return value
+	return reading
 }
 
-// readForm gives what a form posted, read by this handle's node, with every variant's fields.
-func (h *Handle) readForm(entries []formEntry) any {
-	// The data says which variant it is, whatever a view's values do.
-	form := h.derive("form", false, func(described, resolver) any {
-		found, ok := h.describe(h.view, h.store().readsValues(h.key), true)
+// readForm gives what a form posted, read in this handle's view, whose input is the last reading: each
+// name is found as validating walks to it, under the mutations that match the last reading and the
+// context, in the variant it chooses. rows says where the last reading's rows sit.
+func (h *Handle) readForm(entries []formEntry, rows *rowPlaces) (any, *rowPlaces) {
+	s := h.store()
+	root, _, found := s.resolve(h.key)
+	if !found {
+		return map[string]any{}, nil
+	}
+	var value any = map[string]any{}
+	var places *rowPlaces
+	s.read(h.key, h.view.context, func(given access) {
+		adjust := adjustOnce(s.adjuster(given.matcher()), h.sharedOf(h.view).adjusted)
+		field, ok := locate(s, root, h.steps, lookup{}, &walk{value: h.valuesOf(h.view, root, adjust), from: h.view.from, adjust: adjust})
 		if !ok {
-			return nil
+			return
 		}
-		return found.node
+		var read reader
+		if s.readsValues(h.key) {
+			read = given.scope.Read
+		}
+		value, places = readFormData(field.node, entries, s, formWalk{value: field.value, adjust: adjust, rows: rows, read: read})
 	})
-	return readFormData(form, entries, h.store())
-}
-
-// inContext gives the same handle under a context: a view of its own values, or of nothing outside one.
-func (h *Handle) inContext(context featurevisor.Context) *Handle {
-	merged := featurevisor.Context{}
-	var values any = absent
-	from := len(h.steps)
-	if h.view != nil {
-		for key, item := range h.view.context {
-			merged[key] = item
-		}
-		values, from = h.view.values, h.view.from
-	}
-	for key, item := range context {
-		merged[key] = item
-	}
-	field := newHandle(h.schemas, h.key, h.options, h.steps, &view{values: values, context: merged, from: from})
-	field.formMessages = h.formMessages
-	return field
+	return value, places
 }
 
 // source gives the option source for this handle's field, the first whose path names it, or names the items of the list it is.
@@ -1753,15 +1821,16 @@ func (h *Handle) sourceInfo(given featurevisor.Context) CheckInfo {
 	return info
 }
 
-// Subscribe calls back when the datafile changes this handle's schema, until unsubscribed.
+// Subscribe calls back when Version changes, until unsubscribed: with a datafile that changes the schema, and
+// with a change of the context or the sticky values its rules read.
 func (h *Handle) Subscribe(listener func()) featurevisor.Unsubscribe {
-	s := h.store()
 	var mu sync.Mutex
-	version := s.version(h.key)
+	// A version, which follows the context and the sticky values its rules read, and the datafile.
+	version := h.Version()
 	return h.schemas.listen(func() {
-		next := s.version(h.key)
+		next := h.Version()
 		mu.Lock()
-		changed := !reflect.DeepEqual(next, version)
+		changed := next != version
 		version = next
 		mu.Unlock()
 		if changed {
@@ -1793,4 +1862,56 @@ func ParseAs[T any](handle *Handle, value any, options ...ValidateOptions) (T, e
 		return none, &DecodeError{Schema: handle.key, Err: err}
 	}
 	return typed, nil
+}
+
+// strayParams gives the first param of a check's params that holds more than JSON values, or empty.
+func strayParams(params map[string]any) string {
+	for _, key := range sortedKeys(params) {
+		if notJSON(params[key], key, 0) != "" {
+			return key
+		}
+	}
+	return ""
+}
+
+// notJSON gives where a check's params hold more than JSON values, such as a function, a time or NaN,
+// as the name of the param, or empty where they hold JSON values only: text, finite numbers, booleans,
+// null, and lists and objects of them.
+func notJSON(value any, at string, depth int) string {
+	if depth > 64 {
+		return at + "!"
+	}
+	switch v := value.(type) {
+	case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return ""
+	case float32:
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return at + "!"
+		}
+		return ""
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return at + "!"
+		}
+		return ""
+	case []any:
+		for _, item := range v {
+			if found := notJSON(item, at, depth+1); found != "" {
+				return found
+			}
+		}
+		return ""
+	case map[string]any:
+		for _, key := range sortedKeys(v) {
+			name := at
+			if name == "" {
+				name = key
+			}
+			if found := notJSON(v[key], name, depth+1); found != "" {
+				return found
+			}
+		}
+		return ""
+	}
+	return at + "!"
 }

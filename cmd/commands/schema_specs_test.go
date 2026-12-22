@@ -171,3 +171,34 @@ func TestASpecLintRefusesFailsEveryCaseWithItsRefusalsAndRunsNothing(t *testing.
 		t.Fatalf("%+v", spec)
 	}
 }
+
+func TestACaseOfARefusedSpecCarriesItsOwnRefusalsAndFallsBackToTheSpecs(t *testing.T) {
+	refusal := func(path []interface{}, message string) interface{} {
+		return map[string]interface{}{"path": path, "message": message}
+	}
+	refused := map[string]interface{}{
+		"segment": "paid",
+		"assertions": []interface{}{
+			map[string]interface{}{"_case": map[string]interface{}{"id": "one", "refusal": []interface{}{refusal([]interface{}{"assertions", 0.0, "description"}, "Unknown matrix value")}}},
+			map[string]interface{}{"_case": map[string]interface{}{"id": "two", "refusal": []interface{}{refusal([]interface{}{"assertions", 1.0}, "Not run, since lint refuses this spec at assertions.0.description")}}},
+			map[string]interface{}{"_case": map[string]interface{}{"id": "three"}},
+		},
+		"_test": map[string]interface{}{"source": "s.yml", "refusal": []interface{}{refusal([]interface{}{"assertions", 0.0, "description"}, "Unknown matrix value")}},
+	}
+	spec, _ := executeReportSpec(refused, map[string]interface{}{}, map[string]interface{}{}, CLIOptions{}, "")
+	got := []string{}
+	for _, testCase := range spec.Cases {
+		if len(testCase.Errors) != 1 {
+			t.Fatalf("%+v", testCase.Errors)
+		}
+		got = append(got, testCase.Errors[0].Message)
+	}
+	want := []string{
+		"s.yml, assertions.0.description: Unknown matrix value",
+		"s.yml, assertions.1: Not run, since lint refuses this spec at assertions.0.description",
+		"s.yml, assertions.0.description: Unknown matrix value",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("%q", got)
+	}
+}

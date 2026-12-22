@@ -232,12 +232,20 @@ func reportOwn(r *run, at position, code Code, params map[string]any, ownMessage
 	if title == "" {
 		title = at.listTitle
 	}
-	if title != "" {
-		withTitle := make(map[string]any, len(params)+1)
+	// An open object's value's key, so a message can name which, never over a key of the issue's own.
+	_, hasKey := params["key"]
+	addKey := at.valueKey != "" && !hasKey
+	if title != "" || addKey {
+		withTitle := make(map[string]any, len(params)+2)
 		for key, value := range params {
 			withTitle[key] = value
 		}
-		withTitle["title"] = title
+		if title != "" {
+			withTitle["title"] = title
+		}
+		if addKey {
+			withTitle["key"] = at.valueKey
+		}
 		params = withTitle
 	}
 	message := chooseMessage(code, params, at, r.sources, ownMessage)
@@ -972,7 +980,7 @@ func compileObject(object node, resolve resolver) validator {
 			} else if openKeys {
 				continue
 			} else if compiledAdditional != nil {
-				compiledAdditional(item, r, position{path: pushPath(at.path, key), lookup: lookup{mpath: pushStrings(at.mpath, "*"), scopes: at.scopes}})
+				compiledAdditional(item, r, position{path: pushPath(at.path, key), lookup: lookup{mpath: pushStrings(at.mpath, "*"), scopes: at.scopes, valueKey: key}})
 			} else if properties != nil || hasAdditional {
 				// Anything but true or a schema, false included, takes no key beyond properties.
 				// An extra key has no field of its own, so the object that rejects it words its issue, without a title.
@@ -1317,8 +1325,10 @@ func ruleOf(rules any, path []any, issue Issue, resolve resolver) ([]any, bool) 
 			object = node{}
 		}
 		// Which variant it is, is always asked for, and a variant can ask for its own fields.
+		// Which variant it is, is always asked for while there are variants, so only a change to which
+		// branches there are is about it, never one inside a branch.
 		if found := variantsOf(object, resolve); found != nil && found.key == key {
-			at = append(at, "oneOf")
+			return append(at, "oneOf", anyBranch), false
 		} else if !asks(object) && branchWith(object, asks) != nil {
 			at = append(append(at, "oneOf", anyBranch), list...)
 		} else {
@@ -1341,6 +1351,10 @@ func ruleOf(rules any, path []any, issue Issue, resolve resolver) ([]any, bool) 
 // an issue is about: one that adds a key to the list, or takes one out, is about that key alone,
 // while one that sets the list is about all of it.
 func asksFor(operation node, rule []any, issue Issue) bool {
+	// A change to which branches there are is about the field that tells them apart, whatever it does.
+	if len(rule) > 0 && rule[len(rule)-1] == anyBranch {
+		return true
+	}
 	if issue.Code != CodeRequired {
 		return true
 	}
@@ -1956,7 +1970,7 @@ func unknownShape(object node) (string, bool) {
 // Keys under annotations and messages are not keywords, so a newer annotation never fails a schema.
 func unsupportedKeyword(object node) (failure, bool) {
 	for _, key := range sortedKeys(object) {
-		if !contains(knownKeys, key) {
+		if !contains(knownKeys, key) && key != unchosenKey {
 			return failure{code: "schema_keyword_unsupported", keyword: key}, true
 		}
 	}
@@ -1974,6 +1988,10 @@ func unsupportedKeyword(object node) (failure, bool) {
 
 // compileNode compiles a schema node into a validator, with its messages and title in scope.
 func compileNode(value any, resolve resolver) validator {
+	// Any value of an open object that allows any is valid, whatever its type.
+	if held := asMap(value); held != nil && len(held) == 0 && identity(held) == identity(anyValue) {
+		return noValidator
+	}
 	validate := compileKnownNode(value, resolve)
 	object := asMap(value)
 	mutations, _ := asList(object["mutations"])

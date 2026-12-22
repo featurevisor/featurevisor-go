@@ -637,10 +637,10 @@ func (s *store) readsInput(key string) bool {
 	return s.factsOf(key).input.get(func() bool { return readsInput(s.entry(key), s) })
 }
 
-// holdsMutations reports whether a schema has mutations at any depth, so its form data is read again under what it read.
-func (s *store) holdsMutations(key string) bool {
+// readsFormAgain reports whether a schema has mutations or variants at any depth, so how its form data reads depends on what was read.
+func (s *store) readsFormAgain(key string) bool {
 	return s.factsOf(key).mutations.get(func() bool {
-		return someNode(s.entry(key), s, func(each node) bool { return hasMutations(each) })
+		return someNode(s.entry(key), s, func(each node) bool { return hasMutations(each) || variantsOf(each, s) != nil })
 	})
 }
 
@@ -766,6 +766,8 @@ type location struct {
 	around any
 	// excluded is whether the field, or one it sits in, is excluded.
 	excluded bool
+	// readOnly is whether an object the field sits in is read only, which makes the field read only too.
+	readOnly bool
 	// open is whether the path names no one value, outside a view or past [] or *, so any variant can be there.
 	open bool
 }
@@ -787,6 +789,22 @@ func hasField(object node, key string) bool {
 	return found
 }
 
+// anyValue is the node of an open object's values where it allows any value, additionalProperties true, which no rule judges.
+var anyValue = node{}
+
+// valuesNode gives the node of an open object's values: its additionalProperties schema, or any value
+// where it is true, though not in variants no value has chosen, whose true only says nobody can tell
+// an extra key yet.
+func valuesNode(object node) node {
+	if additional := asMap(object["additionalProperties"]); additional != nil {
+		return additional
+	}
+	if object["additionalProperties"] == true && !isUnchosen(object) {
+		return anyValue
+	}
+	return nil
+}
+
 // locate follows a path from a node, through references, properties, array items and the values an
 // open object allows. It stops at oneOf, and gives false for a path the schema does not describe. In a
 // view, each node on the way, and each schema it references, has its matching mutations applied for
@@ -801,6 +819,7 @@ func locate(resolve resolver, root any, steps []step, start lookup, w *walk) (lo
 	dependentOn := ""
 	var around any
 	excluded := false
+	readOnly := false
 	open := w == nil || w.open
 	mpath := append([]string{}, start.mpath...)
 	scopes := append([]scope{}, start.scopes...)
@@ -819,6 +838,8 @@ func locate(resolve resolver, root any, steps []step, start lookup, w *walk) (lo
 		if adjust != nil {
 			resolved = adjust(current, value)
 		}
+		// An object that is read only makes every field inside it read only, as excluded reaches them.
+		readOnly = readOnly || child(annotationsOf(current, resolve, nil), "readOnly") == true || child(child(resolved, "annotations"), "readOnly") == true
 		var object node
 		for turns := 0; ; turns++ {
 			object = asMap(resolved)
@@ -903,8 +924,8 @@ func locate(resolve resolver, root any, steps []step, start lookup, w *walk) (lo
 				// it can say the field does not apply, and it is judged rather than let through.
 				excluded = excluded || (isExcluded(property) && (w == nil || index >= w.from))
 				mpath = append(mpath, s.key)
-			} else if additional := asMap(object["additionalProperties"]); additional != nil {
-				current = additional
+			} else if values := valuesNode(object); values != nil {
+				current = values
 				mpath = append(mpath, "*")
 			} else {
 				return location{}, false
@@ -914,11 +935,11 @@ func locate(resolve resolver, root any, steps []step, start lookup, w *walk) (lo
 				value = valueAt1(value, s.key)
 			}
 		case stepValues:
-			additional := asMap(object["additionalProperties"])
-			if additional == nil {
+			values := valuesNode(object)
+			if values == nil {
 				return location{}, false
 			}
-			current = additional
+			current = values
 			mpath = append(mpath, "*")
 			// * names no one value.
 			open = true
@@ -948,7 +969,7 @@ func locate(resolve resolver, root any, steps []step, start lookup, w *walk) (lo
 			}
 		}
 	}
-	return location{node: current, mpath: mpath, scopes: scopes, value: value, required: required, dependentOn: dependentOn, around: around, excluded: excluded, open: open}, true
+	return location{node: current, mpath: mpath, scopes: scopes, value: value, required: required, dependentOn: dependentOn, around: around, excluded: excluded, readOnly: readOnly, open: open}, true
 }
 
 // valueAt1 gives a map's value for a key, or absent where it has none, which differs from null.

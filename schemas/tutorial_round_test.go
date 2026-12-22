@@ -2,7 +2,9 @@ package schemas
 
 import (
 	"context"
+	"math"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -108,5 +110,110 @@ func TestAVersionHoldsNoContextInClear(t *testing.T) {
 	f.SetContext(featurevisor.Context{"minimumAge": 21})
 	if s.Get("order").Version() == version {
 		t.Fatal("the context its keywords read changed")
+	}
+}
+
+const offeredVariantSchemas = `{
+  "order": {"hash": "v1", "type": "object", "properties": {"payment": {"type": "object", "oneOf": [
+      {"type": "object", "properties": {"method": {"const": "card"}, "token": {"type": "string"}}, "required": ["method"]},
+      {"type": "object", "properties": {"method": {"const": "paypal"}}, "required": ["method"]}
+    ]}},
+    "mutations": [{"key": "invoice", "conditions": [{"attribute": "accountType", "operator": "equals", "value": "business"}],
+      "operations": [{"op": "append", "path": ["properties", "payment", "oneOf"], "value": {"type": "object",
+        "properties": {"method": {"const": "invoice"}, "vatNumber": {"type": "string"}}, "required": ["method", "vatNumber"]}}]}]}
+}`
+
+func TestChecksDoNotRunInAVariantTheContextDoesNotOffer(t *testing.T) {
+	s := New(testInstanceOf(t, nil, offeredVariantSchemas))
+	var calls atomic.Int32
+	handle := s.Get("order", HandleOptions{Refine: []Refinement{{
+		Key: "vatValid", Path: "payment.vatNumber",
+		Check: func(context.Context, any, CheckInfo) (bool, error) { calls.Add(1); return false, nil },
+	}}})
+	invoice := map[string]any{"payment": map[string]any{"method": "invoice", "vatNumber": "NL1"}}
+	handle.Validate(invoice)
+	if calls.Load() != 0 {
+		t.Fatalf("a check ran in a variant nobody offers")
+	}
+	issues := handle.Validate(invoice, ValidateOptions{Context: featurevisor.Context{"accountType": "business"}}).Issues
+	if calls.Load() != 1 || len(issues) != 1 || issues[0].Code != CodeRefine {
+		t.Fatalf("%d %v", calls.Load(), issues)
+	}
+}
+
+func TestACheckThatReadsItsOwnFieldAcrossRowsListsTheOtherRowsAsDependents(t *testing.T) {
+	s := New(testInstanceOf(t, nil, `{"returns": {"hash": "r", "type": "object", "properties": {
+	  "orderId": {"type": "string"},
+	  "items": {"type": "array", "items": {"type": "object", "properties": {"sku": {"type": "string"}, "role": {"type": "string"}}}}}}}`))
+	handle := s.Get("returns", HandleOptions{Refine: []Refinement{
+		{Key: "uniqueSku", Path: "items[].sku", Reads: []string{"items[].sku"}, Check: func(context.Context, any, CheckInfo) (bool, error) { return true, nil }},
+		{Key: "skuForRole", Path: "items[].role", Reads: []string{"items[].sku"}, Check: func(context.Context, any, CheckInfo) (bool, error) { return true, nil }},
+		{Key: "self", Path: "orderId", Reads: []string{"orderId"}, Check: func(context.Context, any, CheckInfo) (bool, error) { return true, nil }},
+	}})
+	want := []string{"items[].sku", "items[].role"}
+	if got := handle.Dependents("items.1.sku"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("%v", got)
+	}
+	if got := handle.Dependents("items[].sku"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("%v", got)
+	}
+	if got := handle.Dependents("orderId"); len(got) != 0 {
+		t.Fatalf("%v", got)
+	}
+}
+
+func TestParamsThatAreNotJSONFailTheCheckClosed(t *testing.T) {
+	var recorded []string
+	var mu sync.Mutex
+	level := featurevisor.LogLevelError
+	f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{Datafile: testDatafile("1", tutorialSchemas), LogLevel: &level,
+		OnDiagnostic: func(diagnostic featurevisor.FeaturevisorDiagnostic) {
+			mu.Lock()
+			recorded = append(recorded, diagnostic.Code)
+			mu.Unlock()
+		}})
+	given := func(params map[string]any) []Issue {
+		return New(f).Get("register", HandleOptions{Refine: []Refinement{{Key: "free", Path: "name", Message: "{name} is taken",
+			Verify: func(context.Context, any, CheckInfo) (bool, map[string]any, error) { return false, params, nil }}}}).
+			Validate(map[string]any{"name": "Ada"}).Issues
+	}
+	if issues := given(map[string]any{"name": "Ada", "similar": []any{"Ada1", map[string]any{"n": 2.0, "ok": true, "none": nil}}}); len(issues) != 1 || issues[0].Code != CodeRefine || issues[0].Message != "Ada is taken" {
+		t.Fatalf("%v", issues)
+	}
+	if issues := given(map[string]any{"name": func() {}}); len(issues) != 1 || issues[0].Code != CodeRefineError {
+		t.Fatalf("%v", issues)
+	}
+	if issues := given(map[string]any{"name": math.NaN()}); len(issues) != 1 || issues[0].Code != CodeRefineError {
+		t.Fatalf("%v", issues)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !contains(recorded, "schema_check_error") {
+		t.Fatalf("%v", recorded)
+	}
+}
+
+func TestSubscribeFollowsTheVersionAContextTheRulesReadIncluded(t *testing.T) {
+	f := testInstanceOf(t, nil, `{"order": {"hash": "o1", "type": "object", "properties": {"deposit": {"type": "integer",
+	  "maximum": {"attribute": "depositLimit", "ifMissing": "skip"}}}}}`)
+	handle := New(f).Get("order")
+	var calls atomic.Int32
+	stop := handle.Subscribe(func() { calls.Add(1) })
+	f.SetContext(featurevisor.Context{"locale": "de"})
+	if calls.Load() != 0 {
+		t.Fatal("an attribute nothing reads changed the version")
+	}
+	f.SetContext(featurevisor.Context{"depositLimit": 500})
+	if calls.Load() != 1 || handle.FieldConstraints()["deposit"].Max == nil || *handle.FieldConstraints()["deposit"].Max != 500 {
+		t.Fatalf("calls %d", calls.Load())
+	}
+	f.SetContext(featurevisor.Context{"depositLimit": 500})
+	if calls.Load() != 1 {
+		t.Fatal("the same context changed nothing")
+	}
+	stop()
+	f.SetContext(featurevisor.Context{"depositLimit": 100})
+	if calls.Load() != 1 {
+		t.Fatal("stopped")
 	}
 }

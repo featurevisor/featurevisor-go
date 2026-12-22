@@ -153,6 +153,9 @@ type reading struct {
 	// differs is whether any oneOf took a value as a branch read it otherwise than as given.
 	differs  bool
 	settling bool
+	// keepExcluded keeps excluded fields, and those of variants the value is not, so what is left out is only
+	// what holds no value, as a saved record is judged.
+	keepExcluded bool
 }
 
 // newReading gives the reading of a validation or a view, with what applies a node's matching mutations.
@@ -265,7 +268,7 @@ func (g *reading) fieldsOf(object node, value map[string]any, depth int) any {
 		if asMap(field) == nil {
 			continue
 		}
-		absent := isExcluded(field) || (isBlank(given) && child(resolveNode(field, g.resolve), "blank") == "absent")
+		absent := (!g.keepExcluded && isExcluded(field)) || (isBlank(given) && child(resolveNode(field, g.resolve), "blank") == "absent")
 		var found any
 		if !absent {
 			found = g.readAt(field, given, depth, 0)
@@ -309,7 +312,7 @@ func (g *reading) under(rules any, value any, depth int, hops int) any {
 	if variant := variantFor(object, value, g.resolve); variant != nil {
 		// Fields of a variant the value is not are left over from another choice, as an excluded one is.
 		own := value
-		if stray := strayFields(object, value, g.resolve); len(stray) > 0 {
+		if stray := strayFields(object, value, g.resolve); !g.keepExcluded && len(stray) > 0 {
 			copied := merged(value)
 			for _, key := range stray {
 				delete(copied, key)

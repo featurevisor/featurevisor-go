@@ -253,3 +253,140 @@ func TestFixtureOpenKeysAreWordedByTheirOwnKey(t *testing.T) {
 		}
 	}
 }
+
+func byValueSchemas(t *testing.T, context featurevisor.Context) *Schemas {
+	t.Helper()
+	level := featurevisor.LogLevelFatal
+	return New(featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{Datafile: string(readBuiltExpectations(t).ByValue.Datafile), Context: context, LogLevel: &level}))
+}
+
+func TestFixtureFormsReadByTheValue(t *testing.T) {
+	for _, testCase := range readBuiltExpectations(t).ByValue.Forms {
+		s := byValueSchemas(t, nil)
+		handle := s.Get(testCase.Schema)
+		if testCase.Input != nil {
+			handle = handle.WithInput(testCase.Input)
+		}
+		value := handle.FromFormData(testCase.Body)
+		if canonical(value) != canonical(testCase.Value) {
+			t.Fatalf("%s %s reads as\nactual:   %v\nexpected: %v", testCase.Schema, testCase.Body, canonical(value), canonical(testCase.Value))
+		}
+		issues := s.Get(testCase.Schema).Validate(value).Issues
+		if issues == nil {
+			issues = []Issue{}
+		}
+		if actual := jsonOf(t, issues); canonical(actual) != canonical(testCase.Issues) {
+			t.Fatalf("%s %s validates as\nactual:   %v\nexpected: %v", testCase.Schema, testCase.Body, canonical(actual), canonical(testCase.Issues))
+		}
+	}
+}
+
+func TestFixtureFieldsDescribedByTheValue(t *testing.T) {
+	for _, testCase := range readBuiltExpectations(t).ByValue.Fields {
+		s := byValueSchemas(t, testCase.Context)
+		handle := s.Get(testCase.Schema)
+		if testCase.Input != nil {
+			handle = handle.WithInput(testCase.Input)
+		}
+		if testCase.Field != "" {
+			handle = handle.Field(testCase.Field)
+		}
+		name := testCase.Schema + " " + testCase.Field
+		if handle.Path() != testCase.Path {
+			t.Fatalf("%s path %q, expected %q", name, handle.Path(), testCase.Path)
+		}
+		renderAs := any(string(handle.RenderAs()))
+		if handle.RenderAs() == "" {
+			renderAs = nil
+		}
+		if canonical(renderAs) != canonical(testCase.RenderAs) {
+			t.Fatalf("%s renderAs %v, expected %v", name, renderAs, testCase.RenderAs)
+		}
+		var constraints any
+		if handle.RenderAs() == RenderAsObject {
+			byField := map[string]any{}
+			for field, value := range handle.FieldConstraints() {
+				byField[field] = constraintsMap(value)
+			}
+			constraints = byField
+		} else {
+			constraints = constraintsMap(handle.Constraints())
+		}
+		if canonical(constraints) != canonical(testCase.Constraints) {
+			t.Fatalf("%s constraints %v, expected %v", name, canonical(constraints), canonical(testCase.Constraints))
+		}
+		if canonical(handle.Annotations()) != canonical(testCase.Annotations) {
+			t.Fatalf("%s annotations %v, expected %v", name, canonical(handle.Annotations()), canonical(testCase.Annotations))
+		}
+		if canonical(sortedTexts(append([]string{}, handle.Reads()...))) != canonical(sortedTexts(append([]string{}, testCase.Reads...))) {
+			t.Fatalf("%s reads %v, expected %v", name, handle.Reads(), testCase.Reads)
+		}
+		dependents := map[string]any{}
+		for _, read := range handle.Reads() {
+			dependents[read] = sortedTexts(append([]string{}, handle.Dependents(read)...))
+		}
+		wanted := map[string]any{}
+		for read, list := range testCase.Dependents {
+			wanted[read] = sortedTexts(append([]string{}, list...))
+		}
+		if canonical(dependents) != canonical(wanted) {
+			t.Fatalf("%s dependents %v, expected %v", name, canonical(dependents), canonical(wanted))
+		}
+		progress := handle.Progress()
+		if canonical(map[string]any{"required": progress.Required, "missing": progress.Missing}) != canonical(testCase.Progress) {
+			t.Fatalf("%s progress %v, expected %v", name, progress, canonical(testCase.Progress))
+		}
+		if testCase.Value != nil {
+			issues := handle.Validate(testCase.Value).Issues
+			if issues == nil {
+				issues = []Issue{}
+			}
+			if actual := jsonOf(t, issues); canonical(actual) != canonical(testCase.Issues) {
+				t.Fatalf("%s issues\nactual:   %v\nexpected: %v", name, canonical(actual), canonical(testCase.Issues))
+			}
+		}
+	}
+}
+
+func TestFixtureStartsByTheValue(t *testing.T) {
+	for _, testCase := range readBuiltExpectations(t).ByValue.Starts {
+		s := byValueSchemas(t, nil)
+		actual := s.Get(testCase.Schema).StartingValues(testCase.Saved)
+		if canonical(actual) != canonical(testCase.StartingValues) {
+			t.Fatalf("%s %v starts with\nactual:   %v\nexpected: %v", testCase.Schema, canonical(testCase.Saved), canonical(actual), canonical(testCase.StartingValues))
+		}
+	}
+}
+
+func TestFixtureAKeptRevisionChangesTheVersion(t *testing.T) {
+	kept := readBuiltExpectations(t).KeptRevision
+	level := featurevisor.LogLevelFatal
+	f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{Datafile: string(kept.Steps[0].Datafile), Context: kept.Context, LogLevel: &level})
+	s := New(f)
+	handle := s.Get(kept.Schema)
+	before := handle.Version()
+	for index, step := range kept.Steps {
+		if index > 0 && !f.SetDatafile(string(step.Datafile)) {
+			t.Fatalf("step %d was not accepted", index)
+		}
+		changed := handle.Version() != before
+		before = handle.Version()
+		if index > 0 && changed != step.VersionChanged {
+			t.Fatalf("step %d version changed %v, expected %v", index, changed, step.VersionChanged)
+		}
+		byField := map[string]any{}
+		for field, value := range handle.FieldConstraints() {
+			byField[field] = constraintsMap(value)
+		}
+		if canonical(byField) != canonical(step.Constraints) {
+			t.Fatalf("step %d constraints %v, expected %v", index, canonical(byField), canonical(step.Constraints))
+		}
+		issues := handle.Validate(kept.Value).Issues
+		if issues == nil {
+			issues = []Issue{}
+		}
+		if actual := jsonOf(t, issues); canonical(actual) != canonical(step.Issues) {
+			t.Fatalf("step %d issues\nactual:   %v\nexpected: %v", index, canonical(actual), canonical(step.Issues))
+		}
+	}
+}

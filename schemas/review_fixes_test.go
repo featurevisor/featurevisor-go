@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -298,14 +299,16 @@ func TestAnOptionSourceMayGiveSchemasOptions(t *testing.T) {
 func TestValidateContextWaitsForEveryCheckThenReturnsTheContextsError(t *testing.T) {
 	var finished sync.WaitGroup
 	finished.Add(1)
+	started := make(chan struct{})
 	signUp := New(testInstance(t, nil)).Get("signUp", HandleOptions{Refine: []Refinement{{Key: "late", Path: "username",
 		Check: func(ctx context.Context, _ any, _ CheckInfo) (bool, error) {
+			close(started)
 			<-ctx.Done()
 			finished.Done()
 			return true, nil
 		}}}})
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	go func() { <-started; cancel() }()
 	_, err := signUp.ValidateContext(ctx, valid)
 	done := make(chan struct{})
 	go func() { finished.Wait(); close(done) }()
@@ -316,5 +319,20 @@ func TestValidateContextWaitsForEveryCheckThenReturnsTheContextsError(t *testing
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err %v", err)
+	}
+}
+
+func TestACancelledContextCallsNoCheck(t *testing.T) {
+	var calls atomic.Int32
+	signUp := New(testInstance(t, nil)).Get("signUp", HandleOptions{Refine: []Refinement{{Key: "late", Path: "username",
+		Check: func(context.Context, any, CheckInfo) (bool, error) { calls.Add(1); return true, nil }}}})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := signUp.ValidateContext(ctx, valid); !errors.Is(err, context.Canceled) || calls.Load() != 0 {
+		t.Fatalf("err %v, calls %d", err, calls.Load())
+	}
+	// Rules that fail first leave no check to run, so the validation answers.
+	if result, err := signUp.ValidateContext(ctx, map[string]any{}); err != nil || result.Valid() {
+		t.Fatalf("%v %v", result.Issues, err)
 	}
 }

@@ -77,8 +77,9 @@ func takesNull(value any, resolve resolver, seen map[uintptr]bool) bool {
 	return false
 }
 
-// isBooleanChoice reports whether a choice is between booleans, such as const true for accepting terms.
-func isBooleanChoice(values []any, listed bool) bool {
+// isBox reports whether choices are a box to tick: booleans, null aside, with one answer, such as const
+// true for accepting terms. Two answers, true and false, are a yes or no question, which no unticked box can answer.
+func isBox(values []any, listed bool) bool {
 	if !listed {
 		return false
 	}
@@ -90,22 +91,30 @@ func isBooleanChoice(values []any, listed bool) bool {
 			return false
 		}
 	}
-	return some
+	if !some {
+		return false
+	}
+	hasTrue, hasFalse := false, false
+	for _, value := range values {
+		hasTrue = hasTrue || value == true
+		hasFalse = hasFalse || value == false
+	}
+	return !hasTrue || !hasFalse
 }
 
 // emptyFails reports whether an input left empty fails a field's rules, as required tells a browser.
 // An unchecked box reads as false and a required list with nothing chosen as an empty one, so each
 // passes unless its rules say otherwise.
 func emptyFails(rules node, resolve resolver) bool {
-	if rules["type"] == "boolean" {
-		return false
-	}
 	if rules["type"] == "array" {
 		minItems, _ := number(rules["minItems"])
 		return minItems > 0
 	}
 	values, listed := valuesOf(rules, resolve)
-	if !isBooleanChoice(values, listed) {
+	if !listed {
+		return rules["type"] != "boolean"
+	}
+	if !isBox(values, listed) {
 		return true
 	}
 	for _, value := range values {
@@ -242,7 +251,8 @@ func byPath[T any](value any, resolve resolver, read func(property any, required
 		chain = along(chain, object)
 		required, _ := asList(object["required"])
 		for key, property := range properties {
-			path := prefix + key
+			// A key a path would read otherwise is quoted, as a handle's path writes it.
+			path := joinKey(prefix, key)
 			isRequired := false
 			for _, name := range required {
 				isRequired = isRequired || name == key
@@ -251,7 +261,7 @@ func byPath[T any](value any, resolve resolver, read func(property any, required
 				result[path] = found
 			}
 			if each := rulesOf(property, resolve); isObjectNode(each) && !onWay(chain, each) {
-				collect(each, path+".", chain)
+				collect(each, path, chain)
 			}
 		}
 	}
@@ -392,7 +402,7 @@ func renderAsOf(value any, resolve resolver, chain []uintptr) RenderAs {
 	_, isEnum := asList(resolved["enum"])
 	_, isConst := resolved["const"]
 	if isEnum || isConst || isConstList(resolved, resolve) {
-		if values, listed := valuesOf(resolved, resolve); isBooleanChoice(values, listed) {
+		if values, listed := valuesOf(resolved, resolve); isBox(values, listed) {
 			return RenderAsBoolean
 		}
 		return RenderAsSelect

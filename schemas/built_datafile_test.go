@@ -100,6 +100,47 @@ type builtExpectations struct {
 			Issues []any  `json:"issues"`
 		} `json:"cases"`
 	} `json:"openKeys"`
+	ByValue struct {
+		Datafile json.RawMessage `json:"datafile"`
+		Forms    []struct {
+			Schema string `json:"schema"`
+			Body   string `json:"body"`
+			Input  any    `json:"input"`
+			Value  any    `json:"value"`
+			Issues []any  `json:"issues"`
+		} `json:"forms"`
+		Fields []struct {
+			Schema      string               `json:"schema"`
+			Field       string               `json:"field"`
+			Input       any                  `json:"input"`
+			Context     featurevisor.Context `json:"context"`
+			Value       any                  `json:"value"`
+			Path        string               `json:"path"`
+			RenderAs    any                  `json:"renderAs"`
+			Constraints any                  `json:"constraints"`
+			Annotations any                  `json:"annotations"`
+			Reads       []string             `json:"reads"`
+			Dependents  map[string][]string  `json:"dependents"`
+			Progress    any                  `json:"progress"`
+			Issues      []any                `json:"issues"`
+		} `json:"fields"`
+		Starts []struct {
+			Schema         string `json:"schema"`
+			Saved          any    `json:"saved"`
+			StartingValues any    `json:"startingValues"`
+		} `json:"starts"`
+	} `json:"byValue"`
+	KeptRevision struct {
+		Context featurevisor.Context `json:"context"`
+		Schema  string               `json:"schema"`
+		Value   any                  `json:"value"`
+		Steps   []struct {
+			Datafile       json.RawMessage `json:"datafile"`
+			VersionChanged bool            `json:"versionChanged"`
+			Constraints    any             `json:"constraints"`
+			Issues         []any           `json:"issues"`
+		} `json:"steps"`
+	} `json:"keptRevision"`
 	Codes struct {
 		Issues   []string `json:"issues"`
 		RenderAs []string `json:"renderAs"`

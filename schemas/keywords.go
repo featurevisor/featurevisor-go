@@ -235,6 +235,13 @@ func resolveKeywords(object node, names []string, read reader, around any) resol
 		value, found := readSource(source, read, around)
 		if !found || value == nil {
 			ifMissing := source["ifMissing"]
+			// A form not filled in yet has no value for a field a lookup is keyed by, which is no fault of the
+			// schema's, so the limit waits for it, as an entry waits, and says nothing. A value ifMissing gives
+			// is what the author said to use without one.
+			if asMap(ifMissing) == nil && waitsForKey(source, around) {
+				delete(rules, keyword)
+				continue
+			}
 			if ifMissing == "skip" {
 				resolved.skipped = append(resolved.skipped, skippedRead{keyword: keyword, read: describeSource(source)})
 				delete(rules, keyword)
@@ -290,4 +297,18 @@ func describeKeywords(object node, read reader, around any) node {
 		described = merged(described, map[string]any{"annotations": annotations})
 	}
 	return described
+}
+
+// waitsForKey reports whether a source is a lookup keyed by a field of the object around, which has no value yet.
+func waitsForKey(source node, around any) bool {
+	if asMap(source["lookup"]) == nil {
+		return false
+	}
+	key := asMap(source["key"])
+	path, isInput := key["input"].(string)
+	if key == nil || !isInput {
+		return false
+	}
+	value, found := readInput(around, path)
+	return !found || value == nil
 }

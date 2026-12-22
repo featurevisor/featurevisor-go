@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"sort"
-	"strings"
 
 	"github.com/featurevisor/featurevisor-go/schemas/v4"
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
@@ -83,7 +82,7 @@ func excludedFields(handle *schemas.Handle, value interface{}, path []interface{
 		}
 		sort.Strings(keys)
 		for _, key := range keys {
-			visit(key, handle.Field(key))
+			visit(key, handle.Field(schemas.FormatPath([]any{key})))
 		}
 	case []interface{}:
 		if handle.RenderAs() != schemas.RenderAsList {
@@ -126,14 +125,14 @@ func constraintsAt(view *schemas.Handle, path []interface{}) map[string]interfac
 	}
 	parent := view
 	if len(path) > 1 {
-		steps := make([]string, len(path)-1)
+		steps := make([]any, len(path)-1)
 		for index, step := range path[:len(path)-1] {
-			steps[index] = fmt.Sprint(step)
+			steps[index] = step
 			if number, isNumber := step.(float64); isNumber {
-				steps[index] = fmt.Sprint(int(number))
+				steps[index] = int(number)
 			}
 		}
-		parent = view.Field(strings.Join(steps, "."))
+		parent = view.Field(schemas.FormatPath(steps))
 	}
 	if constraints, found := parent.FieldConstraints()[name]; found {
 		return constraintsMap(constraints)

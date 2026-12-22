@@ -1,6 +1,7 @@
 package schemas
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -76,6 +77,13 @@ func parsePath(path string) []step {
 			index++
 		case '[':
 			flush()
+			if index+1 < len(path) && (path[index+1] == '"' || path[index+1] == '\'') {
+				if quoted, closes, ok := readQuoted(path, index+1); ok {
+					steps = append(steps, step{kind: stepKey, key: quoted})
+					index = closes + 1
+					continue
+				}
+			}
 			end := strings.IndexByte(path[index:], ']')
 			var inside string
 			if end == -1 {
@@ -100,13 +108,98 @@ func parsePath(path string) []step {
 	return steps
 }
 
-// formatSteps writes a handle's path, such as items[].name.
-func formatSteps(steps []step) string {
-	parts := make([]string, len(steps))
-	for index, s := range steps {
-		parts[index] = s.part()
+// quotedKey writes a key in brackets, quoted as JSON quotes text.
+func quotedKey(key string) string {
+	encoded, _ := json.Marshal(key)
+	return "[" + string(encoded) + "]"
+}
+
+// joinKey gives a path with a key after it: by a dot, or quoted in brackets where a path would read the key otherwise.
+func joinKey(at string, key string) string {
+	if !readsAsKey(key) {
+		return at + quotedKey(key)
 	}
-	return strings.ReplaceAll(strings.Join(parts, "."), ".[]", "[]")
+	if at == "" {
+		return key
+	}
+	return at + "." + key
+}
+
+// joinPaths gives two paths as one, the second written from where the first ends, which may start with a bracket.
+func joinPaths(at string, path string) string {
+	if at == "" || path == "" {
+		return at + path
+	}
+	if path[0] == '[' {
+		return at + path
+	}
+	return at + "." + path
+}
+
+// formatSteps writes a handle's path, the one writer of paths: keys by dots, each quoted in brackets
+// where a path would read it otherwise, such as labels["member.joined"], indexes by dots, [] for every
+// item and * for every value.
+func formatSteps(steps []step) string {
+	text := ""
+	for _, s := range steps {
+		switch s.kind {
+		case stepKey:
+			text = joinKey(text, s.key)
+		case stepIndex:
+			if text == "" {
+				text = strconv.Itoa(s.index)
+			} else {
+				text += "." + strconv.Itoa(s.index)
+			}
+		case stepItems:
+			text += "[]"
+		default:
+			text = joinPaths(text, "*")
+		}
+	}
+	return text
+}
+
+// readQuoted reads a key quoted in brackets, from the quote at start, and gives it with where the
+// bracket after it closes, or false where no bracket follows the closing quote. A backslash escapes
+// the next character, and double quotes read as JSON reads them.
+func readQuoted(path string, start int) (string, int, bool) {
+	quote := path[start]
+	for index := start + 1; index < len(path); index++ {
+		character := path[index]
+		if character == '\\' {
+			index++
+			continue
+		}
+		if character != quote {
+			continue
+		}
+		if index+1 >= len(path) || path[index+1] != ']' {
+			return "", 0, false
+		}
+		inside := path[start+1 : index]
+		key := unescapeQuoted(inside)
+		if quote == '"' {
+			var decoded string
+			if json.Unmarshal([]byte(`"`+inside+`"`), &decoded) == nil {
+				key = decoded
+			}
+		}
+		return key, index + 1, true
+	}
+	return "", 0, false
+}
+
+// unescapeQuoted gives an escape JSON does not know as the character after its backslash.
+func unescapeQuoted(inside string) string {
+	var out strings.Builder
+	for index := 0; index < len(inside); index++ {
+		if inside[index] == '\\' && index+1 < len(inside) {
+			index++
+		}
+		out.WriteByte(inside[index])
+	}
+	return out.String()
 }
 
 // messagePath gives a field's message path: keys, [] for items and * for an open object's values.
@@ -127,22 +220,28 @@ func messagePath(field string) []string {
 
 func partText(part any) string { return fmt.Sprint(part) }
 
-// formatPath writes a concrete path with dots, such as items.0.name.
+// FormatPath writes a path of keys and row indexes as Field takes it, a key quoted in brackets where a path
+// would read it otherwise, such as labels["member.joined"], so a path is never joined with dots by hand.
+func FormatPath(path []any) string { return formatPath(path) }
+
+// formatPath writes a concrete path with dots, such as items.0.name: indexes by dots, and keys as formatSteps writes them.
 func formatPath(path []any) string {
-	switch len(path) {
-	case 0:
-		return ""
-	case 1:
-		return partText(path[0])
-	}
-	var out strings.Builder
-	for index, part := range path {
-		if index > 0 {
-			out.WriteByte('.')
+	if len(path) == 1 {
+		if key, isText := path[0].(string); isText && readsAsKey(key) {
+			return key
 		}
-		out.WriteString(partText(part))
 	}
-	return out.String()
+	text := ""
+	for _, part := range path {
+		if key, isText := part.(string); isText {
+			text = joinKey(text, key)
+		} else if text == "" {
+			text = partText(part)
+		} else {
+			text += "." + partText(part)
+		}
+	}
+	return text
 }
 
 // isAtOrInside reports whether inner is outer or a path inside it.

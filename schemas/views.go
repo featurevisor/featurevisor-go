@@ -564,24 +564,33 @@ func place(values any, steps []step, value any) (any, bool) {
 // maxPlacedGap is how far past the end of a list a value is placed, as a form's new row would be.
 const maxPlacedGap = 1024
 
-// joinRead joins a field path as readsOf writes them: dots between keys, and [] after a list.
-func joinRead(at string, path string) string {
-	if at == "" {
-		return path
-	}
-	return at + "." + path
-}
-
-// placed gives a path relative to a node, which may be the node's own or start at its items, joined to the node's.
-func placed(at string, path string) string {
+// joinDots joins a dot path, as conditions and entries write the fields they read, to a node's path,
+// written as Field takes paths, each key quoted where a path would read it otherwise.
+func joinDots(at string, path string) string {
 	if path == "" {
 		return at
 	}
-	if path[0] == '[' {
-		return at + path
+	for _, key := range strings.Split(path, ".") {
+		at = joinKey(at, key)
 	}
-	return joinRead(at, path)
+	return at
 }
+
+// childPath gives the path of a node's child, as childrenOf names it: a key, its items or its values, or a branch at its own.
+func childPath(at string, name string, many string) string {
+	switch {
+	case name != "":
+		return joinKey(at, name)
+	case many == "[]":
+		return at + "[]"
+	case many != "":
+		return joinPaths(at, "*")
+	}
+	return at
+}
+
+// placed gives a path relative to a node, which may be the node's own or start at its items, joined to the node's.
+func placed(at string, path string) string { return joinPaths(at, path) }
 
 // readsOf gives the fields, relative to a node, that its rules read beside the one they judge: those
 // the conditions of its mutations and issues name, those that bring others through dependentRequired,
@@ -600,11 +609,11 @@ func readsOf(value any, resolve resolver) []string {
 		if object == nil {
 			return
 		}
-		join := func(path string) string { return joinRead(at, path) }
+		join := func(path string) string { return joinDots(at, path) }
 		// A lookup's key is a field beside this one, which nothing names from the field itself.
 		if owner != nil {
 			for _, keyword := range readKeywords(object) {
-				inputsOfSource(object[keyword], func(path string) { add(joinRead(*owner, path)) })
+				inputsOfSource(object[keyword], func(path string) { add(joinDots(*owner, path)) })
 			}
 		}
 		for _, name := range []string{"mutations", "issues"} {
@@ -619,25 +628,17 @@ func readsOf(value any, resolve resolver) []string {
 		}
 		// What tells variants apart is read, to know which fields there are.
 		if found := variantsOf(object, resolve); found != nil {
-			add(join(found.key))
+			add(joinKey(at, found.key))
 		}
 		// A key that brings others is read, to know whether they are required.
 		for _, trigger := range sortedKeys(asMap(object["dependentRequired"])) {
-			add(join(trigger))
+			add(joinKey(at, trigger))
 		}
 		if key, isReference := asString(object["schema"]); isReference && !contains(seen, key) {
 			visit(referenceOf(object, resolve), at, append(append([]string{}, seen...), key), owner)
 		}
 		childrenOf(object, func(child any, name string, many string) bool {
-			childAt := at
-			switch {
-			case name != "":
-				childAt = join(name)
-			case many == "[]":
-				childAt = at + "[]"
-			case many != "":
-				childAt = join(many)
-			}
+			childAt := childPath(at, name, many)
 			childOwner := owner
 			if name != "" || many == "*" {
 				childOwner = &at
@@ -710,7 +711,7 @@ follow:
 		switch {
 		case path[index] == "properties" && isName:
 			result.owner, result.hasOwner = result.at, true
-			result.at = placed(result.at, name)
+			result.at = joinKey(result.at, name)
 			result.before = child(child(result.before, "properties"), name)
 			index += 2
 		case path[index] == "items":
@@ -825,7 +826,7 @@ func changedFields(operation node, w written, listedBy func(at string, keyword s
 		}
 		fields := make([]string, len(names))
 		for index, name := range names {
-			fields[index] = placed(w.at, name)
+			fields[index] = joinKey(w.at, name)
 		}
 		return fields
 	}
@@ -865,10 +866,10 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 		if held == nil {
 			return
 		}
-		join := func(path string) string { return joinRead(at, path) }
+		join := func(path string) string { return joinDots(at, path) }
 		if owner != nil {
 			for _, keyword := range readKeywords(held) {
-				inputsOfSource(held[keyword], func(path string) { add(joinRead(*owner, path), at) })
+				inputsOfSource(held[keyword], func(path string) { add(joinDots(*owner, path), at) })
 			}
 		}
 		writes := writesOf(held, resolve)
@@ -916,12 +917,12 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 		}
 		// Choosing another variant takes away the fields of the one before.
 		if found := variantsOf(held, resolve); found != nil {
-			by := join(found.key)
+			by := joinKey(at, found.key)
 			for _, branch := range found.branches {
 				for _, name := range sortedKeys(asMap(branch.node["properties"])) {
-					add(by, join(name))
+					add(by, joinKey(at, name))
 					if name != found.key {
-						hides = append(hides, hide{by: by, field: join(name)})
+						hides = append(hides, hide{by: by, field: joinKey(at, name)})
 					}
 				}
 			}
@@ -931,22 +932,14 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 			names := []string{}
 			namesIn(dependent[trigger], &names)
 			for _, name := range names {
-				add(join(trigger), join(name))
+				add(joinKey(at, trigger), joinKey(at, name))
 			}
 		}
 		if key, isReference := asString(held["schema"]); isReference && !contains(seen, key) {
 			visit(referenceOf(held, resolve), at, append(append([]string{}, seen...), key), owner)
 		}
 		childrenOf(held, func(child any, name string, many string) bool {
-			childAt := at
-			switch {
-			case name != "":
-				childAt = join(name)
-			case many == "[]":
-				childAt = at + "[]"
-			case many != "":
-				childAt = join(many)
-			}
+			childAt := childPath(at, name, many)
 			childOwner := owner
 			if name != "" || many == "*" {
 				childOwner = &at
@@ -990,17 +983,6 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 			ownFields(branch, seen, found)
 		}
 	}
-	childPath := func(at string, name string, many string) string {
-		switch {
-		case name != "":
-			return joinRead(at, name)
-		case many == "[]":
-			return at + "[]"
-		case many != "":
-			return joinRead(at, many)
-		}
-		return at
-	}
 	var inside func(current any, at string, seen []string, found *[]string)
 	inside = func(current any, at string, seen []string, found *[]string) {
 		held := asMap(current)
@@ -1043,7 +1025,7 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 				inside(child, path, seen, &found)
 				for _, read := range found {
 					for _, field := range own {
-						add(read, joinRead(path, field))
+						add(read, joinKey(path, field))
 					}
 				}
 			}
@@ -1106,9 +1088,9 @@ func canonicalRead(steps []step) (string, []int) {
 	for _, s := range steps {
 		switch s.kind {
 		case stepKey:
-			path = joinRead(path, s.key)
+			path = joinKey(path, s.key)
 		case stepValues:
-			path = joinRead(path, "*")
+			path = joinPaths(path, "*")
 		default:
 			path += "[]"
 			if s.kind == stepIndex {
@@ -1123,22 +1105,32 @@ func canonicalRead(steps []step) (string, []int) {
 // changed where the two share a list, so a row's dependents are that row's: items[].price for
 // items.2.room is items.2.price. A list they do not share keeps [].
 func placeIndexes(dependent string, changed string, indexes []int) string {
-	parts := strings.Split(dependent, "[]")
-	changedParts := strings.Split(changed, "[]")
-	out := parts[0]
-	for list := 1; list < len(parts); list++ {
-		// The same list in both, reached by the same fields, and an index the change names.
-		shared := list-1 < len(indexes) && list <= len(changedParts) && strings.Join(parts[:list], "[]") == strings.Join(changedParts[:list], "[]")
-		if !shared {
-			return out + "[]" + strings.Join(parts[list:], "[]")
-		}
-		prefix := ""
-		if out != "" {
-			prefix = out + "."
-		}
-		out = prefix + strconv.Itoa(indexes[list-1]) + parts[list]
+	steps := parsePath(dependent)
+	changedSteps := parsePath(changed)
+	same := func(each step, other step) bool {
+		return each.kind == other.kind && (each.kind != stepKey || each.key == other.key)
 	}
-	return out
+	list := 0
+	unshared := false
+	placed := make([]step, len(steps))
+	for at, each := range steps {
+		placed[at] = each
+		if each.kind != stepItems || unshared {
+			continue
+		}
+		// The same list in both, reached by the same fields, and an index the change names.
+		shared := list < len(indexes) && at < len(changedSteps)
+		for index := 0; shared && index <= at; index++ {
+			shared = index < len(changedSteps) && same(steps[index], changedSteps[index])
+		}
+		if !shared {
+			unshared = true
+			continue
+		}
+		placed[at] = step{kind: stepIndex, index: indexes[list]}
+		list++
+	}
+	return formatSteps(placed)
 }
 
 // Progress is what a form has yet to fill: every field required now, and those of them without a value.
@@ -1183,7 +1175,7 @@ func isChoice(field any, value any, resolve resolver) bool {
 // progressOf gives the fields required now in a value, by dots with each row's index, with each
 // node's matching mutations applied for the value at it, inside the objects and rows the value
 // holds, and those of them without a value. A field that is absent is not there, as validation reads it.
-func progressOf(object any, value any, adjust adjustFunc, resolve resolver) Progress {
+func progressOf(object any, value any, adjust adjustFunc, resolve resolver, read reader) Progress {
 	progress := Progress{Required: []string{}, Missing: []string{}}
 	var visit func(current any, at string, value any, seen []string, depth int)
 	visit = func(current any, at string, value any, seen []string, depth int) {
@@ -1226,7 +1218,7 @@ func progressOf(object any, value any, adjust adjustFunc, resolve resolver) Prog
 				return
 			}
 			for index, item := range list {
-				visit(resolvedNode["items"], joinRead(at, strconv.Itoa(index)), item, followed, depth+1)
+				visit(resolvedNode["items"], joinPaths(at, strconv.Itoa(index)), item, followed, depth+1)
 			}
 			return
 		}
@@ -1244,10 +1236,15 @@ func progressOf(object any, value any, adjust adjustFunc, resolve resolver) Prog
 			if isExcluded(field) || holdsObject(field, resolve) {
 				continue
 			}
-			path := joinRead(at, need.key)
+			path := joinKey(at, need.key)
 			progress.Required = append(progress.Required, path)
 			given, found := values[need.key]
-			if !found || isEmptyList(given) || !isChoice(field, given, resolve) {
+			// The choices it has now, such as those a lookup by another field gives.
+			choices := field
+			if held := asMap(field); read != nil && held != nil && len(readKeywords(held)) > 0 {
+				choices = describeKeywords(held, read, value)
+			}
+			if !found || isEmptyList(given) || !isChoice(choices, given, resolve) {
 				progress.Missing = append(progress.Missing, path)
 			}
 		}
@@ -1255,9 +1252,9 @@ func progressOf(object any, value any, adjust adjustFunc, resolve resolver) Prog
 		for _, name := range sortedKeys(properties) {
 			field := properties[name]
 			if given, found := values[name]; found {
-				visit(field, joinRead(at, name), given, followed, depth+1)
+				visit(field, joinKey(at, name), given, followed, depth+1)
 			} else if asked[name] && !isExcluded(field) && holdsObject(field, resolve) {
-				visit(field, joinRead(at, name), map[string]any{}, followed, depth+1)
+				visit(field, joinKey(at, name), map[string]any{}, followed, depth+1)
 			}
 		}
 	}

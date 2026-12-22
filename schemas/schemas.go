@@ -79,7 +79,16 @@ func (s *Schemas) Has(key string) bool { return s.store.entry(key) != nil }
 
 // listen calls back on every datafile the Featurevisor instance accepts, until closed.
 func (s *Schemas) listen(callback func()) featurevisor.Unsubscribe {
-	stop := s.store.f.On(featurevisor.EventNameDatafileSet, func(featurevisor.EventDetails) { callback() })
+	// Every datafile, and every change of the context or the sticky values, which a version can follow.
+	stops := []featurevisor.Unsubscribe{}
+	for _, name := range []featurevisor.EventName{featurevisor.EventNameDatafileSet, featurevisor.EventNameContextSet, featurevisor.EventNameStickyFeaturesSet, featurevisor.EventNameStickyVariablesSet} {
+		stops = append(stops, s.store.f.On(name, func(featurevisor.EventDetails) { callback() }))
+	}
+	stop := func() {
+		for _, each := range stops {
+			each()
+		}
+	}
 	s.mu.Lock()
 	id := s.nextID
 	s.nextID++

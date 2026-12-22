@@ -243,6 +243,7 @@ func settleVariant(object node, found *variants, index int, resolve resolver) no
 	// Nobody can say which keys are extra before a variant is chosen.
 	if index == -1 {
 		settled["additionalProperties"] = true
+		settled[unchosenKey] = true
 	} else if additional := branch["additionalProperties"]; additional != nil {
 		settled["additionalProperties"] = additional
 	} else if additional := object["additionalProperties"]; additional != nil {
@@ -319,6 +320,12 @@ func beside(operation node, object node, required []any) any {
 	}
 	return operation
 }
+
+// unchosenKey marks the node of a variant no value has chosen yet, whose additionalProperties says only
+// that nobody can tell an extra key yet, not that any key is a field.
+const unchosenKey = "\x00unchosen"
+
+func isUnchosen(object node) bool { return object[unchosenKey] == true }
 
 func settledAt(object node, entry *knownVariants, index int, resolve resolver) node {
 	entry.mu.Lock()

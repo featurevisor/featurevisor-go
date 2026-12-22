@@ -1012,7 +1012,14 @@ func executeReportSpec(test map[string]interface{}, segments map[string]interfac
 				assertion = map[string]interface{}{}
 			}
 			id, matrixValues := reportCaseMetadata(assertion, set, typeName, storageKey, index)
-			spec.Cases = append(spec.Cases, newReportCase(assertion, id, matrixValues, set, opts, refusal))
+			// A case carries the refusals under its own assertion and the spec's own, and any case without them the spec's.
+			own := refusal
+			if metadata, _ := assertion["_case"].(map[string]interface{}); metadata != nil {
+				if listed := specRefusal(map[string]interface{}{"_test": map[string]interface{}{"refusal": metadata["refusal"]}}, source); len(listed) > 0 {
+					own = listed
+				}
+			}
+			spec.Cases = append(spec.Cases, newReportCase(assertion, id, matrixValues, set, opts, own))
 		}
 		spec.Passed = false
 		return spec, collectors

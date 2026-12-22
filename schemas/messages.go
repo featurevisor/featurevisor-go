@@ -21,6 +21,8 @@ type lookup struct {
 	own    string
 	// listTitle is the title of the nearest list, which an item without a title of its own takes.
 	listTitle string
+	// valueKey is, for a value of an open object, its key, which every issue about the value carries in its params.
+	valueKey string
 }
 
 // sources are what wording an instance and a form bring, for one validation.

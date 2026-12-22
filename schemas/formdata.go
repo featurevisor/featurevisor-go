@@ -220,17 +220,48 @@ func finishRows(value any) any {
 }
 
 // keepRow keeps the row an empty input sits in, so a row whose inputs were all empty is still posted.
-func keepRow(result map[string]any, steps []step, object any, resolve resolver) {
+func keepRow(result map[string]any, steps []step, find func([]step) (location, bool), resolve resolver) {
 	for end := len(steps) - 1; end >= 0; end-- {
 		if steps[end].kind != stepIndex {
 			continue
 		}
 		row := steps[:end+1]
-		if found, ok := locate(resolve, object, row, lookup{}, nil); ok && isObjectNode(resolveNode(found.node, resolve)) {
-			setAt(result, row, map[string]any{}, true)
-			return
+		if found, ok := find(row); ok {
+			// A row that can be null is the object of its other branch.
+			rules := resolveNode(found.node, resolve)
+			if rules != nil && isObjectNode(nonNullBranch(rules, resolve, nil)) {
+				setAt(result, row, map[string]any{}, true)
+				return
+			}
 		}
 	}
+}
+
+// rulesFor gives the rules a node has for a value: with the mutations that match it applied, through
+// references, the variant the value chooses and a nullable one's other branch, as validating walks them.
+func rulesFor(object any, value any, resolve resolver, adjust adjustFunc) node {
+	current := adjust(object, value)
+	for depth := 0; depth <= maxReferenceDepth; depth++ {
+		held := asMap(current)
+		if held == nil {
+			return nil
+		}
+		var next any
+		if _, isReference := held["schema"].(string); isReference {
+			next = referenceOf(held, resolve)
+		} else if variant := variantFor(held, value, resolve); variant != nil {
+			next = variant
+		} else if _, isOneOf := asList(held["oneOf"]); isOneOf {
+			if branch := nonNullBranch(held, resolve, value); branch != nil {
+				next = branch
+			}
+		}
+		if next == nil {
+			return held
+		}
+		current = adjust(next, value)
+	}
+	return nil
 }
 
 // settle settles a value read from a form by its schema. A row of objects no input named reads as an
@@ -240,12 +271,8 @@ func keepRow(result map[string]any, steps []step, object any, resolve resolver) 
 // one of the objects around it, as in a schema that references itself. An optional one is filled only
 // when that is all it requires, so one that needs a text field stays absent. above names those
 // objects: a schema by its hash, which a view's copies keep, and any other object by itself.
-func settle(object any, value any, resolve resolver, above []any, absentRow bool) any {
-	resolved := resolveNodeAt(object, resolve, value)
-	var rules node
-	if resolved != nil {
-		rules = nonNullBranch(resolved, resolve, value)
-	}
+func settle(object any, value any, resolve resolver, adjust adjustFunc, above []any, absentRow bool) any {
+	rules := rulesFor(object, value, resolve, adjust)
 	if list, isList := value.([]any); isList {
 		var items any
 		if rules != nil && rules["type"] == "array" {
@@ -253,7 +280,7 @@ func settle(object any, value any, resolve resolver, above []any, absentRow bool
 		}
 		settled := make([]any, len(list))
 		for index, item := range list {
-			settled[index] = settle(items, item, resolve, above, false)
+			settled[index] = settle(items, item, resolve, adjust, above, false)
 		}
 		return settled
 	}
@@ -287,37 +314,29 @@ func settle(object any, value any, resolve resolver, above []any, absentRow bool
 		if !listed {
 			field = rules["additionalProperties"]
 		}
-		fields[key] = settle(field, fields[key], resolve, inside, false)
+		fields[key] = settle(field, fields[key], resolve, adjust, inside, false)
 	}
 	for _, key := range sortedKeys(properties) {
 		if _, present := fields[key]; present {
 			continue
 		}
-		switch fieldType(properties[key], resolve) {
-		case "boolean":
+		// Only a box reads unticked as false. A yes or no question nobody answered is missing.
+		if renderAsOf(properties[key], resolve, nil) == RenderAsBoolean {
 			fields[key] = false
+			continue
+		}
+		switch fieldType(properties[key], resolve) {
 		case "array":
 			if required[key] {
 				fields[key] = []any{}
 			}
 		case "object":
-			filled, _ := settle(properties[key], map[string]any{}, resolve, inside, true).(map[string]any)
-			// An optional object is filled only when what it fills in is all it needs, so one with a
-			// required text field nobody sent stays absent rather than failing.
-			needs := []any(nil)
-			if resolvedField := resolveNode(properties[key], resolve); resolvedField != nil {
-				if branch := nonNullBranch(resolvedField, resolve, nil); branch != nil {
-					needs, _ = asList(branch["required"])
+			// A required object nothing was sent for holds what its fields fill in, and an optional one stays absent.
+			if required[key] {
+				filled, _ := settle(properties[key], map[string]any{}, resolve, adjust, inside, true).(map[string]any)
+				if len(filled) > 0 {
+					fields[key] = filled
 				}
-			}
-			complete := needs != nil
-			for _, name := range needs {
-				if text, isText := name.(string); !isText || !has(filled, text) {
-					complete = false
-				}
-			}
-			if len(filled) > 0 && (required[key] || needs == nil || complete) {
-				fields[key] = filled
 			}
 		}
 	}
@@ -512,14 +531,118 @@ func invalidLength(text string) int {
 	return length
 }
 
+// rowPlaces says where each row a reading kept sits once its list is numbered from 0, by the index it
+// was posted under, so the next reading finds each row's value.
+type rowPlaces struct {
+	keys map[string]*rowPlaces
+	rows *listPlaces
+}
+
+type listPlaces struct {
+	order []int
+	at    map[int]*rowPlaces
+}
+
+// placesOf gives the places of a reading's rows, before its lists are numbered from 0.
+func placesOf(value any) *rowPlaces {
+	switch v := value.(type) {
+	case *formRows:
+		indexes := make([]int, 0, len(v.byIndex))
+		for index := range v.byIndex {
+			indexes = append(indexes, index)
+		}
+		sort.Ints(indexes)
+		places := &listPlaces{order: indexes, at: map[int]*rowPlaces{}}
+		for _, index := range indexes {
+			if inner := placesOf(v.byIndex[index]); inner != nil {
+				places.at[index] = inner
+			}
+		}
+		return &rowPlaces{rows: places}
+	case map[string]any:
+		var keys map[string]*rowPlaces
+		for key, item := range v {
+			if inner := placesOf(item); inner != nil {
+				if keys == nil {
+					keys = map[string]*rowPlaces{}
+				}
+				keys[key] = inner
+			}
+		}
+		if keys != nil {
+			return &rowPlaces{keys: keys}
+		}
+	}
+	return nil
+}
+
+// placedSteps gives a name's steps with each index as the place its row has in the last reading,
+// whose rows are numbered from 0, so the row's value is found. A row the last reading did not keep
+// has no value, and reads as any row does.
+func placedSteps(steps []step, places *rowPlaces) []step {
+	at := places
+	placed := make([]step, len(steps))
+	for index, each := range steps {
+		placed[index] = each
+		switch each.kind {
+		case stepKey:
+			if at != nil && at.keys != nil {
+				at = at.keys[each.key]
+			} else {
+				at = nil
+			}
+		case stepIndex:
+			position := -1
+			var next *rowPlaces
+			if at != nil && at.rows != nil {
+				for order, posted := range at.rows.order {
+					if posted == each.index {
+						position = order
+					}
+				}
+				next = at.rows.at[each.index]
+			}
+			at = next
+			if position == -1 {
+				placed[index] = step{kind: stepItems}
+			} else if position != each.index {
+				placed[index] = step{kind: stepIndex, index: position}
+			}
+		default:
+			at = nil
+		}
+	}
+	return placed
+}
+
+// formWalk is how a reading finds each name's field: by the last reading's value, the mutations it
+// matches and what keywords read.
+type formWalk struct {
+	// value is the last reading, as the rules read it, or absent for the first.
+	value  any
+	adjust adjustFunc
+	// rows is where the last reading's rows sit.
+	rows *rowPlaces
+	read reader
+}
+
 // readFormData reads what a browser posts by a schema's types: names such as address.city or
 // items[0].name nest, a name given several times fills an array field, an empty string is absent, or
 // null for a nullable field, numbers and booleans are read from their text, and names the schema does
-// not describe are left out. So is a name with an index no smaller than the number of entries, and
-// one that would leave the lists more gaps than that number, since no form sends either. Names are
-// read in the order posted for a raw body, and in name order for url.Values, which keeps none.
-func readFormData(object any, entries []formEntry, resolve resolver) any {
+// not describe are left out. Each name is found as validating walks to it: every row and open value
+// under the mutations its own value brings, and a variant's field by the variant the value chooses.
+func readFormData(object any, entries []formEntry, resolve resolver, last formWalk) (any, *rowPlaces) {
 	result := map[string]any{}
+	here := &walk{value: last.value, from: 0, adjust: last.adjust}
+	find := func(steps []step) (location, bool) {
+		found, ok := locate(resolve, object, placedSteps(steps, last.rows), lookup{}, here)
+		if ok && last.read != nil {
+			if held := asMap(found.node); held != nil && len(readKeywords(held)) > 0 {
+				found.node = describeKeywords(held, last.read, found.around)
+			}
+		}
+		return found, ok
+	}
 
 	for _, each := range entries {
 		steps := formSteps(each.name)
@@ -530,7 +653,7 @@ func readFormData(object any, entries []formEntry, resolve resolver) any {
 		if skip {
 			continue
 		}
-		field, ok := locate(resolve, object, steps, lookup{}, nil)
+		field, ok := find(steps)
 		if !ok {
 			continue
 		}
@@ -542,18 +665,19 @@ func readFormData(object any, entries []formEntry, resolve resolver) any {
 				// A list's item is a value, so an empty one keeps its place.
 				setAt(result, steps, "", false)
 			} else {
-				keepRow(result, steps, object, resolve)
+				keepRow(result, steps, find, resolve)
 			}
 			continue
 		}
 		// A name given several times, or written tags[], fills an array field.
 		if resolved := resolveNode(field.node, resolve); resolved != nil && resolved["type"] == "array" && steps[len(steps)-1].kind != stepItems {
 			steps = append(append([]step{}, steps...), step{kind: stepItems})
-			if field, ok = locate(resolve, object, steps, lookup{}, nil); !ok {
+			if field, ok = find(steps); !ok {
 				continue
 			}
 		}
 		setAt(result, steps, readText(each.raw, fieldType(field.node, resolve)), false)
 	}
-	return settle(object, finishRows(result), resolve, nil, false)
+	places := placesOf(result)
+	return settle(object, finishRows(result), resolve, last.adjust, nil, false), places
 }
