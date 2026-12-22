@@ -203,6 +203,12 @@ func constraintsOf(value any, required bool, resolve resolver) FieldConstraints 
 		constraints.Min, constraints.Max, constraints.Step = rangeOf(rules)
 	case "array":
 		constraints.Multiple = true
+		if _, found := numberKeyword(rules, "minItems"); found {
+			constraints.MinItems = intPointer(rules["minItems"])
+		}
+		if _, found := numberKeyword(rules, "maxItems"); found {
+			constraints.MaxItems = intPointer(rules["maxItems"])
+		}
 	}
 	return constraints
 }

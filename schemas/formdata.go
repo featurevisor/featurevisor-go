@@ -14,6 +14,9 @@ import (
 
 var numberPattern = regexp.MustCompile(`^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$`)
 
+// integerPattern is what an integer field reads: a sign and digits, so 55.000 or 1e3 stay text its type refuses.
+var integerPattern = regexp.MustCompile(`^[+-]?\d+$`)
+
 // maxSafeInteger is the largest whole number a double holds exactly.
 const maxSafeInteger = 9007199254740991
 
@@ -77,7 +80,7 @@ func readText(raw string, kind string) any {
 	switch kind {
 	case "integer", "number":
 		text := trimmed(raw)
-		if !numberPattern.MatchString(text) {
+		if pattern := numberPattern; (kind == "integer" && !integerPattern.MatchString(text)) || (kind == "number" && !pattern.MatchString(text)) {
 			return raw
 		}
 		parsed, err := strconv.ParseFloat(text, 64)
@@ -110,112 +113,121 @@ const maxFormSteps = 256
 // maxFormName is the longest form name, or field path, kept for the next request.
 const maxFormName = 256
 
-// room is how many gaps the lists of a form may be left with, which no name can make more of.
-type room struct{ gaps int }
-
-// gapsOf gives the gaps a path leaves in the lists it passes and those it makes, before anything is set.
-func gapsOf(root map[string]any, steps []step) int {
-	gaps := 0
-	var at any = root
-	for _, s := range steps {
-		length := 0
-		if list, isList := at.([]any); isList {
-			length = len(list)
-		}
-		if s.kind == stepIndex && s.index > length {
-			gaps += s.index - length
-		}
-		switch s.kind {
-		case stepItems:
-			at = nil
-		case stepIndex:
-			list, _ := at.([]any)
-			if s.index < len(list) {
-				at = list[s.index]
-			} else {
-				at = nil
-			}
-		default:
-			at = asMap(at)[s.part()]
-		}
-	}
-	return gaps
+// isUnsafeKey is a key that leads to an object's prototype, which no name a form posts may reach.
+func isUnsafeKey(key string) bool {
+	return key == "__proto__" || key == "prototype" || key == "constructor"
 }
 
-// containerFor makes what a step leads into: a list for an index or an item, an object for a key.
-func containerFor(next step) any {
-	if next.kind == stepIndex || next.kind == stepItems {
-		return []any{}
-	}
-	return map[string]any{}
+// formRows is a list as it is read: its rows by index, then those [] or a repeated name add, in the order
+// they were posted. Its rows are numbered from 0 in that order once everything is read, so a form that
+// removed a row reads the rest.
+type formRows struct {
+	byIndex map[int]any
+	added   []any
 }
 
-// setIn sets a value at a path inside a container, making the objects and lists on the way, and
-// gives the container, which a list that grew is a new slice of. With keep, an existing value stays.
-func setIn(container any, steps []step, value any, keep bool) any {
-	s := steps[0]
-	last := len(steps) == 1
-	inner := func(existing any, has bool) any {
-		if last {
-			if keep && has && existing != absent {
+func isHolder(value any) bool {
+	if _, isRows := value.(*formRows); isRows {
+		return true
+	}
+	return asMap(value) != nil
+}
+
+// setAt sets a value at a path in the form read so far, making the objects and lists on the way. With
+// keep, an existing value stays. A path whose steps do not fit what is there, such as an index into an
+// object, sets nothing.
+func setAt(root map[string]any, steps []step, value any, keep bool) {
+	var holder any = root
+	for index, s := range steps {
+		last := index == len(steps)-1
+		child := func(existing any) any {
+			if isHolder(existing) {
 				return existing
 			}
-			return value
-		}
-		if _, isObject := objectKeyOf(existing); has && isObject {
-			return setIn(existing, steps[1:], value, keep)
-		}
-		return setIn(containerFor(steps[1]), steps[1:], value, keep)
-	}
-	switch holder := container.(type) {
-	case []any:
-		if s.kind == stepItems {
-			if last {
-				return append(holder, value)
+			if !last && (steps[index+1].kind == stepIndex || steps[index+1].kind == stepItems) {
+				return &formRows{byIndex: map[int]any{}}
 			}
-			return append(holder, setIn(containerFor(steps[1]), steps[1:], value, keep))
+			return map[string]any{}
 		}
-		if s.kind != stepIndex {
-			return holder
+		if rows, isRows := holder.(*formRows); isRows {
+			if s.kind == stepItems {
+				var made any = value
+				if !last {
+					made = child(nil)
+				}
+				rows.added = append(rows.added, made)
+				if last {
+					return
+				}
+				holder = made
+				continue
+			}
+			if s.kind != stepIndex {
+				return
+			}
+			existing, has := rows.byIndex[s.index]
+			if last {
+				if !keep || !has {
+					rows.byIndex[s.index] = value
+				}
+				return
+			}
+			made := child(existing)
+			rows.byIndex[s.index] = made
+			holder = made
+			continue
 		}
-		for len(holder) <= s.index {
-			holder = append(holder, absent)
+		if s.kind != stepKey {
+			return
 		}
-		existing := holder[s.index]
-		holder[s.index] = inner(existing, existing != absent)
-		return holder
+		object := holder.(map[string]any)
+		existing, has := object[s.key]
+		if last {
+			if !keep || !has {
+				object[s.key] = value
+			}
+			return
+		}
+		made := child(existing)
+		object[s.key] = made
+		holder = made
+	}
+}
+
+// finishRows gives a value as it was read, with each list's rows numbered from 0 in index order, then those added.
+func finishRows(value any) any {
+	switch v := value.(type) {
+	case *formRows:
+		indexes := make([]int, 0, len(v.byIndex))
+		for index := range v.byIndex {
+			indexes = append(indexes, index)
+		}
+		sort.Ints(indexes)
+		rows := make([]any, 0, len(indexes)+len(v.added))
+		for _, index := range indexes {
+			rows = append(rows, finishRows(v.byIndex[index]))
+		}
+		for _, row := range v.added {
+			rows = append(rows, finishRows(row))
+		}
+		return rows
 	case map[string]any:
-		if s.kind == stepItems {
-			return holder
+		for key, item := range v {
+			v[key] = finishRows(item)
 		}
-		key := s.part()
-		existing, has := holder[key]
-		holder[key] = inner(existing, has)
-		return holder
 	}
-	return container
+	return value
 }
 
-// setAt sets a value at a path in the form read so far, unless the path would leave the lists more
-// gaps than room has left, so a few names never fill millions of rows.
-func setAt(result map[string]any, steps []step, value any, left *room, keep bool) {
-	gaps := gapsOf(result, steps)
-	if gaps > left.gaps {
-		return
-	}
-	left.gaps -= gaps
-	setIn(result, steps, value, keep)
-}
-
-// keepRow keeps the row an empty input sits in, so the rows after it keep their indices.
-func keepRow(result map[string]any, steps []step, object any, resolve resolver, left *room) {
+// keepRow keeps the row an empty input sits in, so a row whose inputs were all empty is still posted.
+func keepRow(result map[string]any, steps []step, object any, resolve resolver) {
 	for end := len(steps) - 1; end >= 0; end-- {
 		if steps[end].kind != stepIndex {
 			continue
 		}
 		row := steps[:end+1]
 		if found, ok := locate(resolve, object, row, lookup{}, nil); ok && isObjectNode(resolveNode(found.node, resolve)) {
-			setAt(result, row, map[string]any{}, left, true)
+			setAt(result, row, map[string]any{}, true)
 			return
 		}
 	}
@@ -239,14 +251,9 @@ func settle(object any, value any, resolve resolver, above []any, absentRow bool
 		if rules != nil && rules["type"] == "array" {
 			items = rules["items"]
 		}
-		rows := isObjectNode(resolveNode(items, resolve))
-		settled := make([]any, 0, len(list))
-		for _, item := range list {
-			if item != absent {
-				settled = append(settled, settle(items, item, resolve, above, false))
-			} else if rows {
-				settled = append(settled, settle(items, map[string]any{}, resolve, above, false))
-			}
+		settled := make([]any, len(list))
+		for index, item := range list {
+			settled[index] = settle(items, item, resolve, above, false)
 		}
 		return settled
 	}
@@ -513,13 +520,12 @@ func invalidLength(text string) int {
 // read in the order posted for a raw body, and in name order for url.Values, which keeps none.
 func readFormData(object any, entries []formEntry, resolve resolver) any {
 	result := map[string]any{}
-	left := &room{gaps: len(entries)}
 
 	for _, each := range entries {
 		steps := formSteps(each.name)
 		skip := len(steps) == 0 || len(steps) > maxFormSteps
 		for _, s := range steps {
-			skip = skip || (s.kind == stepIndex && s.index >= len(entries))
+			skip = skip || (s.kind == stepKey && isUnsafeKey(s.key))
 		}
 		if skip {
 			continue
@@ -531,9 +537,12 @@ func readFormData(object any, entries []formEntry, resolve resolver) any {
 		if each.raw == "" {
 			// Clearing a nullable field is how a form sets it to null.
 			if takesNull(field.node, resolve, map[uintptr]bool{}) && fieldType(field.node, resolve) != "array" {
-				setAt(result, steps, nil, left, false)
+				setAt(result, steps, nil, false)
+			} else if steps[len(steps)-1].kind == stepIndex && !isObjectNode(resolveNode(field.node, resolve)) {
+				// A list's item is a value, so an empty one keeps its place.
+				setAt(result, steps, "", false)
 			} else {
-				keepRow(result, steps, object, resolve, left)
+				keepRow(result, steps, object, resolve)
 			}
 			continue
 		}
@@ -544,7 +553,7 @@ func readFormData(object any, entries []formEntry, resolve resolver) any {
 				continue
 			}
 		}
-		setAt(result, steps, readText(each.raw, fieldType(field.node, resolve)), left, false)
+		setAt(result, steps, readText(each.raw, fieldType(field.node, resolve)), false)
 	}
-	return settle(object, result, resolve, nil, false)
+	return settle(object, finishRows(result), resolve, nil, false)
 }

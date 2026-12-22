@@ -2615,7 +2615,7 @@
           "schema": "subscription"
         },
         {
-          "message": "Value at \"topics.1\" must be one of news, offers.",
+          "message": "Topics must be one of news, offers.",
           "path": [
             "topics",
             1
@@ -2625,7 +2625,8 @@
             "options": [
               "news",
               "offers"
-            ]
+            ],
+            "title": "Topics"
           },
           "schema": "subscription"
         },
@@ -2732,7 +2733,7 @@
             "Newsletter must be yes or no."
           ],
           "topics.1": [
-            "Value at \"topics.1\" must be one of news, offers."
+            "Topics must be one of news, offers."
           ],
           "notify.email": [
             "Value at \"notify.email\" must be a boolean (got number)."
@@ -2873,9 +2874,6 @@
         "greeting": "Hallo",
         "language": "dutch",
         "newsletter": true,
-        "notify": {
-          "email": true
-        },
         "topics": [
           "news"
         ]
@@ -2892,9 +2890,6 @@
         "greeting": "Hallo",
         "language": "dutch",
         "newsletter": true,
-        "notify": {
-          "email": true
-        },
         "topics": [
           "news"
         ]
@@ -2910,9 +2905,6 @@
         "amount": 1000,
         "country": "us",
         "newsletter": true,
-        "notify": {
-          "email": true
-        },
         "topics": [
           "news"
         ]
@@ -2928,9 +2920,6 @@
         "greeting": "Hallo",
         "language": "dutch",
         "newsletter": true,
-        "notify": {
-          "email": true
-        },
         "topics": [
           "news"
         ]
@@ -3139,12 +3128,81 @@
         ]
       ],
       "value": {
-        "amount": 1.5,
+        "amount": "1.5",
         "newsletter": false,
         "notify": {
           "email": false,
           "sms": false
         }
+      }
+    },
+    {
+      "schema": "booking",
+      "body": "rooms=55.000&deposit=1e3&rating=4.5",
+      "data": [
+        [
+          "rooms",
+          "55.000"
+        ],
+        [
+          "deposit",
+          "1e3"
+        ],
+        [
+          "rating",
+          "4.5"
+        ]
+      ],
+      "value": {
+        "rooms": "55.000",
+        "deposit": "1e3",
+        "rating": 4.5
+      }
+    },
+    {
+      "schema": "booking",
+      "body": "rooms= +2 &deposit=00500&rating=.5e1",
+      "data": [
+        [
+          "rooms",
+          "  2 "
+        ],
+        [
+          "deposit",
+          "00500"
+        ],
+        [
+          "rating",
+          ".5e1"
+        ]
+      ],
+      "value": {
+        "rooms": 2,
+        "deposit": 500,
+        "rating": 5
+      }
+    },
+    {
+      "schema": "booking",
+      "body": "rooms=5.&deposit=1,000&rating=4,5",
+      "data": [
+        [
+          "rooms",
+          "5."
+        ],
+        [
+          "deposit",
+          "1,000"
+        ],
+        [
+          "rating",
+          "4,5"
+        ]
+      ],
+      "value": {
+        "rooms": "5.",
+        "deposit": "1,000",
+        "rating": "4,5"
       }
     },
     {
@@ -3267,6 +3325,40 @@
     },
     {
       "schema": "subscription",
+      "body": "topics.0=&topics.3=news&topics=&topics=offers",
+      "data": [
+        [
+          "topics.0",
+          ""
+        ],
+        [
+          "topics.3",
+          "news"
+        ],
+        [
+          "topics",
+          ""
+        ],
+        [
+          "topics",
+          "offers"
+        ]
+      ],
+      "value": {
+        "topics": [
+          "",
+          "news",
+          "offers"
+        ],
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "subscription",
       "body": "readers.1.email=b&readers.0.email=a&readers.1.role=owner",
       "data": [
         [
@@ -3326,12 +3418,38 @@
             "email": "a",
             "role": "owner"
           },
-          {},
           {
             "email": "c"
           }
         ],
         "amount": 1,
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "subscription",
+      "body": "readers.4.email=&readers.9.email=b",
+      "data": [
+        [
+          "readers.4.email",
+          ""
+        ],
+        [
+          "readers.9.email",
+          "b"
+        ]
+      ],
+      "value": {
+        "readers": [
+          {},
+          {
+            "email": "b"
+          }
+        ],
         "newsletter": false,
         "notify": {
           "email": false,
@@ -3353,6 +3471,11 @@
         ]
       ],
       "value": {
+        "readers": [
+          {
+            "email": "a"
+          }
+        ],
         "amount": 1,
         "newsletter": false,
         "notify": {
@@ -3371,6 +3494,11 @@
         ]
       ],
       "value": {
+        "readers": [
+          {
+            "email": "a"
+          }
+        ],
         "newsletter": false,
         "notify": {
           "email": false,
@@ -3401,8 +3529,35 @@
       ],
       "value": {
         "labels": {
-          "colour": "red",
-          "__proto__": "x"
+          "colour": "red"
+        },
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "subscription",
+      "body": "labels[\"member.joined\"]=yes&labels.prototype=x&labels.constructor=y",
+      "data": [
+        [
+          "labels[\"member.joined\"]",
+          "yes"
+        ],
+        [
+          "labels.prototype",
+          "x"
+        ],
+        [
+          "labels.constructor",
+          "y"
+        ]
+      ],
+      "value": {
+        "labels": {
+          "member.joined": "yes"
         },
         "newsletter": false,
         "notify": {
@@ -3946,7 +4101,7 @@
         "missing": []
       },
       "excluded": false,
-      "startingValues": true,
+      "startingValues": false,
       "payload": null
     },
     "business": {
@@ -4575,10 +4730,10 @@
       },
       "progress": {
         "required": [
-          "home"
+          "home.city"
         ],
         "missing": [
-          "home"
+          "home.city"
         ]
       },
       "excluded": false,
@@ -4685,10 +4840,10 @@
       },
       "progress": {
         "required": [
-          "home"
+          "home.city"
         ],
         "missing": [
-          "home"
+          "home.city"
         ]
       },
       "excluded": false,
@@ -4763,7 +4918,9 @@
       "dependents": {
         "accountType": [
           "companyName",
-          "billing"
+          "billing",
+          "billing.country",
+          "billing.city"
         ]
       },
       "progress": {
@@ -4872,14 +5029,15 @@
       "dependents": {
         "accountType": [
           "companyName",
-          "billing"
+          "billing",
+          "billing.country",
+          "billing.city"
         ]
       },
       "progress": {
         "required": [
           "accountType",
           "companyName",
-          "billing",
           "billing.city",
           "guests.0.email"
         ],
@@ -4949,6 +5107,87 @@
       "excluded": false,
       "startingValues": {},
       "payload": {}
+    },
+    "membershipBusinessBilling": {
+      "path": "billing",
+      "fieldKeys": [
+        "city",
+        "country"
+      ],
+      "constraints": {
+        "city": {
+          "required": true,
+          "maxLength": 40
+        },
+        "country": {}
+      },
+      "options": {
+        "country": [
+          {
+            "value": "GB"
+          },
+          {
+            "value": "NL"
+          }
+        ]
+      },
+      "renderAs": "object",
+      "reads": [],
+      "annotations": {},
+      "hash": "iGzr9zF0dm",
+      "dependents": {},
+      "progress": {
+        "required": [
+          "city"
+        ],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": {
+        "country": "nl",
+        "city": 5
+      }
+    },
+    "membershipBilling": {
+      "path": "billing",
+      "fieldKeys": [
+        "city",
+        "country"
+      ],
+      "constraints": {
+        "city": {
+          "required": true,
+          "maxLength": 40
+        },
+        "country": {}
+      },
+      "options": {
+        "country": [
+          {
+            "value": "GB"
+          },
+          {
+            "value": "NL"
+          }
+        ]
+      },
+      "renderAs": "object",
+      "reads": [],
+      "annotations": {},
+      "hash": "iGzr9zF0dm",
+      "dependents": {},
+      "progress": {
+        "required": [
+          "city"
+        ],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": {
+        "city": 5
+      }
     },
     "booking": {
       "path": "",
@@ -5235,7 +5474,8 @@
         "address": {},
         "address.street": {},
         "readers": {
-          "multiple": true
+          "multiple": true,
+          "maxItems": 2
         },
         "referrer": {
           "minLength": 2
@@ -5292,9 +5532,6 @@
         "greeting": "Hallo",
         "language": "dutch",
         "newsletter": true,
-        "notify": {
-          "email": true
-        },
         "topics": [
           "news"
         ]
@@ -5523,6 +5760,61 @@
       },
       "excluded": false,
       "startingValues": null,
+      "payload": null
+    },
+    "orderInNl": {
+      "path": "",
+      "fieldKeys": [
+        "country",
+        "deposit",
+        "discount",
+        "documentKind",
+        "insured",
+        "payment",
+        "total"
+      ],
+      "constraints": {
+        "total": {
+          "min": 1500,
+          "step": 1
+        },
+        "deposit": {
+          "step": 1
+        },
+        "insured": {
+          "max": 5000,
+          "step": 1
+        },
+        "country": {},
+        "documentKind": {},
+        "payment": {},
+        "discount": {
+          "max": 20,
+          "step": 1
+        }
+      },
+      "options": {},
+      "renderAs": "object",
+      "reads": [
+        "payment",
+        "country"
+      ],
+      "annotations": {},
+      "hash": "zVQOjb769n",
+      "dependents": {
+        "payment": [
+          "discount"
+        ],
+        "country": [
+          "documentKind"
+        ]
+      },
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": {},
       "payload": null
     }
   },
@@ -5812,6 +6104,443 @@
       ]
     }
   ],
+  "viewFields": [
+    {
+      "schema": "register",
+      "input": {
+        "password": "lovelace1"
+      },
+      "field": "confirmPassword",
+      "value": "lovelace2",
+      "issues": [
+        {
+          "message": "Confirmation does not match the password",
+          "path": [],
+          "code": "refine",
+          "params": {
+            "refine": "passwordsDiffer",
+            "title": "Confirmation"
+          },
+          "schema": "register"
+        }
+      ]
+    },
+    {
+      "schema": "register",
+      "input": {
+        "password": "lovelace1"
+      },
+      "field": "confirmPassword",
+      "value": "lovelace1",
+      "issues": []
+    },
+    {
+      "schema": "register",
+      "input": {
+        "password": 5
+      },
+      "field": "confirmPassword",
+      "value": "lovelace2",
+      "issues": []
+    },
+    {
+      "schema": "register",
+      "input": {
+        "password": "short"
+      },
+      "field": "confirmPassword",
+      "value": "lovelace2",
+      "issues": [
+        {
+          "message": "Confirmation does not match the password",
+          "path": [],
+          "code": "refine",
+          "params": {
+            "refine": "passwordsDiffer",
+            "title": "Confirmation"
+          },
+          "schema": "register"
+        }
+      ]
+    },
+    {
+      "schema": "register",
+      "input": {
+        "password": "lovelace1",
+        "confirmPassword": "other"
+      },
+      "field": "password",
+      "value": "lovelace2",
+      "issues": []
+    },
+    {
+      "schema": "delivery",
+      "input": {
+        "city": "Delft",
+        "document": "passport"
+      },
+      "field": "insured",
+      "value": true,
+      "issues": [
+        {
+          "message": "A passport needs no insurance",
+          "path": [],
+          "code": "refine",
+          "params": {
+            "refine": "insuredDocument"
+          },
+          "schema": "delivery"
+        }
+      ]
+    },
+    {
+      "schema": "delivery",
+      "input": {
+        "city": "Delft",
+        "document": "id"
+      },
+      "field": "insured",
+      "value": true,
+      "issues": []
+    }
+  ],
+  "formsUnderMutations": {
+    "datafile": {
+      "schemaVersion": "4",
+      "revision": "1",
+      "segments": {
+        "business": {
+          "hash": "b1",
+          "conditions": [
+            {
+              "attribute": "accountType",
+              "operator": "equals",
+              "value": "business"
+            }
+          ]
+        }
+      },
+      "features": {},
+      "schemas": {
+        "checkout": {
+          "hash": "c1",
+          "type": "object",
+          "properties": {
+            "country": {
+              "type": "string"
+            },
+            "payment": {
+              "schema": "payment"
+            }
+          },
+          "required": [
+            "payment"
+          ],
+          "mutations": [
+            {
+              "key": "klarna",
+              "conditions": [
+                {
+                  "input": "country",
+                  "operator": "equals",
+                  "value": "de"
+                }
+              ],
+              "operations": [
+                {
+                  "op": "append",
+                  "path": [
+                    "properties",
+                    "payment",
+                    "oneOf"
+                  ],
+                  "value": {
+                    "type": "object",
+                    "properties": {
+                      "method": {
+                        "type": "string",
+                        "const": "klarna"
+                      },
+                      "birthDate": {
+                        "type": "string"
+                      },
+                      "newsletter": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "method",
+                      "birthDate"
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "payment": {
+          "hash": "p1",
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "method": {
+                  "type": "string",
+                  "const": "card"
+                },
+                "cardToken": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "method",
+                "cardToken"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "method": {
+                  "type": "string",
+                  "const": "paypal"
+                }
+              },
+              "required": [
+                "method"
+              ]
+            }
+          ],
+          "mutations": [
+            {
+              "key": "invoice",
+              "conditions": "business",
+              "operations": [
+                {
+                  "op": "append",
+                  "path": [
+                    "oneOf"
+                  ],
+                  "value": {
+                    "type": "object",
+                    "properties": {
+                      "method": {
+                        "type": "string",
+                        "const": "invoice"
+                      },
+                      "company": {
+                        "type": "string"
+                      },
+                      "seats": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "method",
+                      "company"
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "cases": [
+      {
+        "schema": "checkout",
+        "body": "payment.method=invoice&payment.company=Acme&payment.seats=5",
+        "context": {},
+        "value": {
+          "payment": {
+            "method": "invoice"
+          }
+        }
+      },
+      {
+        "schema": "checkout",
+        "body": "payment.method=invoice&payment.company=Acme&payment.seats=5",
+        "context": {
+          "accountType": "business"
+        },
+        "value": {
+          "payment": {
+            "method": "invoice",
+            "company": "Acme",
+            "seats": 5
+          }
+        }
+      },
+      {
+        "schema": "checkout",
+        "body": "country=de&payment.method=klarna&payment.birthDate=1990-01-31",
+        "context": {},
+        "value": {
+          "country": "de",
+          "payment": {
+            "method": "klarna",
+            "birthDate": "1990-01-31",
+            "newsletter": false
+          }
+        }
+      },
+      {
+        "schema": "checkout",
+        "body": "country=nl&payment.method=klarna&payment.birthDate=1990-01-31",
+        "context": {},
+        "value": {
+          "country": "nl",
+          "payment": {
+            "method": "klarna"
+          }
+        }
+      },
+      {
+        "schema": "payment",
+        "body": "method=invoice&company=Acme&seats=5",
+        "context": {
+          "accountType": "business"
+        },
+        "value": {
+          "method": "invoice",
+          "company": "Acme",
+          "seats": 5
+        }
+      }
+    ]
+  },
+  "openKeys": {
+    "datafile": {
+      "schemaVersion": "4",
+      "revision": "1",
+      "segments": {},
+      "features": {},
+      "schemas": {
+        "listing": {
+          "hash": "l1",
+          "type": "object",
+          "properties": {
+            "title": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "maxLength": 5
+              },
+              "required": [
+                "en"
+              ],
+              "messages": {
+                "en": {
+                  "required": "Write it in English at least"
+                },
+                "*": {
+                  "maxLength": "Keep it under {maxLength} characters"
+                }
+              }
+            }
+          },
+          "required": [
+            "title"
+          ]
+        }
+      }
+    },
+    "cases": [
+      {
+        "schema": "listing",
+        "value": {
+          "title": {}
+        },
+        "issues": [
+          {
+            "message": "Write it in English at least",
+            "path": [
+              "title",
+              "en"
+            ],
+            "code": "required",
+            "params": {
+              "key": "en"
+            },
+            "schema": "listing"
+          }
+        ]
+      },
+      {
+        "schema": "listing",
+        "value": {
+          "title": {
+            "en": "Houses"
+          }
+        },
+        "issues": [
+          {
+            "message": "Keep it under 5 characters",
+            "path": [
+              "title",
+              "en"
+            ],
+            "code": "maxLength",
+            "params": {
+              "maxLength": 5,
+              "length": 6
+            },
+            "schema": "listing"
+          }
+        ]
+      },
+      {
+        "schema": "listing",
+        "field": "title.en",
+        "issues": [
+          {
+            "message": "Write it in English at least",
+            "path": [],
+            "code": "required",
+            "params": {
+              "key": "en"
+            },
+            "schema": "listing"
+          }
+        ]
+      },
+      {
+        "schema": "listing",
+        "field": "title.en",
+        "value": "Houses",
+        "issues": [
+          {
+            "message": "Keep it under 5 characters",
+            "path": [],
+            "code": "maxLength",
+            "params": {
+              "maxLength": 5,
+              "length": 6
+            },
+            "schema": "listing"
+          }
+        ]
+      },
+      {
+        "schema": "listing",
+        "input": {
+          "title": {}
+        },
+        "field": "title.en",
+        "issues": [
+          {
+            "message": "Write it in English at least",
+            "path": [],
+            "code": "required",
+            "params": {
+              "key": "en"
+            },
+            "schema": "listing"
+          }
+        ]
+      }
+    ]
+  },
   "translations": [
     {
       "schema": "signUp",

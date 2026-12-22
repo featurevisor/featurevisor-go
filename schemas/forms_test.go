@@ -303,8 +303,8 @@ func TestAFormPostedByABrowserReadsByTheTypesOfItsFields(t *testing.T) {
 	if got := s.Get("signup").FromFormData(url.Values{"amount": {"12345678901234567890"}}); canonical(child(got, "amount")) != `"12345678901234567890"` {
 		t.Fatalf("amount %v", canonical(got))
 	}
-	// Few names never fill millions of rows.
-	if got := s.Get("signup").FromFormData(url.Values{"guests.5000000.name": {"x"}, "email": {"a"}}); child(got, "guests") != nil && len(child(got, "guests").([]any)) != 0 {
+	// Rows are numbered from 0 in index order, so a far index fills no millions of rows.
+	if got := s.Get("signup").FromFormData(url.Values{"guests.5000000.name": {"x"}, "email": {"a"}}); canonical(child(got, "guests")) != `[{"name":"x"}]` {
 		t.Fatalf("rows %v", canonical(got))
 	}
 }

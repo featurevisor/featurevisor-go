@@ -95,7 +95,7 @@ func codes(result Result) []Code {
 }
 
 func TestContextAModuleAddsReachesMutationsIssueEntriesAndViewsAsItReachesFlags(t *testing.T) {
-	schemas := `{"signUp":{"hash":"s1","type":"object","properties":{"taxId":{"type":"string"},"name":{"type":"string"}},` +
+	schemas := `{"signUp":{"hash":"s1","type":"object","properties":{"taxId":{"type":"string"},"name":{"type":"string"}},"required":[],` +
 		`"mutations":[{"key":"dutch","conditions":[{"attribute":"country","operator":"equals","value":"nl"}],"operations":[{"op":"appendUnique","path":["required"],"value":"taxId"}]}],` +
 		`"issues":[{"key":"noAda","conditions":["dutch",{"input":"name","operator":"equals","value":"Ada"}],"path":"name","message":"Pick another name"}]}}`
 	datafile := `{"schemaVersion":"4","revision":"1","features":{},"variables":{},` +

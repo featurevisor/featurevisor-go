@@ -199,3 +199,57 @@ func TestNestedAndWrittenOutFormMessagesWordTheSameField(t *testing.T) {
 		}
 	}
 }
+
+func TestFixtureViewFieldsRunTheEntriesAroundThem(t *testing.T) {
+	for _, testCase := range readBuiltExpectations(t).ViewFields {
+		s := New(builtInstance(t, nil))
+		result := s.Get(testCase.Schema).WithInput(testCase.Input).Field(testCase.Field).Validate(testCase.Value)
+		issues := result.Issues
+		if issues == nil {
+			issues = []Issue{}
+		}
+		if actual := jsonOf(t, issues); canonical(actual) != canonical(testCase.Issues) {
+			t.Fatalf("%s %s %v\nactual:   %v\nexpected: %v", testCase.Schema, testCase.Field, canonical(testCase.Input), canonical(actual), canonical(testCase.Issues))
+		}
+	}
+}
+
+func TestFixtureFormsReadUnderMutations(t *testing.T) {
+	forms := readBuiltExpectations(t).FormsUnderMutations
+	level := featurevisor.LogLevelFatal
+	for _, testCase := range forms.Cases {
+		s := New(featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{Datafile: string(forms.Datafile), LogLevel: &level}))
+		actual := s.Get(testCase.Schema).FromFormData(testCase.Body, ValidateOptions{Context: testCase.Context})
+		if canonical(actual) != canonical(testCase.Value) {
+			t.Fatalf("%s %s %v\nactual:   %v\nexpected: %v", testCase.Schema, testCase.Body, testCase.Context, canonical(actual), canonical(testCase.Value))
+		}
+	}
+}
+
+func TestFixtureOpenKeysAreWordedByTheirOwnKey(t *testing.T) {
+	open := readBuiltExpectations(t).OpenKeys
+	level := featurevisor.LogLevelFatal
+	s := New(featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{Datafile: string(open.Datafile), LogLevel: &level}))
+	for _, testCase := range open.Cases {
+		handle := s.Get(testCase.Schema)
+		if testCase.Field != "" {
+			if testCase.Input != nil {
+				handle = handle.WithInput(testCase.Input)
+			}
+			handle = handle.Field(testCase.Field)
+		}
+		var result Result
+		if testCase.Value == nil && testCase.Field != "" {
+			result = handle.Validate(nil)
+		} else {
+			result = handle.Validate(testCase.Value)
+		}
+		issues := result.Issues
+		if issues == nil {
+			issues = []Issue{}
+		}
+		if actual := jsonOf(t, issues); canonical(actual) != canonical(testCase.Issues) {
+			t.Fatalf("%v %s\nactual:   %v\nexpected: %v", testCase, testCase.Field, canonical(actual), canonical(testCase.Issues))
+		}
+	}
+}

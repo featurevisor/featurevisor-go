@@ -105,5 +105,11 @@ func constraintsMap(c schemas.FieldConstraints) map[string]interface{} {
 	if c.Multiple {
 		constraints["multiple"] = true
 	}
+	if c.MinItems != nil {
+		constraints["minItems"] = *c.MinItems
+	}
+	if c.MaxItems != nil {
+		constraints["maxItems"] = *c.MaxItems
+	}
 	return constraints
 }

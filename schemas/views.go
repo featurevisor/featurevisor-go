@@ -120,6 +120,63 @@ func adjustOnce(adjust adjustFunc, known *adjusted) adjustFunc {
 // alwaysMatch matches the mutations that always apply, for what describes a schema without an input.
 func alwaysMatch(conditions any, _ featurevisor.ConditionReader) bool { return conditions == "*" }
 
+// holdsEntries reports whether a schema has issues entries at any depth, or a mutation that writes them, through references too.
+func holdsEntries(object any, resolve resolver) bool {
+	return someNode(object, resolve, func(each node) bool {
+		if entries, _ := asList(each["issues"]); len(entries) > 0 {
+			return true
+		}
+		mutations, _ := asList(each["mutations"])
+		for _, item := range mutations {
+			operations, _ := asList(asMap(item)["operations"])
+			for _, operation := range operations {
+				path, _ := asList(asMap(operation)["path"])
+				if contains2(path, "issues") {
+					return true
+				}
+			}
+		}
+		return false
+	})
+}
+
+func contains2(list []any, wanted any) bool {
+	for _, item := range list {
+		if item == wanted {
+			return true
+		}
+	}
+	return false
+}
+
+// readsInputCondition reports whether conditions read the value at their node, through input or a valueFrom that reads it.
+func readsInputCondition(conditions any) bool {
+	found := false
+	inputsOf(conditions, func(string) { found = true })
+	return found
+}
+
+// contextOnly gives a matcher for what describes a schema without an input: conditions that read the
+// input do not match, and those that read only the context, or nothing, as *, are answered.
+func contextOnly(match matcher) matcher {
+	return func(conditions any, input featurevisor.ConditionReader) bool {
+		return !readsInputCondition(conditions) && match(conditions, input)
+	}
+}
+
+// contextMutates reports whether a schema has mutations, at any depth and through references, whose conditions read the context alone.
+func contextMutates(object any, resolve resolver) bool {
+	return someNode(object, resolve, func(each node) bool {
+		mutations, _ := asList(each["mutations"])
+		for _, item := range mutations {
+			if mutation := asMap(item); mutation != nil && mutation["conditions"] != "*" && !readsInputCondition(mutation["conditions"]) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 // alwaysChanges reports whether a schema has mutations that always apply, at any depth, which the build could not apply itself.
 func alwaysChanges(object any, resolve resolver) bool {
 	return someNode(object, resolve, func(each node) bool {
@@ -899,6 +956,102 @@ func dependentsOf(object any, resolve resolver) map[string][]string {
 		})
 	}
 	visit(object, "", nil, nil)
+	// An optional object left with no values once read is not there, so each field inside one
+	// decides whether its own fields are asked for, at every depth.
+	holdsObjectField := func(field any) bool {
+		target := asMap(field)
+		if target != nil {
+			if _, isReference := target["schema"].(string); isReference {
+				target = asMap(referenceOf(target, resolve))
+			}
+		}
+		_, hasOneOf := asList(target["oneOf"])
+		return target != nil && (target["type"] == "object" || asMap(target["properties"]) != nil || hasOneOf)
+	}
+	var ownFields func(current any, seen []string, found *[]string)
+	ownFields = func(current any, seen []string, found *[]string) {
+		held := asMap(current)
+		if held == nil {
+			return
+		}
+		if key, isReference := asString(held["schema"]); isReference {
+			if !contains(seen, key) {
+				ownFields(referenceOf(held, resolve), append(append([]string{}, seen...), key), found)
+			}
+			return
+		}
+		for _, name := range sortedKeys(asMap(held["properties"])) {
+			if !contains(*found, name) {
+				*found = append(*found, name)
+			}
+		}
+		branches, _ := asList(held["oneOf"])
+		for _, branch := range branches {
+			ownFields(branch, seen, found)
+		}
+	}
+	childPath := func(at string, name string, many string) string {
+		switch {
+		case name != "":
+			return joinRead(at, name)
+		case many == "[]":
+			return at + "[]"
+		case many != "":
+			return joinRead(at, many)
+		}
+		return at
+	}
+	var inside func(current any, at string, seen []string, found *[]string)
+	inside = func(current any, at string, seen []string, found *[]string) {
+		held := asMap(current)
+		if held == nil {
+			return
+		}
+		if key, isReference := asString(held["schema"]); isReference {
+			if !contains(seen, key) {
+				inside(referenceOf(held, resolve), at, append(append([]string{}, seen...), key), found)
+			}
+			return
+		}
+		childrenOf(held, func(child any, name string, many string) bool {
+			path := childPath(at, name, many)
+			if (name != "" || many != "") && !contains(*found, path) {
+				*found = append(*found, path)
+			}
+			inside(child, path, seen, found)
+			return true
+		})
+	}
+	var optionals func(current any, at string, seen []string)
+	optionals = func(current any, at string, seen []string) {
+		held := asMap(current)
+		if held == nil {
+			return
+		}
+		if key, isReference := asString(held["schema"]); isReference {
+			if !contains(seen, key) {
+				optionals(referenceOf(held, resolve), at, append(append([]string{}, seen...), key))
+			}
+			return
+		}
+		childrenOf(held, func(child any, name string, many string) bool {
+			path := childPath(at, name, many)
+			if name != "" && holdsObjectField(child) {
+				own := []string{}
+				ownFields(child, seen, &own)
+				found := []string{}
+				inside(child, path, seen, &found)
+				for _, read := range found {
+					for _, field := range own {
+						add(read, joinRead(path, field))
+					}
+				}
+			}
+			optionals(child, path, seen)
+			return true
+		})
+	}
+	optionals(object, "", nil)
 	// Entries judge no shape themselves, so one pass over what the rest can change is enough.
 	shaped := make(map[string][]string, len(index))
 	for changed, fields := range index {
@@ -996,6 +1149,37 @@ type Progress struct {
 	Missing []string `json:"missing"`
 }
 
+func isEmptyList(value any) bool {
+	list, isList := value.([]any)
+	return isList && len(list) == 0
+}
+
+// isChoice reports whether a value is one of a field's choices now, or the field has none. A list of
+// choices is, while one of its items still is.
+func isChoice(field any, value any, resolve resolver) bool {
+	options := optionsOf(field, resolve)
+	if len(options) == 0 {
+		return true
+	}
+	offered := func(item any) bool {
+		for _, option := range options {
+			if same(option.Value, item) {
+				return true
+			}
+		}
+		return false
+	}
+	if list, isList := value.([]any); isList {
+		for _, item := range list {
+			if offered(item) {
+				return true
+			}
+		}
+		return false
+	}
+	return offered(value)
+}
+
 // progressOf gives the fields required now in a value, by dots with each row's index, with each
 // node's matching mutations applied for the value at it, inside the objects and rows the value
 // holds, and those of them without a value. A field that is absent is not there, as validation reads it.
@@ -1051,19 +1235,29 @@ func progressOf(object any, value any, adjust adjustFunc, resolve resolver) Prog
 			return
 		}
 		properties := asMap(resolvedNode["properties"])
-		for _, need := range requiredKeys(resolvedNode, values) {
-			if isExcluded(properties[need.key]) {
+		keys := requiredKeys(resolvedNode, values)
+		asked := map[string]bool{}
+		for _, need := range keys {
+			asked[need.key] = true
+			field := properties[need.key]
+			// An object is no field to fill: its own required fields are, below.
+			if isExcluded(field) || holdsObject(field, resolve) {
 				continue
 			}
 			path := joinRead(at, need.key)
 			progress.Required = append(progress.Required, path)
-			if _, found := values[need.key]; !found {
+			given, found := values[need.key]
+			if !found || isEmptyList(given) || !isChoice(field, given, resolve) {
 				progress.Missing = append(progress.Missing, path)
 			}
 		}
+		// A required object nothing was entered for counts what it asks for.
 		for _, name := range sortedKeys(properties) {
+			field := properties[name]
 			if given, found := values[name]; found {
-				visit(properties[name], joinRead(at, name), given, followed, depth+1)
+				visit(field, joinRead(at, name), given, followed, depth+1)
+			} else if asked[name] && !isExcluded(field) && holdsObject(field, resolve) {
+				visit(field, joinRead(at, name), map[string]any{}, followed, depth+1)
 			}
 		}
 	}

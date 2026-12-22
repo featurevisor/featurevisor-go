@@ -259,7 +259,7 @@ func TestThePatternCacheIsBoundedAndHoldsFailures(t *testing.T) {
 func TestAViewFollowsTheInstancesContext(t *testing.T) {
 	level := featurevisor.LogLevelError
 	f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{LogLevel: &level, Datafile: testDatafile("1", `{
-	  "subject": {"hash": "s", "type": "object", "properties": {"taxId": {"type": "string"}},
+	  "subject": {"hash": "s", "type": "object", "properties": {"taxId": {"type": "string"}}, "required": [],
 	    "mutations": [{"key": "pro", "conditions": [{"attribute": "plan", "operator": "equals", "value": "pro"}],
 	      "operations": [{"op": "appendUnique", "path": ["required"], "value": "taxId"}]}]}}`)})
 	taxId := New(f).Get("subject").WithInput(map[string]any{}).Field("taxId")

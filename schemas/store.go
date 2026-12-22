@@ -79,6 +79,44 @@ type useNode struct {
 	node      node
 }
 
+// unknownConditions is what a node's conditions hold that the SDK does not know, with the node its address names.
+type unknownConditions struct {
+	node  node
+	found string
+}
+
+// schemaReaders are the readers a schema's conditions take, whose names say which leaves the SDK knows.
+var schemaReaders = map[string]featurevisor.ConditionReader{"input": func(string) (interface{}, bool) { return nil, false }}
+
+// unsupported gives the first construct in a node's mutations' and issues entries' conditions that the SDK
+// does not know, or empty. Such conditions would not match, so a rule that tightens what the node accepts
+// would let through what it refuses: the node fails closed instead. An SDK that cannot say leaves them be.
+func (s *store) unsupported(object node) string {
+	if s.api.FindUnsupportedCondition == nil {
+		return ""
+	}
+	address := identity(object)
+	s.mu.Lock()
+	cached, found := s.unknownConditions.get(address)
+	s.mu.Unlock()
+	if found {
+		return cached.found
+	}
+	construct := ""
+	for _, name := range []string{"mutations", "issues"} {
+		list, _ := asList(object[name])
+		for _, item := range list {
+			if entry := asMap(item); entry != nil && construct == "" {
+				construct = s.api.FindUnsupportedCondition(entry["conditions"], schemaReaders)
+			}
+		}
+	}
+	s.mu.Lock()
+	s.unknownConditions.put(address, unknownConditions{node: object, found: construct})
+	s.mu.Unlock()
+	return construct
+}
+
 // store is what a Schemas instance reads through its Featurevisor instance: the
 // module API, and schemas compiled by the entry the datafile holds, so a
 // datafile that changes one compiles it again and references resolve at call time.
@@ -97,8 +135,10 @@ type store struct {
 	// from one call to the next, and their validators are found again.
 	mutated mutatedMemo
 	// uses holds what each reference with overrides leads to, and known what each oneOf's branches came to.
-	uses  nodeMemo[useNode]
-	known nodeMemo[*knownVariants]
+	// unknown holds each node's unsupported conditions, found once.
+	unknownConditions nodeMemo[unknownConditions]
+	uses              nodeMemo[useNode]
+	known             nodeMemo[*knownVariants]
 	// facts are what each schema's rules say of it, worked out once per datafile, and read on every validation.
 	factsMu sync.RWMutex
 	facts   map[string]*schemaFacts
@@ -162,6 +202,7 @@ func newStore(f *featurevisor.Featurevisor) *store {
 		s.compiled.rotate()
 		s.mutated.rotate()
 		s.uses.rotate()
+		s.unknownConditions.rotate()
 		s.known.rotate()
 		s.mu.Unlock()
 		s.factsMu.Lock()
@@ -486,7 +527,7 @@ func (s *store) fail(failed failure) {
 		return
 	}
 	// A pattern fails alike in every schema, so it is reported once whichever carries it.
-	id, _ := json.Marshal([]string{failed.code, failed.schema, failed.pattern, failed.check, failed.keyword, failed.format, failed.read})
+	id, _ := json.Marshal([]string{failed.code, failed.schema, failed.pattern, failed.check, failed.keyword, failed.format, failed.read, failed.construct})
 	if !s.once(string(id)) {
 		return
 	}
@@ -502,6 +543,11 @@ func (s *store) fail(failed failure) {
 		diagnostic.Message = fmt.Sprintf("Check %s of schema %s threw or rejected, so the value it checks fails closed.", quote(failed.check), name)
 		diagnostic.Details = map[string]interface{}{"schemaKey": failed.schema, "check": failed.check, "path": failed.path}
 	case "schema_keyword_unsupported":
+		if failed.construct != "" {
+			diagnostic.Message = fmt.Sprintf("Schema %s has conditions with %s, which this release of the SDK does not read, so the values they apply to fail closed rather than pass a rule that would refuse them. Upgrade the SDK, or keep the conditions out of what this application's target delivers.", name, failed.construct)
+			diagnostic.Details = map[string]interface{}{"schemaKey": failed.schema, "keyword": "conditions", "construct": failed.construct}
+			break
+		}
 		what := "keyword " + quote(failed.keyword)
 		details := map[string]interface{}{"schemaKey": failed.schema, "keyword": failed.keyword}
 		if failed.format != "" {
@@ -538,7 +584,7 @@ func (s *store) reportMissing(key string) {
 
 // schemaFacts are what a schema's rules say of it, each worked out once per datafile and read without a lock.
 type schemaFacts struct {
-	values, input, always, context fact
+	values, input, always, context, mutations, contextMutates, entries fact
 }
 
 // fact is one answer: unknown, or no or yes.
@@ -585,6 +631,23 @@ func (s *store) readsValues(key string) bool {
 // readsInput reports whether a schema can read a value otherwise than as given: an excluded field, a blank one or trimmed text.
 func (s *store) readsInput(key string) bool {
 	return s.factsOf(key).input.get(func() bool { return readsInput(s.entry(key), s) })
+}
+
+// holdsMutations reports whether a schema has mutations at any depth, so its form data is read again under what it read.
+func (s *store) holdsMutations(key string) bool {
+	return s.factsOf(key).mutations.get(func() bool {
+		return someNode(s.entry(key), s, func(each node) bool { return hasMutations(each) })
+	})
+}
+
+// holdsEntries reports whether a schema has issues entries, which a view's field judges on the whole input.
+func (s *store) holdsEntries(key string) bool {
+	return s.factsOf(key).entries.get(func() bool { return holdsEntries(s.entry(key), s) })
+}
+
+// contextMutates reports whether a schema has mutations whose conditions read the context alone, which a handle outside a view applies.
+func (s *store) contextMutates(key string) bool {
+	return s.factsOf(key).contextMutates.get(func() bool { return contextMutates(s.entry(key), s) })
 }
 
 // alwaysChanges reports whether a schema has mutations that always apply, which a handle outside a view describes it with.
@@ -758,7 +821,9 @@ func locate(resolve resolver, root any, steps []step, start lookup, w *walk) (lo
 			}
 			if property, found := properties[s.key]; found {
 				current = property
-				excluded = excluded || isExcluded(property)
+				// A view that starts at a field has no input for what is around it, so only what is inside
+				// it can say the field does not apply, and it is judged rather than let through.
+				excluded = excluded || (isExcluded(property) && (w == nil || index >= w.from))
 				mpath = append(mpath, s.key)
 			} else if additional := asMap(object["additionalProperties"]); additional != nil {
 				current = additional

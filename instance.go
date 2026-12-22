@@ -3,6 +3,7 @@ package featurevisor
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -724,6 +725,21 @@ func (i *Featurevisor) getModuleApi(module *FeaturevisorModule) FeaturevisorModu
 		},
 		Read: func(request PackageEvaluationRequest, body func(scope PackageEvaluationScope)) {
 			i.readPackage(request, body, module)
+		},
+		FindUnsupportedCondition: func(conditions interface{}, readers map[string]ConditionReader) string {
+			if raw, isText := conditions.(string); isText {
+				// Text that is no JSON, such as a segment's key, is a construct every SDK knows.
+				trimmed := strings.TrimSpace(raw)
+				if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") && !strings.HasPrefix(trimmed, "\"") {
+					return ""
+				}
+				parsed, err := i.instanceEvaluationDataProvider.parseExpression(trimmed)
+				if err != nil {
+					return ""
+				}
+				conditions = parsed
+			}
+			return findUnsupportedCondition(conditions, readers)
 		},
 		MatchConditions: func(conditions interface{}, context Context, options ...MatchConditionsOptions) bool {
 			matchOptions := MatchConditionsOptions{}

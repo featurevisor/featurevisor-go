@@ -74,6 +74,32 @@ type builtExpectations struct {
 		Value    any             `json:"value"`
 		Issues   []any           `json:"issues"`
 	} `json:"updates"`
+	ViewFields []struct {
+		Schema string `json:"schema"`
+		Input  any    `json:"input"`
+		Field  string `json:"field"`
+		Value  any    `json:"value"`
+		Issues []any  `json:"issues"`
+	} `json:"viewFields"`
+	FormsUnderMutations struct {
+		Datafile json.RawMessage `json:"datafile"`
+		Cases    []struct {
+			Schema  string               `json:"schema"`
+			Body    string               `json:"body"`
+			Context featurevisor.Context `json:"context"`
+			Value   any                  `json:"value"`
+		} `json:"cases"`
+	} `json:"formsUnderMutations"`
+	OpenKeys struct {
+		Datafile json.RawMessage `json:"datafile"`
+		Cases    []struct {
+			Schema string `json:"schema"`
+			Field  string `json:"field"`
+			Input  any    `json:"input"`
+			Value  any    `json:"value"`
+			Issues []any  `json:"issues"`
+		} `json:"cases"`
+	} `json:"openKeys"`
 	Codes struct {
 		Issues   []string `json:"issues"`
 		RenderAs []string `json:"renderAs"`
@@ -149,6 +175,12 @@ func constraintsMap(c FieldConstraints) map[string]any {
 	if c.Multiple {
 		object["multiple"] = true
 	}
+	if c.MinItems != nil {
+		object["minItems"] = *c.MinItems
+	}
+	if c.MaxItems != nil {
+		object["maxItems"] = *c.MaxItems
+	}
 	return object
 }
 
@@ -194,6 +226,9 @@ func TestBuiltDatafileDescribesFieldsAsJavaScriptDoes(t *testing.T) {
 		"subscription": s.Get("subscription"), "subscriptionReader": s.Get("subscription").Field("readers[]"),
 		"subscriptionNotify": s.Get("subscription").Field("notify"),
 		"order":              order, "dutchOrder": dutchOrder, "dutchOrderKind": dutchOrder.Field("documentKind"),
+		"membershipBusinessBilling": memberBusiness.Field("billing").WithInput(map[string]any{"country": "nl", "city": 5}),
+		"membershipBilling":         s.Get("membership").Field("billing").WithInput(map[string]any{"city": 5}),
+		"orderInNl":                 New(builtInstance(t, featurevisor.Context{"country": "nl"})).Get("order"),
 	}
 	if len(handles) != len(members) {
 		t.Fatalf("the fixture describes %d handles, and the test builds %d", len(members), len(handles))

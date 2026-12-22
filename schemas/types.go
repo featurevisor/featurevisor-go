@@ -288,6 +288,9 @@ type FieldConstraints struct {
 	Step *float64 `json:"step,omitempty"`
 	// Multiple is whether the field is a list, as a multiple select is.
 	Multiple bool `json:"multiple,omitempty"`
+	// MinItems and MaxItems are a list's limits, so an add button can stop at the limit and a counter say "3 of 20".
+	MinItems *int `json:"minItems,omitempty"`
+	MaxItems *int `json:"maxItems,omitempty"`
 }
 
 // Attributes gives the constraints as HTML attributes, only those set.

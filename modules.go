@@ -49,6 +49,13 @@ type FeaturevisorModuleApi struct {
 	// cannot be answered, such as a dependency cycle, reports evaluation_error and
 	// does not match.
 	MatchConditions func(conditions interface{}, context Context, options ...MatchConditionsOptions) bool
+	// FindUnsupportedCondition gives the first construct in conditions this SDK
+	// does not know, such as an operator from a newer release, in words, or an
+	// empty string when it knows them all, with the leaves readers name known
+	// too. Conditions given as JSON text are parsed. MatchConditions answers such
+	// conditions as not matching, so a package whose conditions tighten what it
+	// accepts asks this first, to fail closed instead. It reports nothing.
+	FindUnsupportedCondition func(conditions interface{}, readers map[string]ConditionReader) string
 	// Evaluate answers for a package's own entry as a getter answers for a
 	// flag, through every phase. The request's context is merged over the
 	// instance's, and every module's BeforeEvaluation runs in registration order

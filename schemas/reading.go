@@ -35,6 +35,31 @@ func isBlank(value any) bool {
 // isExcluded reports whether a node is left out of its object, whatever its value is.
 func isExcluded(object any) bool { return child(object, "excluded") == true }
 
+// holdsObject reports whether a field holds an object: its own, a schema's it references, or a nullable one's.
+func holdsObject(field any, resolve resolver) bool {
+	resolved := resolveNode(field, resolve)
+	if resolved == nil {
+		return false
+	}
+	return isObjectNode(resolved) || variantsOf(resolved, resolve) != nil || isObjectNode(nonNullBranch(resolved, resolve, nil))
+}
+
+// hasObjectField reports whether a node has a field that holds an object, which is absent when it is left with no values.
+func hasObjectField(object node, resolve resolver) bool {
+	for _, field := range asMap(object["properties"]) {
+		if holdsObject(field, resolve) {
+			return true
+		}
+	}
+	return false
+}
+
+// isEmptyObject reports whether a value is an object with no values, as an optional object nobody filled in is once read.
+func isEmptyObject(value any) bool {
+	object, isObject := value.(map[string]any)
+	return isObject && len(object) == 0
+}
+
 // readsDifferently reports whether a node's own keywords change how a value is read.
 func readsDifferently(object node) bool {
 	return has(object, "excluded") || object["blank"] == "absent" || object["trim"] == true
@@ -68,7 +93,7 @@ func readsInput(object any, resolve resolver) bool {
 		return false
 	}
 	return someNode(object, resolve, func(each node) bool {
-		if readsDifferently(each) || variantsOf(each, resolve) != nil {
+		if readsDifferently(each) || hasObjectField(each, resolve) || variantsOf(each, resolve) != nil {
 			return true
 		}
 		for _, write := range writesOf(each, resolve) {
@@ -231,9 +256,10 @@ func (g *reading) fieldsOf(object node, value map[string]any, depth int) any {
 	properties := asMap(object["properties"])
 	additional := object["additionalProperties"]
 	var copied map[string]any
+	var required map[string]bool
 	for key, given := range value {
-		field, listed := properties[key]
-		if !listed {
+		field, own := properties[key]
+		if !own {
 			field = additional
 		}
 		if asMap(field) == nil {
@@ -243,7 +269,17 @@ func (g *reading) fieldsOf(object node, value map[string]any, depth int) any {
 		var found any
 		if !absent {
 			found = g.readAt(field, given, depth, 0)
-			if identical(found, given) {
+			// An optional object left with no values, as a form's untouched group is, is not there.
+			if own && isEmptyObject(found) && holdsObject(field, g.resolve) {
+				if required == nil {
+					required = map[string]bool{}
+					for _, need := range requiredKeys(object, value) {
+						required[need.key] = true
+					}
+				}
+				absent = !required[key]
+			}
+			if !absent && identical(found, given) {
 				continue
 			}
 		}

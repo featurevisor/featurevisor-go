@@ -31,6 +31,9 @@ type run struct {
 	following []followed
 	// match answers conditions in the schema's package evaluation, with the context its modules leave.
 	match matcher
+	// entriesAbove, when set, reports only the issue entries of the objects above this depth, for a
+	// field of a view, which judges the entries around it on the whole input and its own below it.
+	entriesAbove int
 	// matching is the evaluation conditions are asked in, which match is made from when one first is.
 	matching featurevisor.PackageEvaluationScope
 	// facts are what the schema's rules say of it, worked out once per datafile.
@@ -172,7 +175,9 @@ type failure struct {
 	keyword string
 	format  string
 	read    string
-	err     error
+	// construct names a condition the SDK does not know, under keyword "conditions".
+	construct string
+	err       error
 }
 
 // resolver gives the schemas of the current datafile by key, compiled, and what compiling a node reads.
@@ -189,6 +194,8 @@ type resolver interface {
 	// variants gives what a oneOf's branches came to, made again once a branch leads to another schema.
 	variants(object node, valid func(*knownVariants) bool, build func() *knownVariants) *knownVariants
 	fail(failed failure)
+	// unsupported gives the first construct in the conditions of a node's mutations and issues entries that the SDK does not know, or empty.
+	unsupported(object node) string
 	pattern(source string) *regexp.Regexp
 }
 
@@ -221,12 +228,16 @@ func reportOwn(r *run, at position, code Code, params map[string]any, ownMessage
 		return
 	}
 	// The field's title, so a message can say {title} is required.
-	if at.title != "" {
+	title := at.title
+	if title == "" {
+		title = at.listTitle
+	}
+	if title != "" {
 		withTitle := make(map[string]any, len(params)+1)
 		for key, value := range params {
 			withTitle[key] = value
 		}
-		withTitle["title"] = at.title
+		withTitle["title"] = title
 		params = withTitle
 	}
 	message := chooseMessage(code, params, at, r.sources, ownMessage)
@@ -814,8 +825,13 @@ func compileArray(object node, resolve resolver) typedValidator {
 			}
 		}
 		mpath := pushStrings(at.mpath, "[]")
+		// An item without a title of its own is about the list, so it takes the list's.
+		listTitle := at.title
+		if listTitle == "" {
+			listTitle = at.listTitle
+		}
 		for index, item := range list {
-			itemAt := position{path: pushPath(at.path, index), lookup: lookup{mpath: mpath, scopes: at.scopes}}
+			itemAt := position{path: pushPath(at.path, index), lookup: lookup{mpath: mpath, scopes: at.scopes, listTitle: listTitle}}
 			if items != nil {
 				items(item, r, itemAt)
 			} else if _, isText := item.(string); !isText {
@@ -1311,7 +1327,12 @@ func ruleOf(rules any, path []any, issue Issue, resolve resolver) ([]any, bool) 
 	case CodeAdditionalProperties:
 		at = append(at, "properties", path[len(path)-1])
 	default:
-		at = append(at, string(issue.Code))
+		// A list of consts reports enum for itself, so its rule is its oneOf, branches and all.
+		if object := asMap(current); issue.Code == CodeEnum && object != nil && isConstList(object, resolve) {
+			at = append(at, "oneOf")
+		} else {
+			at = append(at, string(issue.Code))
+		}
 	}
 	return at, true
 }
@@ -1453,35 +1474,95 @@ func valueAt(rules any, path []any) any {
 	return current
 }
 
-// applyMutation applies one mutation's operations, as the SDK does. A change past a reference stays
-// with the reference instead, since the schema it leads to belongs to every other use too, and can
-// change on its own.
-func applyMutation(rules node, mutation map[string]any) (node, error) {
-	operations, _ := asList(mutation["operations"])
-	past := false
-	for _, operation := range operations {
-		path, _ := asList(asMap(operation)["path"])
-		if _, found := pastReference(rules, path); found {
-			past = true
+// operationNames are the operations the SDK knows, whose paths must reach what they change.
+var operationNames = map[string]bool{"set": true, "append": true, "appendUnique": true, "removeValue": true, "prepend": true, "before": true, "after": true, "remove": true}
+
+// reachedBy gives what one part of an operation's path reaches in a node's rules, and false when it reaches nothing.
+func reachedBy(current any, part any) (any, bool) {
+	if list, isList := asList(current); isList {
+		if index, isNumber := number(part); isNumber {
+			if index >= 0 && index == math.Trunc(index) && int(index) < len(list) {
+				return list[int(index)], true
+			}
+			return nil, false
+		}
+		selector := asMap(asMap(part)["select"])
+		property, isText := selector["property"].(string)
+		values, isList := asList(selector["values"])
+		if selector == nil || !isText || !isList {
+			return nil, false
+		}
+		// An item a selector picks, as the SDK picks it.
+		for _, item := range list {
+			if object := asMap(item); object != nil {
+				if held, found := object[property]; found {
+					for _, wanted := range values {
+						if same(held, wanted) {
+							return item, true
+						}
+					}
+				}
+			}
+		}
+		return nil, false
+	}
+	if key, isText := part.(string); isText {
+		if object := asMap(current); object != nil {
+			value, found := object[key]
+			return value, found
 		}
 	}
-	if !past {
-		return applyOperations(rules, operations)
+	return nil, false
+}
+
+// operationReaches reports whether an operation's path reaches what it changes, as lint requires: every
+// part must be there, but for a set that adds a key to an object, or an item at a list's end. The SDK
+// applies variables' operations that reach nothing as if they did, and a schema's mutation that does is
+// from a datafile lint never checked, which fails closed.
+func operationReaches(rules any, op string, path []any) bool {
+	current := rules
+	for index, part := range path {
+		next, found := reachedBy(current, part)
+		if !found {
+			if index != len(path)-1 || op != "set" {
+				return false
+			}
+			if list, isList := asList(current); isList {
+				position, isNumber := number(part)
+				return isNumber && position == float64(len(list))
+			}
+			_, isText := part.(string)
+			return asMap(current) != nil && isText
+		}
+		current = next
 	}
+	return true
+}
+
+// applyMutation applies one mutation's operations in order, as the SDK does, each against the rules the
+// earlier ones left and each reaching what it changes. A change past a reference stays with the
+// reference instead, since the schema it leads to belongs to every other use too, and can change on its own.
+func applyMutation(rules node, mutation map[string]any) (node, error) {
+	operations, _ := asList(mutation["operations"])
 	for _, item := range operations {
 		operation := asMap(item)
-		path, _ := asList(operation["path"])
+		path, hasPath := asList(operation["path"])
+		name, _ := operation["op"].(string)
 		applied := any(operation)
-		if length, found := pastReference(rules, path); found {
-			reference := asMap(valueAt(rules, length))
-			change := merged(operation, map[string]any{"path": path[len(length):]})
+		owner, past := pastReference(rules, path)
+		if !past && hasPath && operationNames[name] && !operationReaches(rules, name, path) {
+			return nil, fmt.Errorf("mutation %v cannot apply %s at %s, which reaches nothing", mutation["key"], name, stringify(path))
+		}
+		if past {
+			reference := asMap(valueAt(rules, owner))
+			change := merged(operation, map[string]any{"path": path[len(owner):]})
 			override := map[string]any{"key": mutation["key"], "conditions": "*", "operations": []any{change}}
 			value := merged(reference, map[string]any{overridesKey: append(listed(reference[overridesKey], nil), override)})
-			if len(length) == 0 {
+			if len(owner) == 0 {
 				rules = value
 				continue
 			}
-			applied = map[string]any{"op": "set", "path": length, "value": value}
+			applied = map[string]any{"op": "set", "path": owner, "value": value}
 		}
 		next, err := applyOperations(rules, []any{applied})
 		if err != nil {
@@ -1756,6 +1837,9 @@ func compileIssues(object node, rules validator, resolve resolver) validator {
 		if _, isObject := value.(map[string]any); !isObject {
 			return
 		}
+		if r.entriesAbove > 0 && len(at.path) >= r.entriesAbove {
+			return
+		}
 		found := make([][]any, 0, len(r.shapes)-before)
 		for _, path := range r.shapes[before:] {
 			found = append(found, path[len(at.path):])
@@ -1890,6 +1974,25 @@ func unsupportedKeyword(object node) (failure, bool) {
 
 // compileNode compiles a schema node into a validator, with its messages and title in scope.
 func compileNode(value any, resolve resolver) validator {
+	validate := compileKnownNode(value, resolve)
+	object := asMap(value)
+	mutations, _ := asList(object["mutations"])
+	entries, _ := asList(object["issues"])
+	if len(mutations) == 0 && len(entries) == 0 {
+		return validate
+	}
+	return func(input any, r *run, at position) {
+		construct := resolve.unsupported(object)
+		if construct == "" {
+			validate(input, r, at)
+			return
+		}
+		resolve.fail(failure{code: "schema_keyword_unsupported", schema: r.schema, keyword: "conditions", construct: construct})
+		report(r, at, CodeRefineError, map[string]any{})
+	}
+}
+
+func compileKnownNode(value any, resolve resolver) validator {
 	object := asMap(value)
 	if object == nil {
 		return noValidator

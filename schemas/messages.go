@@ -19,6 +19,8 @@ type lookup struct {
 	scopes []scope
 	title  string
 	own    string
+	// listTitle is the title of the nearest list, which an item without a title of its own takes.
+	listTitle string
 }
 
 // sources are what wording an instance and a form bring, for one validation.
