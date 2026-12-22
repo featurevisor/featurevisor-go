@@ -5,7 +5,7 @@
 //	s := schemas.New(f)
 //	result := s.Validate("signUp", request)
 //	if !result.Valid() {
-//		return result.Flatten()
+//		return result.Flattened()
 //	}
 package schemas
 
@@ -66,7 +66,7 @@ func (s *Schemas) IsValid(key string, value any, options ...ValidateOptions) boo
 	return s.Get(key).IsValid(value, options...)
 }
 
-// Parse returns the value, or a *ValidationError with the issues found.
+// Parse returns the value, or a *Error with the issues found.
 func (s *Schemas) Parse(key string, value any, options ...ValidateOptions) (any, error) {
 	return s.Get(key).Parse(value, options...)
 }

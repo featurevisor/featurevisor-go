@@ -178,8 +178,8 @@ func rangeOf(rules node) (min *float64, max *float64, step *float64) {
 	return limit(bounds.minimum, bounds.exclusiveMinimum, math.Ceil, 1), limit(bounds.maximum, bounds.exclusiveMaximum, math.Floor, -1), step
 }
 
-func constraintsOf(value any, required bool, resolve resolver) Constraints {
-	constraints := Constraints{}
+func constraintsOf(value any, required bool, resolve resolver) FieldConstraints {
+	constraints := FieldConstraints{}
 	resolved := resolveNode(value, resolve)
 	var rules node
 	if resolved != nil {
@@ -256,8 +256,8 @@ func byPath[T any](value any, resolve resolver, read func(property any, required
 }
 
 // fieldConstraintsOf gives an object's fields' constraints by dot path.
-func fieldConstraintsOf(value any, resolve resolver) map[string]Constraints {
-	return byPath(value, resolve, func(property any, required bool) (Constraints, bool) {
+func fieldConstraintsOf(value any, resolve resolver) map[string]FieldConstraints {
+	return byPath(value, resolve, func(property any, required bool) (FieldConstraints, bool) {
 		return constraintsOf(property, required, resolve), true
 	})
 }

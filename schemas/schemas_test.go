@@ -171,21 +171,21 @@ func TestValidatesMapsStructsAndJSON(t *testing.T) {
 	}
 }
 
-func TestParseReturnsAValidationErrorThatFlattens(t *testing.T) {
+func TestParseReturnsAErrorThatFlattens(t *testing.T) {
 	s := New(testInstance(t, nil))
 	value, err := s.Parse("signUp", valid)
 	if err != nil || !reflect.DeepEqual(value, valid) {
 		t.Fatalf("parse %v %v", value, err)
 	}
 	_, err = s.Parse("signUp", map[string]any{"password": "x"})
-	var failure *ValidationError
+	var failure *Error
 	if !errors.As(err, &failure) || failure.Schema != "signUp" {
 		t.Fatalf("parse error %v", err)
 	}
 	if err.Error() != `signUp: 2 issues. Username is required.` {
 		t.Fatalf("message %q", err.Error())
 	}
-	if messages := failure.Flatten().FieldErrors["username"]; !reflect.DeepEqual(messages, []string{`Username is required.`}) {
+	if messages := failure.Flattened().FieldErrors["username"]; !reflect.DeepEqual(messages, []string{`Username is required.`}) {
 		t.Fatalf("flattened %v", messages)
 	}
 }
@@ -509,7 +509,7 @@ func TestAKeyThatStartsWithADigitButIsNotAnIndexGivesTheHandleAtGives(t *testing
 func TestFlatteningKeepsAFieldNamedLikeABuiltInMember(t *testing.T) {
 	f := testInstanceOf(t, nil, `{"closed":{"hash":"c1","type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}}`)
 	result := New(f).Validate("closed", map[string]any{"constructor": 1, "__proto__": 2, "toString": 3})
-	flattened := result.Flatten()
+	flattened := result.Flattened()
 	for _, field := range []string{"constructor", "__proto__", "toString"} {
 		if len(flattened.FieldErrors[field]) != 1 {
 			t.Fatalf("%s: %v", field, flattened.FieldErrors)

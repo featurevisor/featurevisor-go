@@ -190,11 +190,11 @@ func (h *Handle) IsValid(value any, options ...ValidateOptions) bool {
 	return h.Validate(value, options...).Valid()
 }
 
-// Parse returns the value as the rules read it, or a *ValidationError with the issues found.
+// Parse returns the value as the rules read it, or a *Error with the issues found.
 func (h *Handle) Parse(value any, options ...ValidateOptions) (any, error) {
 	result := h.Validate(value, options...)
 	if !result.Valid() {
-		return nil, &ValidationError{Schema: h.key, Issues: result.Issues}
+		return nil, &Error{Schema: h.key, Issues: result.Issues}
 	}
 	return result.Value, nil
 }
@@ -1291,16 +1291,16 @@ func (h *Handle) Fields() []*Handle {
 }
 
 // Constraints gives the HTML validation attributes its rules imply, with required from the object it sits in.
-func (h *Handle) Constraints() Constraints {
-	constraints, _ := h.derive("constraints", true, func(d described, resolve resolver) any { return constraintsOf(d.node, d.required, resolve) }).(Constraints)
+func (h *Handle) Constraints() FieldConstraints {
+	constraints, _ := h.derive("constraints", true, func(d described, resolve resolver) any { return constraintsOf(d.node, d.required, resolve) }).(FieldConstraints)
 	return constraints
 }
 
 // FieldConstraints gives an object's fields' constraints by dot path, such as "address.city", or none for any other value.
-func (h *Handle) FieldConstraints() map[string]Constraints {
-	constraints, _ := h.derive("fieldConstraints", true, func(d described, resolve resolver) any { return fieldConstraintsOf(d.node, resolve) }).(map[string]Constraints)
+func (h *Handle) FieldConstraints() map[string]FieldConstraints {
+	constraints, _ := h.derive("fieldConstraints", true, func(d described, resolve resolver) any { return fieldConstraintsOf(d.node, resolve) }).(map[string]FieldConstraints)
 	if constraints == nil {
-		return map[string]Constraints{}
+		return map[string]FieldConstraints{}
 	}
 	return constraints
 }
@@ -1494,7 +1494,7 @@ func (h *Handle) Subscribe(listener func()) featurevisor.Unsubscribe {
 
 // ParseAs validates a value as Parse does, then decodes the value Parse answers with, never the input,
 // into a T through encoding/json, so a handler reads a request struct whether or not the rules changed
-// the value. It returns a *ValidationError when the value fails, and a *DecodeError when it passes and
+// the value. It returns a *Error when the value fails, and a *DecodeError when it passes and
 // does not fit T.
 func ParseAs[T any](handle *Handle, value any, options ...ValidateOptions) (T, error) {
 	var typed T

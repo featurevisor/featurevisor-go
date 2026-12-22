@@ -139,14 +139,14 @@ func (result Result) MarshalJSON() ([]byte, error) {
 // Valid reports whether the value passed.
 func (result Result) Valid() bool { return len(result.Issues) == 0 }
 
-// ValidationError is what Parse returns when a value fails, with the issues found.
-type ValidationError struct {
+// Error is what Parse returns when a value fails, with the issues found.
+type Error struct {
 	// Schema is the key of the schema validated, such as "signUp".
 	Schema string
 	Issues []Issue
 }
 
-func (err *ValidationError) Error() string {
+func (err *Error) Error() string {
 	count := fmt.Sprintf("%d issues", len(err.Issues))
 	if len(err.Issues) == 1 {
 		count = "1 issue"
@@ -159,7 +159,7 @@ func (err *ValidationError) Error() string {
 }
 
 // Flatten groups the issues by field, for an error response.
-func (err *ValidationError) Flatten() FlattenedIssues { return flatten(err.Issues) }
+func (err *Error) Flattened() FlattenedIssues { return flatten(err.Issues) }
 
 // MessageInfo is what a message function and a translator get besides the issue.
 type MessageInfo struct {
@@ -275,9 +275,9 @@ type ValidateOptions struct {
 	Context featurevisor.Context
 }
 
-// Constraints are the HTML validation attributes a field's rules imply, such as
+// FieldConstraints are the HTML validation attributes a field's rules imply, such as
 // required and maxlength. A nil pointer means the rules do not set one.
-type Constraints struct {
+type FieldConstraints struct {
 	// Required is whether an input left empty fails the rules.
 	Required  bool     `json:"required,omitempty"`
 	MinLength *int     `json:"minLength,omitempty"`
@@ -291,7 +291,7 @@ type Constraints struct {
 }
 
 // Attributes gives the constraints as HTML attributes, only those set.
-func (c Constraints) Attributes() map[string]any {
+func (c FieldConstraints) Attributes() map[string]any {
 	attributes := map[string]any{}
 	if c.Required {
 		attributes["required"] = true

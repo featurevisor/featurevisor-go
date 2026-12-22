@@ -57,7 +57,7 @@ func TestIssuesSerialiseAsJavaScriptDoes(t *testing.T) {
 func TestFailingSignUpSerialisesAsJavaScriptDoes(t *testing.T) {
 	s := New(builtInstance(t, nil))
 	result := s.Validate("signUp", map[string]any{"accountType": "business", "displayName": "A"})
-	flat := jsonOf(t, result.Flatten()).(map[string]any)
+	flat := jsonOf(t, result.Flattened()).(map[string]any)
 	fieldErrors := flat["fieldErrors"].(map[string]any)
 	if canonical(flat["formErrors"]) != `[]` || canonical(fieldErrors["displayName"]) != `["Use at least 2 characters"]` || fieldErrors["taxId"] == nil {
 		t.Fatalf("flattened %v", canonical(flat))
@@ -70,10 +70,10 @@ func TestFailingSignUpSerialisesAsJavaScriptDoes(t *testing.T) {
 		t.Fatalf("a bare issue is %v", canonical(issue))
 	}
 	one, two, step := 2, 40, 0.5
-	if got := canonical(jsonOf(t, Constraints{Required: true, MinLength: &one, MaxLength: &two, Step: &step})); got != `{"maxLength":40,"minLength":2,"required":true,"step":0.5}` {
+	if got := canonical(jsonOf(t, FieldConstraints{Required: true, MinLength: &one, MaxLength: &two, Step: &step})); got != `{"maxLength":40,"minLength":2,"required":true,"step":0.5}` {
 		t.Fatalf("constraints %s", got)
 	}
-	if got := canonical(jsonOf(t, Constraints{})); got != `{}` {
+	if got := canonical(jsonOf(t, FieldConstraints{})); got != `{}` {
 		t.Fatalf("empty constraints %s", got)
 	}
 	if got := canonical(jsonOf(t, Progress{Required: []string{"a"}, Missing: []string{}})); got != `{"missing":[],"required":["a"]}` {
@@ -119,7 +119,7 @@ func TestParseAsDecodesWhatParseAnswersWith(t *testing.T) {
 		t.Fatalf("%v %v", got, err)
 	}
 	_, err = ParseAs[signUpRequest](handle, map[string]any{"accountType": "personal"})
-	var invalid *ValidationError
+	var invalid *Error
 	if !errors.As(err, &invalid) {
 		t.Fatalf("%v", err)
 	}

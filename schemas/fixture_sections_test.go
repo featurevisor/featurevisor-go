@@ -37,7 +37,7 @@ func TestFixtureCasesSerialiseAndFlattenAsJavaScriptDoes(t *testing.T) {
 		}
 		if canonical(jsonOf(t, FlattenIssues(OrderIssues(result.Issues, New(builtInstance(t, testCase.Context)).Get(testCase.Schema).WithInput(testCase.Value, ValidateOptions{Context: testCase.Context}))))) != canonical(testCase.Flattened) {
 			// Messages by field keep the order of the issues, which validation does not promise, so compare as sets.
-			flat := jsonOf(t, result.Flatten()).(map[string]any)
+			flat := jsonOf(t, result.Flattened()).(map[string]any)
 			want := testCase.Flattened.(map[string]any)
 			if canonical(flat["formErrors"]) != canonical(want["formErrors"]) || len(flat["fieldErrors"].(map[string]any)) != len(want["fieldErrors"].(map[string]any)) {
 				t.Fatalf("%s flattened %v, expected %v", testCase.Schema, canonical(flat), canonical(want))

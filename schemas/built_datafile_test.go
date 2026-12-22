@@ -126,7 +126,7 @@ func TestBuiltDatafileValidatesAsJavaScriptDoes(t *testing.T) {
 	}
 }
 
-func constraintsMap(c Constraints) map[string]any {
+func constraintsMap(c FieldConstraints) map[string]any {
 	object := map[string]any{}
 	if c.Required {
 		object["required"] = true

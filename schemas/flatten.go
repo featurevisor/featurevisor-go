@@ -6,7 +6,7 @@ import (
 )
 
 // Flatten groups the issues by field, for showing them next to inputs or in an error response.
-func (result Result) Flatten() FlattenedIssues { return flatten(result.Issues) }
+func (result Result) Flattened() FlattenedIssues { return flatten(result.Issues) }
 
 // FlattenedIssues are issues' messages grouped by field, in the shape of Zod's flattenError.
 type FlattenedIssues struct {

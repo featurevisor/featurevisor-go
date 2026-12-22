@@ -82,7 +82,7 @@ func constraintsAt(view *schemas.Handle, path []interface{}) map[string]interfac
 }
 
 // constraintsMap names constraints as a spec does, the ones the rules set only.
-func constraintsMap(c schemas.Constraints) map[string]interface{} {
+func constraintsMap(c schemas.FieldConstraints) map[string]interface{} {
 	constraints := map[string]interface{}{}
 	if c.Required {
 		constraints["required"] = true
