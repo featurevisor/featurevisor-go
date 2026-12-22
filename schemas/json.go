@@ -1,20 +1,25 @@
 package schemas
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
+	"math/big"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // node is a schema node as the datafile holds it.
 type node = map[string]any
 
-// absent marks a value that is not there, which differs from a JSON null.
 type absentValue struct{}
 
+// absent marks a value that is not there, which differs from a JSON null.
 var absent any = absentValue{}
 
 func asMap(value any) map[string]any {
@@ -50,8 +55,9 @@ func number(value any) (float64, bool) {
 	case uint64:
 		return float64(v), true
 	case json.Number:
+		// One too large for a double is infinite, and so no number a rule takes.
 		parsed, err := v.Float64()
-		return parsed, err == nil
+		return parsed, err == nil || math.IsInf(parsed, 0)
 	}
 	return 0, false
 }
@@ -150,59 +156,177 @@ func kindOf(value any) string {
 		}
 		return "number"
 	}
-	return strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(typeName(value), "*"), "main."))
+	return strings.ToLower(typeName(value))
 }
 
 func typeName(value any) string {
-	name := strings.TrimPrefix(strings.TrimPrefix(fmtType(value), "*"), "[]")
+	name := strings.TrimPrefix(strings.TrimPrefix(fmt.Sprintf("%T", value), "*"), "[]")
 	if index := strings.LastIndex(name, "."); index != -1 {
 		name = name[index+1:]
 	}
 	return name
 }
 
+// maxPlainDepth is how deep a value can nest and still be validated. A value nested deeper fails
+// closed, since walking it, or encoding it as JSON, could run out of stack, which Go cannot recover.
+const maxPlainDepth = 100000
+
 // plain gives a value as JSON decodes it: maps, lists, strings, float64 numbers,
 // booleans and nil. Structs, typed maps and slices, integers and json.RawMessage
-// go through encoding/json, so json tags and omitempty apply.
+// go through encoding/json, so json tags and omitempty apply. A value nested deeper than
+// maxPlainDepth is nil.
 func plain(value any) any {
-	if isPlain(value, 0) {
-		return value
+	found, _ := plainValue(value)
+	return found
+}
+
+// plainValue is plain, and says false for a value nested deeper than maxPlainDepth.
+func plainValue(value any) (any, bool) {
+	pure, nested := scanQuick(value, 0)
+	deep := false
+	if nested {
+		pure, deep = scanPlain(value)
+	}
+	if deep {
+		return nil, false
+	}
+	if pure {
+		return value, true
 	}
 	data, err := json.Marshal(value)
 	if err != nil {
 		// Kept as it is, so an issue names its kind.
-		return value
+		return value, true
 	}
 	var decoded any
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		return value
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&decoded); err != nil {
+		return value, true
 	}
-	return decoded
+	return doubles(decoded), true
 }
 
-func isPlain(value any, depth int) bool {
-	if depth > 256 {
+// doubles reads the numbers of a value just decoded as float64, as encoding/json does, and leaves
+// those that need it as the json.Number they are.
+func doubles(value any) any {
+	switch v := value.(type) {
+	case json.Number:
+		if read, err := v.Float64(); err == nil && !needsNumber(v) {
+			return read
+		}
+	case []any:
+		for index, item := range v {
+			v[index] = doubles(item)
+		}
+	case map[string]any:
+		for key, item := range v {
+			v[key] = doubles(item)
+		}
+	}
+	return value
+}
+
+// needsNumber says whether a float64 would change a whole number, as it does a large id, or cannot hold
+// it. It stays a json.Number then, so what validating gives back names the same record.
+func needsNumber(value json.Number) bool {
+	read, err := value.Float64()
+	if err != nil {
+		return true
+	}
+	if math.Abs(read) < 1<<53 || strings.ContainsAny(string(value), ".eE") {
 		return false
 	}
+	whole, _ := big.NewFloat(read).Int(nil)
+	return whole.String() != string(value)
+}
+
+// quickDepth is how deep scanQuick recurses before it hands a value to scanPlain, which does not.
+const quickDepth = 64
+
+// scanQuick says whether a value holds only what JSON decodes to, without allocating, and whether it
+// nests deeper than quickDepth, in which case scanPlain answers.
+func scanQuick(value any, depth int) (pure bool, nested bool) {
 	switch v := value.(type) {
 	case nil, string, bool, float64:
-		return true
+		return true, false
+	case json.Number:
+		return needsNumber(v), false
 	case []any:
-		for _, item := range v {
-			if !isPlain(item, depth+1) {
-				return false
-			}
+		if depth >= quickDepth {
+			return false, true
 		}
-		return true
+		pure = true
+		for _, item := range v {
+			itemPure, itemNested := scanQuick(item, depth+1)
+			if itemNested {
+				return false, true
+			}
+			pure = pure && itemPure
+		}
+		return pure, false
 	case map[string]any:
+		if depth >= quickDepth {
+			return false, true
+		}
+		pure = true
 		for _, item := range v {
-			if !isPlain(item, depth+1) {
-				return false
+			itemPure, itemNested := scanQuick(item, depth+1)
+			if itemNested {
+				return false, true
+			}
+			pure = pure && itemPure
+		}
+		return pure, false
+	}
+	return false, false
+}
+
+// scanPlain walks a value without recursion, and says whether it holds only what JSON decodes to,
+// and whether it nests deeper than maxPlainDepth. Anything else is a leaf it cannot look inside.
+func scanPlain(value any) (pure bool, deep bool) {
+	switch value.(type) {
+	case nil, string, bool, float64:
+		return true, false
+	case []any, map[string]any:
+	default:
+		return false, false
+	}
+	type level struct {
+		value any
+		depth int
+	}
+	pure = true
+	stack := []level{{value, 1}}
+	for len(stack) > 0 {
+		top := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if top.depth > maxPlainDepth {
+			return pure, true
+		}
+		push := func(item any) {
+			switch v := item.(type) {
+			case nil, string, bool, float64:
+			case json.Number:
+				pure = pure && needsNumber(v)
+			case []any, map[string]any:
+				stack = append(stack, level{item, top.depth + 1})
+			default:
+				pure = false
 			}
 		}
-		return true
+		switch v := top.value.(type) {
+		case []any:
+			for _, item := range v {
+				push(item)
+			}
+		case map[string]any:
+			for _, item := range v {
+				push(item)
+			}
+		}
 	}
-	return false
+	return pure, false
 }
 
 // numberText writes a number as JavaScript does: 2 for 2.0, 0.0001, 1e+21.
@@ -333,4 +457,126 @@ func sortedKeys(object map[string]any) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// objectKey names a map or a list by where it lives, so a value nobody changes is found again by
+// identity, as a map keyed by an object would in JavaScript. Whoever keeps one keeps the value too,
+// so the address stays its own.
+type objectKey struct {
+	pointer uintptr
+	length  int
+}
+
+// objectKeyOf gives the key of a map or a list, and false for any other value.
+func objectKeyOf(value any) (objectKey, bool) {
+	switch v := value.(type) {
+	case map[string]any:
+		return objectKey{pointer: reflect.ValueOf(v).Pointer()}, true
+	case []any:
+		if len(v) == 0 {
+			// Every empty list is the same one, and reads the same.
+			return objectKey{}, true
+		}
+		return objectKey{pointer: uintptr(unsafe.Pointer(&v[0])), length: len(v)}, true
+	}
+	return objectKey{}, false
+}
+
+// identical reports whether two values are one and the same: a map or a list by identity, and any
+// other value by what it is, as Object.is says.
+func identical(first any, second any) bool {
+	if key, isObject := objectKeyOf(first); isObject {
+		other, otherIsObject := objectKeyOf(second)
+		if !otherIsObject {
+			return false
+		}
+		_, firstIsMap := first.(map[string]any)
+		_, secondIsMap := second.(map[string]any)
+		return key == other && firstIsMap == secondIsMap
+	}
+	if _, isObject := objectKeyOf(second); isObject {
+		return false
+	}
+	if a, ok := first.(float64); ok {
+		b, ok := second.(float64)
+		return ok && (a == b || (a != a && b != b))
+	}
+	if first == nil || second == nil {
+		return first == nil && second == nil
+	}
+	if !reflect.TypeOf(first).Comparable() || !reflect.TypeOf(second).Comparable() {
+		return false
+	}
+	return first == second
+}
+
+// child gives a map's value for a key, or nil for anything else.
+func child(value any, key string) any {
+	return asMap(value)[key]
+}
+
+// has reports whether a value is a map with the key, a null value included.
+func has(value any, key string) bool {
+	_, found := asMap(value)[key]
+	return found
+}
+
+// merged copies each map's keys onto a new map, in order, so a later one wins. Anything that is not a map is passed over.
+func merged(sources ...any) map[string]any {
+	result := map[string]any{}
+	for _, source := range sources {
+		for key, value := range asMap(source) {
+			result[key] = value
+		}
+	}
+	return result
+}
+
+// textOf gives a value as text that two values share when same calls them the same, so a repeat in
+// a long list is found in one pass over it. A value nested deeper than maxValueDepth is written as
+// "deep" from there, so two such values count as the same: a repeat is reported rather than missed,
+// and no value, however it was built, can make the walk run out of stack.
+func textOf(value any) string {
+	var out strings.Builder
+	writeText(&out, value, 0)
+	return out.String()
+}
+
+func writeText(out *strings.Builder, value any, depth int) {
+	if depth > maxValueDepth {
+		out.WriteString("deep")
+		return
+	}
+	switch v := value.(type) {
+	case []any:
+		out.WriteByte('[')
+		for index, item := range v {
+			if index > 0 {
+				out.WriteByte(',')
+			}
+			writeText(out, item, depth+1)
+		}
+		out.WriteByte(']')
+	case map[string]any:
+		out.WriteByte('{')
+		for index, key := range sortedKeys(v) {
+			if index > 0 {
+				out.WriteByte(',')
+			}
+			out.WriteString(quote(key))
+			out.WriteByte(':')
+			writeText(out, v[key], depth+1)
+		}
+		out.WriteByte('}')
+	case string:
+		out.WriteString(quote(v))
+	case nil:
+		out.WriteString("null")
+	default:
+		if n, ok := number(value); ok {
+			out.WriteString(numberText(n))
+			return
+		}
+		out.WriteString(stringify(value))
+	}
 }

@@ -91,9 +91,7 @@ func publicModuleOptions(options EvaluateOptions) EvaluateOptions {
 	options.stickyVariables = nil
 	options.session = nil
 	options.readers = nil
-	options.stateVersion = nil
-	options.refreshState = nil
-	options.refreshStickyVariables = nil
+	options.source = nil
 	options.storedContextSnapshot = nil
 	options.seenStateVersion = 0
 	options.requesterGlobalVariable = false
@@ -111,9 +109,7 @@ func restoreModuleInternals(options *EvaluateOptions, previous *EvaluateOptions)
 	options.stickyVariables = previous.stickyVariables
 	options.session = previous.session
 	options.readers = previous.readers
-	options.stateVersion = previous.stateVersion
-	options.refreshState = previous.refreshState
-	options.refreshStickyVariables = previous.refreshStickyVariables
+	options.source = previous.source
 	options.storedContextSnapshot = previous.storedContextSnapshot
 	options.seenStateVersion = previous.seenStateVersion
 	options.requesterGlobalVariable = previous.requesterGlobalVariable
@@ -143,8 +139,8 @@ func (s *evaluationSession) key(options EvaluateOptions) (evaluationMemoKey, boo
 		s.stickyVariables[options.stickyVariables] = struct{}{}
 	}
 	version := uint64(0)
-	if options.stateVersion != nil {
-		version = options.stateVersion()
+	if options.source != nil {
+		version = options.source.version()
 	}
 	return evaluationMemoKey{
 		purpose: options.DependencyPurpose,

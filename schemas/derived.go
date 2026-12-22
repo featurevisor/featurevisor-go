@@ -1,14 +1,17 @@
 package schemas
 
-// nonNullBranch gives the branch a nullable field's rules come from: a oneOf whose other branches only allow null.
-func nonNullBranch(object node, resolve resolver) node {
+import "math"
+
+// nonNullBranch gives the branch a nullable field's rules come from: a oneOf whose other branches
+// only allow null, such as oneOf: [{type: string, maxLength: 40}, {const: null}], for the value given.
+func nonNullBranch(object node, resolve resolver, at any) node {
 	branches, isList := asList(object["oneOf"])
 	if !isList {
 		return object
 	}
 	rules := []node{}
 	for _, branch := range branches {
-		resolved := resolveNode(branch, resolve)
+		resolved := resolveNodeAt(branch, resolve, at)
 		if resolved == nil {
 			continue
 		}
@@ -23,20 +26,37 @@ func nonNullBranch(object node, resolve resolver) node {
 	return nil
 }
 
+// nullableOf gives the branch that holds the rules of a nullable node, or nil for a node that is not one.
+func nullableOf(object node, resolve resolver) node {
+	if _, isList := asList(object["oneOf"]); !isList {
+		return nil
+	}
+	return nonNullBranch(object, resolve, nil)
+}
+
+// rulesOf gives the node a field's rules are read from: what it references, and a nullable one's other branch.
+func rulesOf(value any, resolve resolver) node {
+	resolved := resolveNode(value, resolve)
+	if resolved == nil {
+		return nil
+	}
+	return nonNullBranch(resolved, resolve, nil)
+}
+
 func isObjectNode(object node) bool {
 	if object == nil {
 		return false
 	}
-	_, hasType := object["type"]
-	return object["type"] == "object" || (!hasType && asMap(object["properties"]) != nil)
+	return object["type"] == "object" || (!truthy(object["type"]) && asMap(object["properties"]) != nil)
 }
 
 // takesNull reports whether a node takes null: a const null, an enum listing it, or a oneOf branch that does.
-func takesNull(value any, resolve resolver, depth int) bool {
+func takesNull(value any, resolve resolver, seen map[uintptr]bool) bool {
 	resolved := resolveNode(value, resolve)
-	if resolved == nil || depth > 64 {
+	if resolved == nil || seen[identity(resolved)] {
 		return false
 	}
+	seen[identity(resolved)] = true
 	if constant, found := resolved["const"]; found {
 		return constant == nil
 	}
@@ -50,15 +70,16 @@ func takesNull(value any, resolve resolver, depth int) bool {
 	}
 	branches, _ := asList(resolved["oneOf"])
 	for _, branch := range branches {
-		if takesNull(branch, resolve, depth+1) {
+		if takesNull(branch, resolve, seen) {
 			return true
 		}
 	}
 	return false
 }
 
-// isBooleanChoice reports whether a choice is between booleans, such as const true for accepting terms.
-func isBooleanChoice(values []any, listed bool) bool {
+// isBox reports whether choices are a box to tick: booleans, null aside, with one answer, such as const
+// true for accepting terms. Two answers, true and false, are a yes or no question, which no unticked box can answer.
+func isBox(values []any, listed bool) bool {
 	if !listed {
 		return false
 	}
@@ -70,20 +91,30 @@ func isBooleanChoice(values []any, listed bool) bool {
 			return false
 		}
 	}
-	return some
+	if !some {
+		return false
+	}
+	hasTrue, hasFalse := false, false
+	for _, value := range values {
+		hasTrue = hasTrue || value == true
+		hasFalse = hasFalse || value == false
+	}
+	return !hasTrue || !hasFalse
 }
 
 // emptyFails reports whether an input left empty fails a field's rules, as required tells a browser.
+// An unchecked box reads as false and a required list with nothing chosen as an empty one, so each
+// passes unless its rules say otherwise.
 func emptyFails(rules node, resolve resolver) bool {
-	if rules["type"] == "boolean" {
-		return false
-	}
 	if rules["type"] == "array" {
 		minItems, _ := number(rules["minItems"])
 		return minItems > 0
 	}
 	values, listed := valuesOf(rules, resolve)
-	if !isBooleanChoice(values, listed) {
+	if !listed {
+		return rules["type"] != "boolean"
+	}
+	if !isBox(values, listed) {
 		return true
 	}
 	for _, value := range values {
@@ -102,21 +133,68 @@ func intPointer(value any) *int {
 	return nil
 }
 
-func floatPointer(value any) *float64 {
-	if n, ok := number(value); ok {
-		return &n
+func floatPointer(value float64) *float64 { return &value }
+
+// rangeOf gives a number's min, max and step. An integer above an exclusive bound starts at the next
+// one, and a multiple at the next multiple, since a browser counts steps from min. A decimal has no
+// next value, so its exclusive bound stays.
+func rangeOf(rules node) (min *float64, max *float64, step *float64) {
+	bounds := numbersOf(rules)
+	integer := rules["type"] == "integer"
+	if !bounds.exclusiveMinimum.set && !bounds.exclusiveMaximum.set && !(bounds.multipleOf.set && bounds.multipleOf.value != 0) && !integer {
+		if bounds.minimum.set {
+			min = floatPointer(bounds.minimum.value)
+		}
+		if bounds.maximum.set {
+			max = floatPointer(bounds.maximum.value)
+		}
+		return min, max, nil
 	}
-	return nil
+	if integer {
+		multiple := 1.0
+		if bounds.multipleOf.set && bounds.multipleOf.value != 0 {
+			multiple = bounds.multipleOf.value
+		}
+		step = &multiple
+	}
+	limit := func(bound optional, exclusive optional, round func(float64) float64, towards float64) *float64 {
+		limits := []float64{}
+		if bound.set {
+			limits = append(limits, bound.value)
+		}
+		if exclusive.set {
+			next := exclusive.value
+			if integer && next == math.Trunc(next) {
+				next += towards
+			}
+			limits = append(limits, next)
+		}
+		if len(limits) == 0 {
+			return nil
+		}
+		tightest := limits[0]
+		for _, each := range limits[1:] {
+			if (towards == 1 && each > tightest) || (towards == -1 && each < tightest) {
+				tightest = each
+			}
+		}
+		if step != nil {
+			// Adding zero turns the -0 that rounding up a negative can give into 0.
+			tightest = round(tightest / *step)**step + 0
+		}
+		return &tightest
+	}
+	return limit(bounds.minimum, bounds.exclusiveMinimum, math.Ceil, 1), limit(bounds.maximum, bounds.exclusiveMaximum, math.Floor, -1), step
 }
 
-func constraintsOf(value any, required bool, resolve resolver) Constraints {
-	constraints := Constraints{}
+func constraintsOf(value any, required bool, resolve resolver) FieldConstraints {
+	constraints := FieldConstraints{}
 	resolved := resolveNode(value, resolve)
 	var rules node
 	if resolved != nil {
-		rules = nonNullBranch(resolved, resolve)
+		rules = nonNullBranch(resolved, resolve, nil)
 	}
-	if required && !takesNull(resolved, resolve, 0) && (rules == nil || emptyFails(rules, resolve)) {
+	if required && !takesNull(resolved, resolve, map[uintptr]bool{}) && (rules == nil || emptyFails(rules, resolve)) {
 		constraints.Required = true
 	}
 	if rules == nil {
@@ -124,17 +202,22 @@ func constraintsOf(value any, required bool, resolve resolver) Constraints {
 	}
 	switch rules["type"] {
 	case "string":
-		constraints.MinLength = intPointer(rules["minLength"])
-		constraints.MaxLength = intPointer(rules["maxLength"])
-	case "integer", "number":
-		constraints.Min = floatPointer(rules["minimum"])
-		constraints.Max = floatPointer(rules["maximum"])
-		if rules["type"] == "integer" {
-			step := 1.0
-			constraints.Step = &step
+		if _, found := numberKeyword(rules, "minLength"); found {
+			constraints.MinLength = intPointer(rules["minLength"])
 		}
+		if _, found := numberKeyword(rules, "maxLength"); found {
+			constraints.MaxLength = intPointer(rules["maxLength"])
+		}
+	case "integer", "number":
+		constraints.Min, constraints.Max, constraints.Step = rangeOf(rules)
 	case "array":
 		constraints.Multiple = true
+		if _, found := numberKeyword(rules, "minItems"); found {
+			constraints.MinItems = intPointer(rules["minItems"])
+		}
+		if _, found := numberKeyword(rules, "maxItems"); found {
+			constraints.MaxItems = intPointer(rules["maxItems"])
+		}
 	}
 	return constraints
 }
@@ -168,7 +251,8 @@ func byPath[T any](value any, resolve resolver, read func(property any, required
 		chain = along(chain, object)
 		required, _ := asList(object["required"])
 		for key, property := range properties {
-			path := prefix + key
+			// A key a path would read otherwise is quoted, as a handle's path writes it.
+			path := joinKey(prefix, key)
 			isRequired := false
 			for _, name := range required {
 				isRequired = isRequired || name == key
@@ -176,20 +260,20 @@ func byPath[T any](value any, resolve resolver, read func(property any, required
 			if found, ok := read(property, isRequired); ok {
 				result[path] = found
 			}
-			if child := resolveNode(property, resolve); isObjectNode(child) && !onWay(chain, child) {
-				collect(child, path+".", chain)
+			if each := rulesOf(property, resolve); isObjectNode(each) && !onWay(chain, each) {
+				collect(each, path, chain)
 			}
 		}
 	}
-	if resolved := resolveNode(value, resolve); isObjectNode(resolved) {
+	if resolved := rulesOf(value, resolve); isObjectNode(resolved) {
 		collect(resolved, "", nil)
 	}
 	return result
 }
 
 // fieldConstraintsOf gives an object's fields' constraints by dot path.
-func fieldConstraintsOf(value any, resolve resolver) map[string]Constraints {
-	return byPath(value, resolve, func(property any, required bool) (Constraints, bool) {
+func fieldConstraintsOf(value any, resolve resolver) map[string]FieldConstraints {
+	return byPath(value, resolve, func(property any, required bool) (FieldConstraints, bool) {
 		return constraintsOf(property, required, resolve), true
 	})
 }
@@ -270,34 +354,41 @@ func fieldOptionsOf(value any, resolve resolver) map[string][]Option {
 // fieldKeysOf gives the keys of an object's fields, the ones its order lists
 // first, then the rest in key order, since Go's maps keep no order.
 func fieldKeysOf(value any, resolve resolver) []string {
-	resolved := resolveNode(value, resolve)
+	resolved := rulesOf(value, resolve)
 	properties := asMap(resolved["properties"])
 	if properties == nil {
 		return []string{}
 	}
 	ordered := []string{}
-	contains := func(key string) bool {
-		for _, existing := range ordered {
-			if existing == key {
-				return true
-			}
-		}
-		return false
+	listed := map[string]bool{}
+	order := annotationsOf(value, resolve, nil)["order"]
+	if order == nil {
+		order = child(resolved["annotations"], "order")
 	}
-	order, _ := asList(annotationsOf(value, resolve, nil)["order"])
-	for _, item := range order {
+	names, _ := asList(order)
+	for _, item := range names {
 		if key, isText := item.(string); isText {
-			if _, found := properties[key]; found && !contains(key) {
+			if _, found := properties[key]; found && !listed[key] {
+				listed[key] = true
 				ordered = append(ordered, key)
 			}
 		}
 	}
 	for _, key := range sortedKeys(properties) {
-		if !contains(key) {
+		if !listed[key] {
 			ordered = append(ordered, key)
 		}
 	}
 	return ordered
+}
+
+// allowsOtherKeys reports whether an object takes keys its properties do not list: any, for one without properties.
+func allowsOtherKeys(value any, resolve resolver) bool {
+	resolved := rulesOf(value, resolve)
+	if resolved == nil {
+		return false
+	}
+	return truthy(resolved["additionalProperties"]) || asMap(resolved["properties"]) == nil
 }
 
 // renderAsOf gives what a node's rules say a field renders as, or empty for a oneOf of shapes.
@@ -311,14 +402,14 @@ func renderAsOf(value any, resolve resolver, chain []uintptr) RenderAs {
 	_, isEnum := asList(resolved["enum"])
 	_, isConst := resolved["const"]
 	if isEnum || isConst || isConstList(resolved, resolve) {
-		if values, listed := valuesOf(resolved, resolve); isBooleanChoice(values, listed) {
+		if values, listed := valuesOf(resolved, resolve); isBox(values, listed) {
 			return RenderAsBoolean
 		}
 		return RenderAsSelect
 	}
 	if _, isOneOf := asList(resolved["oneOf"]); isOneOf {
 		// A nullable field is what its other branch is.
-		if rules := nonNullBranch(resolved, resolve); rules != nil {
+		if rules := nonNullBranch(resolved, resolve, nil); rules != nil {
 			return renderAsOf(rules, resolve, chain)
 		}
 		return ""
@@ -326,6 +417,8 @@ func renderAsOf(value any, resolve resolver, chain []uintptr) RenderAs {
 	switch resolved["type"] {
 	case "string":
 		switch resolved["format"] {
+		case "date":
+			return RenderAsDate
 		case "date-time":
 			return RenderAsDateTime
 		case "semver":

@@ -28,7 +28,7 @@ func TestConditionsTodayConformance(t *testing.T) {
 	if err := json.Unmarshal(data, &fixture); err != nil {
 		t.Fatal(err)
 	}
-	if fixture.Version != 1 || len(fixture.Cases) == 0 {
+	if fixture.Version != 2 || len(fixture.Cases) == 0 {
 		t.Fatalf("unsupported fixture version %d with %d cases", fixture.Version, len(fixture.Cases))
 	}
 	reader := newInstanceEvaluationDataProvider(instanceEvaluationDataProviderOptions{Datafile: DatafileContent{

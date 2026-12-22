@@ -3,6 +3,7 @@ package featurevisor
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -48,7 +49,9 @@ type Featurevisor struct {
 	stateMu         sync.RWMutex
 	dependencyIndex *datafileDependencyIndex
 	// from options
-	context         Context
+	context Context
+	// contextSnapshot is a copy of context that evaluations share, made again whenever it changes and never written to.
+	contextSnapshot Context
 	diagnostics     *diagnosticReporter
 	logLevel        LogLevel
 	onDiagnostic    FeaturevisorDiagnosticHandler
@@ -192,6 +195,7 @@ func CreateFeaturevisor(options FeaturevisorOptions) *Featurevisor {
 
 	instance = &Featurevisor{
 		context:                        context,
+		contextSnapshot:                copyContext(context),
 		diagnostics:                    diagnostics,
 		logLevel:                       diagnostics.GetLevel(),
 		onDiagnostic:                   options.OnDiagnostic,
@@ -664,6 +668,9 @@ func (i *Featurevisor) getModuleApi(module *FeaturevisorModule) FeaturevisorModu
 		GetRevision: func() string {
 			return i.GetRevision()
 		},
+		GetGeneration: func() uint64 {
+			return i.stateGeneration.Load()
+		},
 		OnDiagnostic: func(
 			handler FeaturevisorDiagnosticHandler,
 			options ...FeaturevisorModuleDiagnosticOptions,
@@ -722,6 +729,21 @@ func (i *Featurevisor) getModuleApi(module *FeaturevisorModule) FeaturevisorModu
 		Read: func(request PackageEvaluationRequest, body func(scope PackageEvaluationScope)) {
 			i.readPackage(request, body, module)
 		},
+		FindUnsupportedCondition: func(conditions interface{}, readers map[string]ConditionReader) string {
+			if raw, isText := conditions.(string); isText {
+				// Text that is no JSON, such as a segment's key, is a construct every SDK knows.
+				trimmed := strings.TrimSpace(raw)
+				if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") && !strings.HasPrefix(trimmed, "\"") {
+					return ""
+				}
+				parsed, err := i.instanceEvaluationDataProvider.parseExpression(trimmed)
+				if err != nil {
+					return ""
+				}
+				conditions = parsed
+			}
+			return findUnsupportedCondition(conditions, readers)
+		},
 		MatchConditions: func(conditions interface{}, context Context, options ...MatchConditionsOptions) bool {
 			matchOptions := MatchConditionsOptions{}
 			if len(options) > 0 {
@@ -776,6 +798,7 @@ func (i *Featurevisor) SetContext(context Context, replace ...bool) {
 		}
 	}
 	i.stateGeneration.Add(1)
+	i.contextSnapshot = copyContext(i.context)
 	updatedContext := copyContext(i.context)
 	i.stateMu.Unlock()
 
@@ -842,8 +865,12 @@ func (i *Featurevisor) Spawn(args ...interface{}) *FeaturevisorChild {
 // getEvaluationDependencies gets evaluation dependencies
 func (i *Featurevisor) getEvaluationDependencies(context Context, options OverrideOptions) evaluateDependencies {
 	i.stateMu.RLock()
-	storedContext := copyContext(i.context)
-	effectiveContext := copyContext(storedContext)
+	// The stored context is a snapshot SetContext makes, shared and never changed.
+	storedContext := i.contextSnapshot
+	effectiveContext := make(Context, len(storedContext)+len(context))
+	for key, value := range storedContext {
+		effectiveContext[key] = value
+	}
 	for key, value := range context {
 		effectiveContext[key] = value
 	}
@@ -874,35 +901,7 @@ func (i *Featurevisor) getEvaluationDependencies(context Context, options Overri
 	dependencies.seenStateVersion = i.stateGeneration.Load()
 	i.stateMu.RUnlock()
 	dependencies.storedContextSnapshot = storedContext
-	dependencies.refreshStickyVariables = func() *StickyVariables {
-		if options.stickyVariables != nil {
-			return options.stickyVariables
-		}
-		i.stateMu.RLock()
-		defer i.stateMu.RUnlock()
-		return i.stickyVariables
-	}
-	dependencies.stateVersion = i.stateGeneration.Load
-	dependencies.refreshState = func(current *evaluateDependencies) {
-		version := i.stateGeneration.Load()
-		if version == current.seenStateVersion {
-			return
-		}
-		i.stateMu.RLock()
-		defer i.stateMu.RUnlock()
-		version = i.stateGeneration.Load()
-		newStored := copyContext(i.context)
-		current.Context = mergeChangedStoredContext(current.Context, current.storedContextSnapshot, newStored, context)
-		current.storedContextSnapshot = newStored
-		if options.stickyFeatures == nil {
-			current.stickyFeatures = i.stickyFeatures
-		}
-		if options.stickyVariables == nil {
-			current.stickyVariables = i.stickyVariables
-		}
-		current.instanceEvaluationDataProvider = i.instanceEvaluationDataProvider
-		current.seenStateVersion = version
-	}
+	dependencies.source = &instanceSource{i: i, context: context, options: options}
 	return dependencies
 }
 
@@ -1429,4 +1428,44 @@ func validateDatafileContent(datafile DatafileContent) (DatafileContent, error) 
 	}
 
 	return datafile, nil
+}
+
+// instanceSource tells an evaluation whether its instance's state has changed since it began.
+type instanceSource struct {
+	i       *Featurevisor
+	context Context
+	options OverrideOptions
+}
+
+func (s *instanceSource) version() uint64 { return s.i.stateGeneration.Load() }
+
+func (s *instanceSource) currentStickyVariables() *StickyVariables {
+	if s.options.stickyVariables != nil {
+		return s.options.stickyVariables
+	}
+	s.i.stateMu.RLock()
+	defer s.i.stateMu.RUnlock()
+	return s.i.stickyVariables
+}
+
+func (s *instanceSource) refresh(current *evaluateDependencies) {
+	i, options := s.i, s.options
+	version := i.stateGeneration.Load()
+	if version == current.seenStateVersion {
+		return
+	}
+	i.stateMu.RLock()
+	defer i.stateMu.RUnlock()
+	version = i.stateGeneration.Load()
+	newStored := i.contextSnapshot
+	current.Context = mergeChangedStoredContext(current.Context, current.storedContextSnapshot, newStored, s.context)
+	current.storedContextSnapshot = newStored
+	if options.stickyFeatures == nil {
+		current.stickyFeatures = i.stickyFeatures
+	}
+	if options.stickyVariables == nil {
+		current.stickyVariables = i.stickyVariables
+	}
+	current.instanceEvaluationDataProvider = i.instanceEvaluationDataProvider
+	current.seenStateVersion = version
 }

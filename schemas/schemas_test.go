@@ -95,7 +95,7 @@ func codes(result Result) []Code {
 }
 
 func TestContextAModuleAddsReachesMutationsIssueEntriesAndViewsAsItReachesFlags(t *testing.T) {
-	schemas := `{"signUp":{"hash":"s1","type":"object","properties":{"taxId":{"type":"string"},"name":{"type":"string"}},` +
+	schemas := `{"signUp":{"hash":"s1","type":"object","properties":{"taxId":{"type":"string"},"name":{"type":"string"}},"required":[],` +
 		`"mutations":[{"key":"dutch","conditions":[{"attribute":"country","operator":"equals","value":"nl"}],"operations":[{"op":"appendUnique","path":["required"],"value":"taxId"}]}],` +
 		`"issues":[{"key":"noAda","conditions":["dutch",{"input":"name","operator":"equals","value":"Ada"}],"path":"name","message":"Pick another name"}]}}`
 	datafile := `{"schemaVersion":"4","revision":"1","features":{},"variables":{},` +
@@ -171,21 +171,21 @@ func TestValidatesMapsStructsAndJSON(t *testing.T) {
 	}
 }
 
-func TestParseReturnsAValidationErrorThatFlattens(t *testing.T) {
+func TestParseReturnsAErrorThatFlattens(t *testing.T) {
 	s := New(testInstance(t, nil))
 	value, err := s.Parse("signUp", valid)
 	if err != nil || !reflect.DeepEqual(value, valid) {
 		t.Fatalf("parse %v %v", value, err)
 	}
 	_, err = s.Parse("signUp", map[string]any{"password": "x"})
-	var failure *ValidationError
+	var failure *Error
 	if !errors.As(err, &failure) || failure.Schema != "signUp" {
 		t.Fatalf("parse error %v", err)
 	}
-	if err.Error() != `signUp: 2 issues. Value at "username" is required.` {
+	if err.Error() != `signUp: 2 issues. Username is required.` {
 		t.Fatalf("message %q", err.Error())
 	}
-	if messages := failure.Flatten().FieldErrors["username"]; !reflect.DeepEqual(messages, []string{`Value at "username" is required.`}) {
+	if messages := failure.Flattened().FieldErrors["username"]; !reflect.DeepEqual(messages, []string{`Username is required.`}) {
 		t.Fatalf("flattened %v", messages)
 	}
 }
@@ -209,7 +209,7 @@ func TestWordsIssuesFromTheFormTheApplicationAndTheTranslator(t *testing.T) {
 	if got := messages(s.Validate("signUp", short)); !reflect.DeepEqual(got, []string{"At least 8", "Username is needed"}) {
 		t.Fatalf("app messages %v", got)
 	}
-	form := s.Get("signUp", HandleOptions{Messages: map[string]map[Code]Message{"password": {CodeMinLength: Template("Use {minLength} characters or more")}}})
+	form := s.Get("signUp", HandleOptions{Messages: map[string]any{"password": map[Code]Message{CodeMinLength: Template("Use {minLength} characters or more")}}})
 	if got := messages(form.Validate(short)); !reflect.DeepEqual(got, []string{"Use 8 characters or more", "Username is needed"}) {
 		t.Fatalf("form messages %v", got)
 	}
@@ -236,7 +236,7 @@ func TestRefinementsRunAfterTheRulesWhereTheyFoundNothing(t *testing.T) {
 		}}
 	broken := Refinement{Key: "broken", Path: "city",
 		Check: func(ctx context.Context, value any, info CheckInfo) (bool, error) { return false, errors.New("down") }}
-	signUp := New(testInstance(t, nil)).Get("signUp", HandleOptions{Refinements: []Refinement{match, taken, broken}})
+	signUp := New(testInstance(t, nil)).Get("signUp", HandleOptions{Refine: []Refinement{match, taken, broken}})
 	if !signUp.Validate(valid).Valid() {
 		t.Fatal("valid with checks")
 	}
@@ -256,7 +256,7 @@ func TestRefinementsRunAfterTheRulesWhereTheyFoundNothing(t *testing.T) {
 		t.Fatalf("held back %v", held.Issues)
 	}
 	// A context that ends before the checks answer ends the validation.
-	slow := New(testInstance(t, nil)).Get("signUp", HandleOptions{Refinements: []Refinement{{Key: "slow", Path: "username",
+	slow := New(testInstance(t, nil)).Get("signUp", HandleOptions{Refine: []Refinement{{Key: "slow", Path: "username",
 		Check: func(ctx context.Context, value any, info CheckInfo) (bool, error) {
 			<-ctx.Done()
 			return false, ctx.Err()
@@ -413,8 +413,9 @@ func TestASchemaThatReferencesItselfFollowsTheValueAndFailsALoopClosed(t *testin
 	if got := codes(s.Validate("list", []any{1})); !reflect.DeepEqual(got, []Code{CodeOneOf}) {
 		t.Fatalf("list codes %v", got)
 	}
-	if !s.IsValid("tree", "a") {
-		t.Fatal("a string is a tree")
+	// Lint refuses a branch that leads back to its own schema at the same value, and it fails closed at once.
+	if got := codes(s.Validate("tree", "a")); !reflect.DeepEqual(got, []Code{CodeOneOf}) {
+		t.Fatalf("tree codes %v", got)
 	}
 	if got := codes(s.Validate("tree", 1)); !reflect.DeepEqual(got, []Code{CodeOneOf}) {
 		t.Fatalf("tree codes %v", got)
@@ -477,12 +478,12 @@ func TestAnApplicationMessageThatIsNotThereIsPassedOverAsAFormsIs(t *testing.T) 
 		got = append(got, issue.Message)
 	}
 	sort.Strings(got)
-	want := []string{`Value at "password" must be at least 8 characters long (got 1).`, `Value at "username" is required.`}
+	want := []string{`Username is required.`, `Value at "password" must be at least 8 characters long (got 1).`}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("messages %v", got)
 	}
-	form := s.Get("signUp", HandleOptions{Messages: map[string]map[Code]Message{"": {CodeRequired: nothing}}})
-	if issues := form.Validate(map[string]any{"password": "long enough"}).Issues; len(issues) != 1 || issues[0].Message != `Value at "username" is required.` {
+	form := s.Get("signUp", HandleOptions{Messages: map[string]any{"": map[Code]Message{CodeRequired: nothing}}})
+	if issues := form.Validate(map[string]any{"password": "long enough"}).Issues; len(issues) != 1 || issues[0].Message != `Username is required.` {
 		t.Fatalf("form %v", issues)
 	}
 }
@@ -508,7 +509,7 @@ func TestAKeyThatStartsWithADigitButIsNotAnIndexGivesTheHandleAtGives(t *testing
 func TestFlatteningKeepsAFieldNamedLikeABuiltInMember(t *testing.T) {
 	f := testInstanceOf(t, nil, `{"closed":{"hash":"c1","type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}}`)
 	result := New(f).Validate("closed", map[string]any{"constructor": 1, "__proto__": 2, "toString": 3})
-	flattened := result.Flatten()
+	flattened := result.Flattened()
 	for _, field := range []string{"constructor", "__proto__", "toString"} {
 		if len(flattened.FieldErrors[field]) != 1 {
 			t.Fatalf("%s: %v", field, flattened.FieldErrors)
@@ -524,7 +525,7 @@ func TestACompiledNodeIsKeptForEveryHandleUntilTheDatafileChanges(t *testing.T) 
 	compiled := func() int {
 		s.store.mu.Lock()
 		defer s.store.mu.Unlock()
-		return len(s.store.compiled)
+		return len(s.store.compiled.current)
 	}
 	validate := func(name string) {
 		view := s.Get("signUp").WithInput(map[string]any{"name": name})
@@ -553,7 +554,8 @@ func TestACompiledNodeIsKeptForEveryHandleUntilTheDatafileChanges(t *testing.T) 
 	}
 	validate("Ada")
 	validate("Bob")
-	if compiled() != before {
+	// A node compiled as part of another is held by it, so it need not be asked for again.
+	if compiled() > before {
 		t.Fatalf("compiled again: %d then %d", before, compiled())
 	}
 	// What two datafiles leave unused is gone.

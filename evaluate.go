@@ -59,6 +59,13 @@ func propagateRequirementError(evaluation Evaluation) {
 	}
 }
 
+// stateSource is what an evaluation asks the instance or child it began on whether its state has changed.
+type stateSource interface {
+	version() uint64
+	refresh(current *evaluateDependencies)
+	currentStickyVariables() *StickyVariables
+}
+
 // evaluateParams contains parameters for evaluation
 type evaluateParams struct {
 	Type           EvaluationType
@@ -86,11 +93,10 @@ type evaluateDependencies struct {
 	currentEvaluation       EvaluationDependency
 	currentEvaluationGlobal bool
 	requesterGlobalVariable bool
-	stateVersion            func() uint64
-	refreshState            func(*evaluateDependencies)
-	refreshStickyVariables  func() *StickyVariables
-	storedContextSnapshot   Context
-	seenStateVersion        uint64
+	// source says what changed on the instance since the evaluation began, one value instead of a closure each.
+	source                stateSource
+	storedContextSnapshot Context
+	seenStateVersion      uint64
 
 	DefaultVariationValue   *VariationValue
 	DefaultVariableValue    VariableValue
@@ -270,8 +276,8 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 			opts.session.snapshotTaken = false
 		}()
 	}
-	if opts.DependencyOf != nil && opts.refreshState != nil {
-		opts.refreshState(&opts.evaluateDependencies)
+	if opts.DependencyOf != nil && opts.source != nil {
+		opts.source.refresh(&opts.evaluateDependencies)
 	}
 	originalFrame := frameIdentity(opts)
 	if opts.session.depth+len(opts.session.segments) > 256 {
@@ -294,8 +300,8 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 		}
 	}
 	startVersion := cacheKey.version
-	if !cacheable && opts.stateVersion != nil {
-		startVersion = opts.stateVersion()
+	if !cacheable && opts.source != nil {
+		startVersion = opts.source.version()
 	}
 	if remembered && opts.session.memo != nil {
 		for _, cached := range opts.session.memo[cacheKey] {
@@ -366,7 +372,7 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 				"error": evaluation.Error,
 			})
 		}
-		stateStable := opts.stateVersion == nil || opts.stateVersion() == startVersion
+		stateStable := opts.source == nil || opts.source.version() == startVersion
 		// A failure the whole call shares is never remembered. Checked only for an error,
 		// since the check's targets would be allocated on every evaluation otherwise.
 		if cacheable && remembered && stateStable && sameContext(contextSnapshot, opts.Context) && (evaluation.Error == nil || !isDependencyFailure(evaluation.Error)) {
@@ -400,11 +406,11 @@ func evaluateInSession(opts EvaluateOptions, seen *evaluationSeen) (evaluation E
 			}()
 		}
 	}
-	if options.refreshState != nil {
+	if options.source != nil {
 		if options.DependencyOf != nil {
-			options.refreshState(&options.evaluateDependencies)
-		} else if options.GlobalVariable && options.refreshStickyVariables != nil {
-			options.stickyVariables = options.refreshStickyVariables()
+			options.source.refresh(&options.evaluateDependencies)
+		} else if options.GlobalVariable {
+			options.stickyVariables = options.source.currentStickyVariables()
 		}
 	}
 	options.currentEvaluation = *dependencyOf(options)
@@ -468,8 +474,8 @@ func applyCallDefaults(evaluation *Evaluation, options EvaluateOptions) {
 }
 
 func cleanRequiredFeatureDependencies(dependencies evaluateDependencies) evaluateDependencies {
-	if dependencies.refreshState != nil {
-		dependencies.refreshState(&dependencies)
+	if dependencies.source != nil {
+		dependencies.source.refresh(&dependencies)
 	}
 	dependencies.DefaultVariationValue = nil
 	dependencies.DefaultVariableValue = nil

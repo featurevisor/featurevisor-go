@@ -5,7 +5,7 @@
 //	s := schemas.New(f)
 //	result := s.Validate("signUp", request)
 //	if !result.Valid() {
-//		return result.Flatten()
+//		return result.Flattened()
 //	}
 package schemas
 
@@ -66,7 +66,7 @@ func (s *Schemas) IsValid(key string, value any, options ...ValidateOptions) boo
 	return s.Get(key).IsValid(value, options...)
 }
 
-// Parse returns the value, or a *ValidationError with the issues found.
+// Parse returns the value, or a *Error with the issues found.
 func (s *Schemas) Parse(key string, value any, options ...ValidateOptions) (any, error) {
 	return s.Get(key).Parse(value, options...)
 }
@@ -77,9 +77,17 @@ func (s *Schemas) Keys() []string { return s.store.keys() }
 // Has reports whether the datafile carries a schema.
 func (s *Schemas) Has(key string) bool { return s.store.entry(key) != nil }
 
-// listen calls back on every datafile the Featurevisor instance accepts, until closed.
+// listen calls back after every change of the datafile, the context or the sticky values, until closed.
 func (s *Schemas) listen(callback func()) featurevisor.Unsubscribe {
-	stop := s.store.f.On(featurevisor.EventNameDatafileSet, func(featurevisor.EventDetails) { callback() })
+	stops := []featurevisor.Unsubscribe{}
+	for _, name := range []featurevisor.EventName{featurevisor.EventNameDatafileSet, featurevisor.EventNameContextSet, featurevisor.EventNameStickyFeaturesSet, featurevisor.EventNameStickyVariablesSet} {
+		stops = append(stops, s.store.f.On(name, func(featurevisor.EventDetails) { callback() }))
+	}
+	stop := func() {
+		for _, each := range stops {
+			each()
+		}
+	}
 	s.mu.Lock()
 	id := s.nextID
 	s.nextID++

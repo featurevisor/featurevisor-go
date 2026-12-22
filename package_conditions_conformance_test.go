@@ -57,7 +57,7 @@ func TestPackageConditionsConformance(t *testing.T) {
 	if err := json.Unmarshal(data, &fixture); err != nil {
 		t.Fatal(err)
 	}
-	if fixture.Kind != "featurevisor.sdk-package-conditions" || fixture.SchemaVersion != 2 || len(fixture.Cases) == 0 {
+	if fixture.Kind != "featurevisor.sdk-package-conditions" || fixture.SchemaVersion != 3 || len(fixture.Cases) == 0 {
 		t.Fatalf("unsupported fixture %s %d", fixture.Kind, fixture.SchemaVersion)
 	}
 	for _, testCase := range fixture.Cases {
@@ -224,4 +224,96 @@ func patchConditions(t *testing.T, conditions interface{}, path []interface{}, v
 			t.Fatalf("path step %v into %T", step, target)
 		}
 	}
+}
+
+// TestPackageReadsConformance runs the reads of conformance/sdk-package-conditions.json: what a
+// package's evaluation reads as a condition's valueFrom does, each twice on its own instance.
+func TestPackageReadsConformance(t *testing.T) {
+	data, err := os.ReadFile("conformance/sdk-package-conditions.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Datafile json.RawMessage `json:"datafile"`
+		Context  Context         `json:"context"`
+		Reads    []struct {
+			Name     string                     `json:"name"`
+			Source   map[string]interface{}     `json:"source"`
+			Context  Context                    `json:"context"`
+			Module   *struct{ Context Context } `json:"module"`
+			Expected interface{}                `json:"expected"`
+			Missing  bool                       `json:"missing"`
+			// Diagnostics are the codes of every warning and error the read may report.
+			Diagnostics []string `json:"diagnostics"`
+		} `json:"reads"`
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	if len(fixture.Reads) == 0 {
+		t.Fatal("the fixture has no reads")
+	}
+	for _, testCase := range fixture.Reads {
+		t.Run(testCase.Name, func(t *testing.T) {
+			level := LogLevelWarn
+			reported := []string{}
+			f := CreateFeaturevisor(FeaturevisorOptions{
+				Datafile: string(fixture.Datafile),
+				Context:  fixture.Context,
+				LogLevel: &level,
+				OnDiagnostic: func(diagnostic FeaturevisorDiagnostic) {
+					reported = append(reported, diagnostic.Code)
+				},
+			})
+			defer f.Close()
+			if testCase.Module != nil {
+				added := testCase.Module.Context
+				f.AddModule(&FeaturevisorModule{Name: "context", BeforeEvaluation: func(options EvaluateOptions) EvaluateOptions {
+					merged := Context{}
+					for key, value := range options.Context {
+						merged[key] = value
+					}
+					for key, value := range added {
+						merged[key] = value
+					}
+					options.Context = merged
+					return options
+				}})
+			}
+			var api FeaturevisorModuleApi
+			f.AddModule(&FeaturevisorModule{Name: "package", Setup: func(moduleApi FeaturevisorModuleApi) { api = moduleApi }})
+			for attempt := 0; attempt < 2; attempt++ {
+				var value interface{}
+				var present bool
+				api.Read(PackageEvaluationRequest{Type: "schema", Key: "subject", Context: testCase.Context}, func(scope PackageEvaluationScope) {
+					value, present = scope.Read(testCase.Source)
+				})
+				if present == testCase.Missing {
+					t.Fatalf("attempt %d: expected missing %v, got a value %v (%v)", attempt, testCase.Missing, value, present)
+				}
+				// Compared as JSON, since a datafile's integers and a fixture's numbers differ in type.
+				if got, _ := json.Marshal(value); present && !reflect.DeepEqual(got, mustMarshal(t, testCase.Expected)) {
+					t.Fatalf("attempt %d: expected %v, got %v", attempt, testCase.Expected, value)
+				}
+			}
+			for _, code := range reported {
+				allowed := false
+				for _, expected := range testCase.Diagnostics {
+					allowed = allowed || expected == code
+				}
+				if !allowed {
+					t.Fatalf("unexpected diagnostic %s in %v", code, reported)
+				}
+			}
+		})
+	}
+}
+
+func mustMarshal(t *testing.T, value interface{}) []byte {
+	t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }

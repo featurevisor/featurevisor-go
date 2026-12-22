@@ -31,7 +31,7 @@ func TestAttributeConditionAllocationsDoNotGrowWithTreeWidth(t *testing.T) {
 		diagnosticReporter: newDiagnosticReporter(diagnosticReporterOptions{}),
 	})
 	deps := evaluateDependencies{Context: Context{"country": "nl"}, instanceEvaluationDataProvider: d}
-	deps.refreshState = func(current *evaluateDependencies) { current.instanceEvaluationDataProvider = d }
+	deps.source = providerSource{d}
 	leaf := map[string]interface{}{"attribute": "country", "operator": "exists"}
 	measure := func(width int) float64 {
 		children := make([]interface{}, width)
@@ -113,3 +113,14 @@ func TestADebugDiagnosticNobodyReceivesIsNeverBuilt(t *testing.T) {
 		t.Fatalf("checking four weights allocates %.0f, checking one %.0f", checkedFour, checkedOne)
 	}
 }
+
+// providerSource is a state source that only hands the data provider back.
+type providerSource struct {
+	d *instanceEvaluationDataProvider
+}
+
+func (providerSource) version() uint64 { return 0 }
+func (s providerSource) refresh(current *evaluateDependencies) {
+	current.instanceEvaluationDataProvider = s.d
+}
+func (providerSource) currentStickyVariables() *StickyVariables { return nil }

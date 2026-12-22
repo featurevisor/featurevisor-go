@@ -29,7 +29,12 @@ type ConfigureBucketValue func(options ConfigureBucketValueOptions) BucketValue
 
 // FeaturevisorModuleApi is passed to modules during setup.
 type FeaturevisorModuleApi struct {
-	GetRevision      func() string
+	GetRevision func() string
+	// GetGeneration gives a number that grows whenever what evaluations read can
+	// have changed: the datafile, the context, sticky values or the modules. It
+	// grows before any listener hears of the change, so what a package keeps under
+	// it is never older than what a listener sees, whichever of the two came first.
+	GetGeneration    func() uint64
 	OnDiagnostic     func(handler FeaturevisorDiagnosticHandler, options ...FeaturevisorModuleDiagnosticOptions) FeaturevisorUnsubscribe
 	ReportDiagnostic func(diagnostic FeaturevisorModuleReportedDiagnostic)
 	// GetEntry returns an entry of a datafile section, such as
@@ -49,6 +54,13 @@ type FeaturevisorModuleApi struct {
 	// cannot be answered, such as a dependency cycle, reports evaluation_error and
 	// does not match.
 	MatchConditions func(conditions interface{}, context Context, options ...MatchConditionsOptions) bool
+	// FindUnsupportedCondition gives the first construct in conditions this SDK
+	// does not know, such as an operator from a newer release, in words, or an
+	// empty string when it knows them all, with the leaves readers name known
+	// too. Conditions given as JSON text are parsed. MatchConditions answers such
+	// conditions as not matching, so a package whose conditions tighten what it
+	// accepts asks this first, to fail closed instead. It reports nothing.
+	FindUnsupportedCondition func(conditions interface{}, readers map[string]ConditionReader) string
 	// Evaluate answers for a package's own entry as a getter answers for a
 	// flag, through every phase. The request's context is merged over the
 	// instance's, and every module's BeforeEvaluation runs in registration order
@@ -113,6 +125,20 @@ func (s PackageEvaluationScope) MatchConditions(conditions interface{}, readers 
 		return false
 	}
 	return s.evaluation.match(conditions, readers)
+}
+
+// Read gives what a condition's valueFrom reads, in the evaluation's one
+// dependency session, with the entry as what asked for it: an attribute of the
+// scope's context, or a global variable or a feature's variable with its path,
+// by the keys "attribute", "variable", "feature" and "path". It gives false for
+// a source with no value, which differs from a null one. In Evaluate, a read
+// that fails, such as a variable that reads itself, fails the evaluation and
+// reads nothing after it. In Read it fails only itself.
+func (s PackageEvaluationScope) Read(source map[string]interface{}) (interface{}, bool) {
+	if s.evaluation == nil {
+		return nil, false
+	}
+	return s.evaluation.read(source)
 }
 
 // Err returns what failed the evaluation, a module or a condition that could not

@@ -43,13 +43,18 @@ func TestSchemasValidationConformance(t *testing.T) {
 		Kind          string `json:"kind"`
 		SchemaVersion int    `json:"schemaVersion"`
 		Cases         []struct {
-			Name     string               `json:"name"`
-			Schemas  any                  `json:"schemas"`
-			Segments any                  `json:"segments"`
-			Context  featurevisor.Context `json:"context"`
-			Schema   string               `json:"schema"`
-			Value    any                  `json:"value"`
-			Issues   []map[string]any     `json:"issues"`
+			Name      string               `json:"name"`
+			Schemas   any                  `json:"schemas"`
+			Segments  any                  `json:"segments"`
+			Variables any                  `json:"variables"`
+			Context   featurevisor.Context `json:"context"`
+			Schema    string               `json:"schema"`
+			Value     any                  `json:"value"`
+			Issues    []map[string]any     `json:"issues"`
+			// Payload is the payload of a view of the value, and Validated what a value that passes
+			// answers with where judging it tells more than reading it does.
+			Payload   *json.RawMessage `json:"payload"`
+			Validated *json.RawMessage `json:"validated"`
 			// The error diagnostics the case reports, each once, when it gives them.
 			Diagnostics []string `json:"diagnostics"`
 		} `json:"cases"`
@@ -57,7 +62,7 @@ func TestSchemasValidationConformance(t *testing.T) {
 	if err := json.Unmarshal(data, &fixture); err != nil {
 		t.Fatal(err)
 	}
-	if fixture.Kind != "featurevisor.schemas-validation" || fixture.SchemaVersion != 2 || len(fixture.Cases) == 0 {
+	if fixture.Kind != "featurevisor.schemas-validation" || fixture.SchemaVersion != 3 || len(fixture.Cases) == 0 {
 		t.Fatalf("unsupported fixture %s %d", fixture.Kind, fixture.SchemaVersion)
 	}
 	for _, testCase := range fixture.Cases {
@@ -66,9 +71,13 @@ func TestSchemasValidationConformance(t *testing.T) {
 			if segments == nil {
 				segments = map[string]any{}
 			}
+			variables := testCase.Variables
+			if variables == nil {
+				variables = map[string]any{}
+			}
 			datafile, _ := json.Marshal(map[string]any{
 				"schemaVersion": "4", "revision": "1", "segments": segments,
-				"features": map[string]any{}, "variables": map[string]any{}, "schemas": testCase.Schemas,
+				"features": map[string]any{}, "variables": variables, "schemas": testCase.Schemas,
 			})
 			// Errors reach OnDiagnostic only at their own level or below.
 			level := featurevisor.LogLevelError
@@ -92,6 +101,15 @@ func TestSchemasValidationConformance(t *testing.T) {
 				expected = append(expected, canonical(portable))
 			}
 			sortedTexts(expected)
+			// What a value that passes answers with.
+			answer := testCase.Value
+			for _, wanted := range []*json.RawMessage{testCase.Payload, testCase.Validated} {
+				if wanted != nil {
+					if err := json.Unmarshal(*wanted, &answer); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			// Twice, so a compiled schema answers as a fresh one does.
 			for run := 0; run < 2; run++ {
 				result := s.Validate(testCase.Schema, testCase.Value)
@@ -102,6 +120,23 @@ func TestSchemasValidationConformance(t *testing.T) {
 				sortedTexts(actual)
 				if canonical(actual) != canonical(expected) {
 					t.Fatalf("issues\nactual:   %v\nexpected: %v", actual, expected)
+				}
+				if len(expected) == 0 {
+					if canonical(result.Value) != canonical(answer) {
+						t.Fatalf("validated value\nactual:   %v\nexpected: %v", canonical(result.Value), canonical(answer))
+					}
+					if parsed, err := s.Parse(testCase.Schema, testCase.Value); err != nil || canonical(parsed) != canonical(answer) {
+						t.Fatalf("parsed value\nactual:   %v %v\nexpected: %v", canonical(parsed), err, canonical(answer))
+					}
+				}
+				if testCase.Payload != nil {
+					var payload any
+					if err := json.Unmarshal(*testCase.Payload, &payload); err != nil {
+						t.Fatal(err)
+					}
+					if actual := s.Get(testCase.Schema).WithInput(testCase.Value).Payload(); canonical(actual) != canonical(payload) {
+						t.Fatalf("payload\nactual:   %v\nexpected: %v", canonical(actual), canonical(payload))
+					}
 				}
 			}
 			if testCase.Diagnostics != nil {

@@ -65,6 +65,15 @@ func ParsePortableTimestamp(value interface{}) (time.Time, bool) {
 	return parsePortableDate(value)
 }
 
+// parseConditionDate reads a date as "before" and "after" do, a date alone,
+// such as 2026-12-24, being midnight UTC of that day.
+func parseConditionDate(value interface{}) (time.Time, bool) {
+	if text, isText := value.(string); isText && len(text) == 10 {
+		value = text + "T00:00:00Z"
+	}
+	return parsePortableDate(value)
+}
+
 func parsePortableDate(value interface{}) (time.Time, bool) {
 	var parsed time.Time
 	switch v := value.(type) {
@@ -371,8 +380,8 @@ func valueIsMatched(
 
 	// before / after (date comparisons)
 	if operator == OperatorBefore || operator == OperatorAfter {
-		dateInContext, contextOK := parsePortableDate(contextValueFromPath)
-		dateInCondition, conditionOK := parsePortableDate(value)
+		dateInContext, contextOK := parseConditionDate(contextValueFromPath)
+		dateInCondition, conditionOK := parseConditionDate(value)
 		if !contextOK || !conditionOK {
 			return false
 		}

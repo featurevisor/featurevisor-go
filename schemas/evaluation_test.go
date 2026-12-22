@@ -183,7 +183,7 @@ func TestAMutationWhoseConditionFailsFailsTheValueClosedReportedOnce(t *testing.
 	observer := &schemaObserver{}
 	checked := false
 	s, diagnostics := evaluationSetup(t, true, Options{}, observer.module())
-	handle := s.Get("signUp", HandleOptions{Refinements: []Refinement{{Key: "checked", Check: func(context.Context, any, CheckInfo) (bool, error) {
+	handle := s.Get("signUp", HandleOptions{Refine: []Refinement{{Key: "checked", Check: func(context.Context, any, CheckInfo) (bool, error) {
 		checked = true
 		return true, nil
 	}}}})
@@ -283,7 +283,7 @@ func TestAnErrorOfTheApplicationsOwnReachesTheCaller(t *testing.T) {
 func TestAFieldInARootViewWithACheckIsObservedOnce(t *testing.T) {
 	observer := &schemaObserver{}
 	s, _ := evaluationSetup(t, false, Options{}, observer.module())
-	handle := s.Get("signUp", HandleOptions{Refinements: []Refinement{{Key: "known", Path: "state", Reads: []string{"country"}, Check: func(context.Context, any, CheckInfo) (bool, error) {
+	handle := s.Get("signUp", HandleOptions{Refine: []Refinement{{Key: "known", Path: "state", Reads: []string{"country"}, Check: func(context.Context, any, CheckInfo) (bool, error) {
 		return true, nil
 	}}}})
 
@@ -302,7 +302,7 @@ func TestAFieldInARootViewWithACheckIsObservedOnce(t *testing.T) {
 func TestACheckThatPanicsWithNilFailsClosed(t *testing.T) {
 	t.Setenv("GODEBUG", "panicnil=1")
 	s, diagnostics := evaluationSetup(t, false, Options{})
-	handle := s.Get("signUp", HandleOptions{Refinements: []Refinement{{Key: "broken", Path: "email", Check: func(context.Context, any, CheckInfo) (bool, error) {
+	handle := s.Get("signUp", HandleOptions{Refine: []Refinement{{Key: "broken", Path: "email", Check: func(context.Context, any, CheckInfo) (bool, error) {
 		panic(nil)
 	}}}})
 
@@ -375,7 +375,7 @@ func TestAFieldWhoseConditionFailsRunsNoApplicationCode(t *testing.T) {
 		Messages: map[Code]Message{CodeMinLength: MessageFunc(func(map[string]any, *MessageInfo) string { calls.Add(1); return "x" })},
 	})
 	handle := s.Get("signUp", HandleOptions{
-		Refinements:   []Refinement{{Key: "c", Path: "email", Check: func(context.Context, any, CheckInfo) (bool, error) { calls.Add(1); return true, nil }}},
+		Refine:        []Refinement{{Key: "c", Path: "email", Check: func(context.Context, any, CheckInfo) (bool, error) { calls.Add(1); return true, nil }}},
 		OptionSources: []OptionSource{{Key: "o", Path: "email", Lookup: func(context.Context, any, CheckInfo) (any, error) { calls.Add(1); return true, nil }}},
 	})
 

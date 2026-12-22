@@ -24,8 +24,8 @@ func matchConditions(value interface{}, dependencies *evaluateDependencies) bool
 		}
 		local := *dependencies
 		dependencies = &local
-		if dependencies.refreshState != nil {
-			dependencies.refreshState(dependencies)
+		if dependencies.source != nil {
+			dependencies.source.refresh(dependencies)
 			d = dependencies.instanceEvaluationDataProvider
 		}
 		segment := d.getSegmentForEvaluation(v)

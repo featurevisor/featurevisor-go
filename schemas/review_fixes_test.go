@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -161,7 +162,7 @@ func TestAChecksFailureIsToldOncePerSchemaCheckAndDatafile(t *testing.T) {
 	panics := Refinement{Key: "boom", Path: "city", Check: func(context.Context, any, CheckInfo) (bool, error) { panic("down") }}
 	fails := Refinement{Key: "err", Path: "username", Check: func(context.Context, any, CheckInfo) (bool, error) { return false, errors.New("nope") }}
 	source := OptionSource{Key: "cities", Path: "country", Lookup: func(context.Context, any, CheckInfo) (any, error) { return nil, errors.New("offline") }}
-	signUp := New(f).Get("signUp", HandleOptions{Refinements: []Refinement{panics, fails}, OptionSources: []OptionSource{source}})
+	signUp := New(f).Get("signUp", HandleOptions{Refine: []Refinement{panics, fails}, OptionSources: []OptionSource{source}})
 	value := map[string]any{"username": "ada", "password": "long enough", "city": "x", "country": "nl"}
 	for round := 0; round < 2; round++ {
 		result := signUp.Validate(value)
@@ -191,7 +192,7 @@ func TestAChecksFailureIsToldOncePerSchemaCheckAndDatafile(t *testing.T) {
 	// A validation that was cancelled tells nothing.
 	f.SetDatafile(testDatafile("3", testSchemas))
 	ctx, cancel := context.WithCancel(context.Background())
-	cancelled := New(f).Get("signUp", HandleOptions{Refinements: []Refinement{{Key: "slow", Path: "username", Check: func(ctx context.Context, _ any, _ CheckInfo) (bool, error) {
+	cancelled := New(f).Get("signUp", HandleOptions{Refine: []Refinement{{Key: "slow", Path: "username", Check: func(ctx context.Context, _ any, _ CheckInfo) (bool, error) {
 		cancel()
 		<-ctx.Done()
 		return false, ctx.Err()
@@ -220,7 +221,7 @@ func TestEveryDedupedDiagnosticIsToldAgainForANewDatafile(t *testing.T) {
 		}
 	}
 	depth := log.of("schema_reference_depth")[0]
-	if depth.Message != `Schema "loop" fails the value closed, since the value is nested more than 128 references deep.` {
+	if depth.Message != `Schema "loop" fails the value closed, since its references nest more than 128 deep in the value, or come back to it at the same value.` {
 		t.Fatalf("message %q", depth.Message)
 	}
 }
@@ -259,7 +260,7 @@ func TestThePatternCacheIsBoundedAndHoldsFailures(t *testing.T) {
 func TestAViewFollowsTheInstancesContext(t *testing.T) {
 	level := featurevisor.LogLevelError
 	f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{LogLevel: &level, Datafile: testDatafile("1", `{
-	  "subject": {"hash": "s", "type": "object", "properties": {"taxId": {"type": "string"}},
+	  "subject": {"hash": "s", "type": "object", "properties": {"taxId": {"type": "string"}}, "required": [],
 	    "mutations": [{"key": "pro", "conditions": [{"attribute": "plan", "operator": "equals", "value": "pro"}],
 	      "operations": [{"op": "appendUnique", "path": ["required"], "value": "taxId"}]}]}}`)})
 	taxId := New(f).Get("subject").WithInput(map[string]any{}).Field("taxId")
@@ -298,14 +299,16 @@ func TestAnOptionSourceMayGiveSchemasOptions(t *testing.T) {
 func TestValidateContextWaitsForEveryCheckThenReturnsTheContextsError(t *testing.T) {
 	var finished sync.WaitGroup
 	finished.Add(1)
-	signUp := New(testInstance(t, nil)).Get("signUp", HandleOptions{Refinements: []Refinement{{Key: "late", Path: "username",
+	started := make(chan struct{})
+	signUp := New(testInstance(t, nil)).Get("signUp", HandleOptions{Refine: []Refinement{{Key: "late", Path: "username",
 		Check: func(ctx context.Context, _ any, _ CheckInfo) (bool, error) {
+			close(started)
 			<-ctx.Done()
 			finished.Done()
 			return true, nil
 		}}}})
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	go func() { <-started; cancel() }()
 	_, err := signUp.ValidateContext(ctx, valid)
 	done := make(chan struct{})
 	go func() { finished.Wait(); close(done) }()
@@ -316,5 +319,20 @@ func TestValidateContextWaitsForEveryCheckThenReturnsTheContextsError(t *testing
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err %v", err)
+	}
+}
+
+func TestACancelledContextCallsNoCheck(t *testing.T) {
+	var calls atomic.Int32
+	signUp := New(testInstance(t, nil)).Get("signUp", HandleOptions{Refine: []Refinement{{Key: "late", Path: "username",
+		Check: func(context.Context, any, CheckInfo) (bool, error) { calls.Add(1); return true, nil }}}})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := signUp.ValidateContext(ctx, valid); !errors.Is(err, context.Canceled) || calls.Load() != 0 {
+		t.Fatalf("err %v, calls %d", err, calls.Load())
+	}
+	// Rules that fail first leave no check to run, so the validation answers.
+	if result, err := signUp.ValidateContext(ctx, map[string]any{}); err != nil || result.Valid() {
+		t.Fatalf("%v %v", result.Issues, err)
 	}
 }

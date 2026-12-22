@@ -2,13 +2,11 @@ package schemas
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"sync"
 
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
 )
-
-func fmtType(value any) string { return fmt.Sprintf("%T", value) }
 
 // Code says what went wrong with a value, such as CodeRequired or CodeMinLength.
 type Code string
@@ -19,6 +17,9 @@ const (
 	CodeEnum                 Code = "enum"
 	CodeMinimum              Code = "minimum"
 	CodeMaximum              Code = "maximum"
+	CodeExclusiveMinimum     Code = "exclusiveMinimum"
+	CodeExclusiveMaximum     Code = "exclusiveMaximum"
+	CodeMultipleOf           Code = "multipleOf"
 	CodeMinLength            Code = "minLength"
 	CodeMaxLength            Code = "maxLength"
 	CodePattern              Code = "pattern"
@@ -65,6 +66,8 @@ type EvaluationIssue struct {
 	// Path is the issue's own path, keys as strings and list indexes as ints.
 	Path []any `json:"path"`
 	Code Code  `json:"code"`
+	// Refine is the key of the issues entry that reported it, or empty for any other issue.
+	Refine string `json:"refine,omitempty"`
 	// Mutation is the key of the mutation that set or changed the rule, or empty when none did.
 	Mutation string `json:"mutation,omitempty"`
 }
@@ -75,16 +78,28 @@ var noIssues = []EvaluationIssue{}
 // Issue is one problem with a value, with what an application needs to word it.
 type Issue struct {
 	// Message comes from the form's, the schema's or the application's messages, or the default.
-	Message string
+	Message string `json:"message"`
 	// Path is where the issue is in the value: keys as strings and list indexes as ints. Empty for the value itself.
-	Path []any
-	Code Code
+	Path []any `json:"path"`
+	Code Code  `json:"code"`
 	// Params are what a message can name, such as minLength and length, and the field's title.
-	Params map[string]any
+	Params map[string]any `json:"params"`
 	// Schema is the key of the schema validated, such as "signUp".
-	Schema string
+	Schema string `json:"schema"`
 	// Mutation is the key of the mutation that set or changed the rule, or empty when none did.
-	Mutation string
+	Mutation string `json:"mutation,omitempty"`
+}
+
+// MarshalJSON writes an issue as JavaScript's SchemaIssue is, with an empty path and params as [] and {}.
+func (issue Issue) MarshalJSON() ([]byte, error) {
+	type plainIssue Issue
+	if issue.Path == nil {
+		issue.Path = []any{}
+	}
+	if issue.Params == nil {
+		issue.Params = map[string]any{}
+	}
+	return json.Marshal(plainIssue(issue))
 }
 
 // Field gives the path as a field name with dots, such as "items.0.name".
@@ -99,46 +114,37 @@ func (issue Issue) String() string {
 
 // Result is what validating a value found.
 type Result struct {
-	// Value is the value as it was given, whether or not it passed.
+	// Value is the value as the rules read it when it passed: the value given where they read all of it
+	// as it is, and otherwise the maps and slices they work with. With issues, it is the value given.
 	Value any
 	// Issues are empty when the value passes.
 	Issues []Issue
 }
 
+// MarshalJSON writes a result as Standard Schema does: {"value": ...} when it passed and
+// {"issues": [...]} when it failed, and nothing else.
+func (result Result) MarshalJSON() ([]byte, error) {
+	if len(result.Issues) == 0 {
+		return json.Marshal(struct {
+			Value any `json:"value"`
+		}{result.Value})
+	}
+	return json.Marshal(struct {
+		Issues []Issue `json:"issues"`
+	}{result.Issues})
+}
+
 // Valid reports whether the value passed.
 func (result Result) Valid() bool { return len(result.Issues) == 0 }
 
-// Flatten groups the issues by field, for showing them next to inputs or in an error response.
-func (result Result) Flatten() FlattenedIssues { return flatten(result.Issues) }
-
-// FlattenedIssues are issues' messages grouped by field, in the shape of Zod's flattenError.
-type FlattenedIssues struct {
-	// FormErrors are messages about the value as a whole.
-	FormErrors []string `json:"formErrors"`
-	// FieldErrors are messages by field name with dots, such as "displayName" or "items.0.name".
-	FieldErrors map[string][]string `json:"fieldErrors"`
-}
-
-func flatten(issues []Issue) FlattenedIssues {
-	flattened := FlattenedIssues{FormErrors: []string{}, FieldErrors: map[string][]string{}}
-	for _, issue := range issues {
-		if len(issue.Path) == 0 {
-			flattened.FormErrors = append(flattened.FormErrors, issue.Message)
-		} else {
-			flattened.FieldErrors[issue.Field()] = append(flattened.FieldErrors[issue.Field()], issue.Message)
-		}
-	}
-	return flattened
-}
-
-// ValidationError is what Parse returns when a value fails, with the issues found.
-type ValidationError struct {
+// Error is what Parse returns when a value fails, with the issues found.
+type Error struct {
 	// Schema is the key of the schema validated, such as "signUp".
 	Schema string
 	Issues []Issue
 }
 
-func (err *ValidationError) Error() string {
+func (err *Error) Error() string {
 	count := fmt.Sprintf("%d issues", len(err.Issues))
 	if len(err.Issues) == 1 {
 		count = "1 issue"
@@ -150,21 +156,16 @@ func (err *ValidationError) Error() string {
 	return err.Schema + ": " + count + "." + first
 }
 
-// Flatten groups the issues by field, for an error response.
-func (err *ValidationError) Flatten() FlattenedIssues { return flatten(err.Issues) }
+// Flattened groups the issues by field, for an error response.
+func (err *Error) Flattened() FlattenedIssues { return flatten(err.Issues) }
 
 // MessageInfo is what a message function and a translator get besides the issue.
 type MessageInfo struct {
-	once    sync.Once
-	make    func() featurevisor.Context
 	context featurevisor.Context
 }
 
-// Context is the instance's context, with any given to the validation merged over it, merged only when read.
-func (info *MessageInfo) Context() featurevisor.Context {
-	info.once.Do(func() { info.context = info.make() })
-	return info.context
-}
+// Context is the instance's context, with any given to the validation merged over it.
+func (info *MessageInfo) Context() featurevisor.Context { return info.context }
 
 // Message words an issue: a Template, or a MessageFunc.
 type Message interface{ isMessage() }
@@ -233,6 +234,9 @@ type Refinement struct {
 	// Message is its message, a template that schema messages for its key can replace.
 	Message string
 	Check   func(ctx context.Context, value any, info CheckInfo) (bool, error)
+	// Verify is Check that also gives the params of a failure, which join the issue's and fill its
+	// message, never over refine or title. It is used instead of Check when it is set.
+	Verify func(ctx context.Context, value any, info CheckInfo) (bool, map[string]any, error)
 }
 
 // OptionSource gives a field choices from the application, such as cities from
@@ -255,11 +259,14 @@ type OptionSource struct {
 
 // HandleOptions are what a form brings to a schema's handle.
 type HandleOptions struct {
-	// Messages word issues by field path, then code. An empty path is the value
-	// itself, "items[].name" every item's name, and "labels.*" every value of an
-	// open object.
-	Messages      map[string]map[Code]Message
-	Refinements   []Refinement
+	// Messages word issues as a schema's messages do: a key holding a message, a Template, a MessageFunc or
+	// a string, is an issue code, and a key holding a map is a field path, read as Field reads one. So
+	// {"address.city": {"minLength": "..."}} and {"address": {"city": {"minLength": "..."}}} word the same
+	// field. The value itself is the top level, "items[]" every item and "labels.*" every value of an open
+	// object. A map[Code]Message or a map[string]map[Code]Message is read too.
+	Messages map[string]any
+	// Refine are checks in code, named as JavaScript's refine option.
+	Refine        []Refinement
 	OptionSources []OptionSource
 }
 
@@ -269,23 +276,26 @@ type ValidateOptions struct {
 	Context featurevisor.Context
 }
 
-// Constraints are the HTML validation attributes a field's rules imply, such as
+// FieldConstraints are the HTML validation attributes a field's rules imply, such as
 // required and maxlength. A nil pointer means the rules do not set one.
-type Constraints struct {
+type FieldConstraints struct {
 	// Required is whether an input left empty fails the rules.
-	Required  bool
-	MinLength *int
-	MaxLength *int
-	Min       *float64
-	Max       *float64
-	// Step is 1 for an integer.
-	Step *float64
+	Required  bool     `json:"required,omitempty"`
+	MinLength *int     `json:"minLength,omitempty"`
+	MaxLength *int     `json:"maxLength,omitempty"`
+	Min       *float64 `json:"min,omitempty"`
+	Max       *float64 `json:"max,omitempty"`
+	// Step is 1 for an integer, and a multipleOf as it is.
+	Step *float64 `json:"step,omitempty"`
 	// Multiple is whether the field is a list, as a multiple select is.
-	Multiple bool
+	Multiple bool `json:"multiple,omitempty"`
+	// MinItems and MaxItems are a list's limits, so an add button can stop at the limit and a counter say "3 of 20".
+	MinItems *int `json:"minItems,omitempty"`
+	MaxItems *int `json:"maxItems,omitempty"`
 }
 
 // Attributes gives the constraints as HTML attributes, only those set.
-func (c Constraints) Attributes() map[string]any {
+func (c FieldConstraints) Attributes() map[string]any {
 	attributes := map[string]any{}
 	if c.Required {
 		attributes["required"] = true
@@ -318,6 +328,14 @@ type Option struct {
 	Fields map[string]any
 }
 
+// MarshalJSON writes an option as JavaScript's SchemaOption is: its fields as members, "value" among them.
+func (option Option) MarshalJSON() ([]byte, error) {
+	if len(option.Fields) == 0 {
+		return json.Marshal(map[string]any{"value": option.Value})
+	}
+	return json.Marshal(option.Fields)
+}
+
 func newOption(value any, entry map[string]any) Option {
 	fields := make(map[string]any, len(entry)+1)
 	for key, field := range entry {
@@ -338,6 +356,7 @@ type RenderAs string
 
 const (
 	RenderAsText        RenderAs = "text"
+	RenderAsDate        RenderAs = "date"
 	RenderAsDateTime    RenderAs = "date-time"
 	RenderAsVersion     RenderAs = "version"
 	RenderAsNumber      RenderAs = "number"
@@ -347,3 +366,14 @@ const (
 	RenderAsObject      RenderAs = "object"
 	RenderAsList        RenderAs = "list"
 )
+
+// DecodeError is what ParseAs returns when a value passes its rules and cannot be decoded into the type asked for.
+type DecodeError struct {
+	// Schema is the key of the schema validated, such as "signUp".
+	Schema string
+	Err    error
+}
+
+func (err *DecodeError) Error() string { return err.Schema + ": " + err.Err.Error() }
+
+func (err *DecodeError) Unwrap() error { return err.Err }

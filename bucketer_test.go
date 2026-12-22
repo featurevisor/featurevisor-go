@@ -25,7 +25,7 @@ func TestGetBucketedNumber(t *testing.T) {
 	// under seed 1, with the bucketed number each gives.
 	t.Run("hashes and buckets the portable keys as the contract pins them", func(t *testing.T) {
 		fixture := loadConformanceFixture(t)
-		if fixture.Version != 16 || len(fixture.BucketedNumbers) == 0 {
+		if fixture.Version != 17 || len(fixture.BucketedNumbers) == 0 {
 			t.Fatalf("unsupported fixture version %d with %d bucketed numbers", fixture.Version, len(fixture.BucketedNumbers))
 		}
 		for _, item := range fixture.BucketedNumbers {
