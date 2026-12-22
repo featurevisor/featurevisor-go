@@ -65,6 +65,8 @@ type derivedMembers struct {
 	revision string
 	// context is, in a view, the count of context and sticky changes the members were made at.
 	context uint64
+	// reads is whether the schema reads values, so what describes it follows the context.
+	reads bool
 
 	once      sync.Once
 	described described
@@ -82,7 +84,7 @@ type described struct {
 }
 
 func newHandle(schemas *Schemas, key string, options *HandleOptions, steps []step, v *view) *Handle {
-	h := &Handle{schemas: schemas, key: key, options: options, steps: steps, path: formatSteps(steps), view: v, handles: map[string]*Handle{}}
+	h := &Handle{schemas: schemas, key: key, options: options, steps: steps, path: formatSteps(steps), view: v}
 	if options != nil {
 		h.formMessages = formMessages(options.Messages)
 	}
@@ -553,14 +555,15 @@ func (h *Handle) members() *derivedMembers {
 	}
 	revision := s.api.GetRevision()
 	var changes uint64
-	if h.view != nil || s.readsValues(h.key) {
+	reads := s.readsValues(h.key)
+	if h.view != nil || reads {
 		changes = s.contextVersion()
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	current := h.derived
 	if current == nil || current.version != version || current.revision != revision || current.context != changes {
-		current = &derivedMembers{version: version, revision: revision, context: changes, made: map[string]any{}}
+		current = &derivedMembers{version: version, revision: revision, context: changes, reads: reads}
 		h.derived = current
 	}
 	return current
@@ -576,7 +579,7 @@ func (h *Handle) derive(kind string, needsNode bool, make func(d described, reso
 	if needsNode {
 		current.once.Do(func() {
 			var found bool
-			current.described, found = h.describe(h.view, s.readsValues(h.key), false)
+			current.described, found = h.describe(h.view, current.reads, false)
 			if !found {
 				current.described = described{value: absent}
 			}
@@ -590,6 +593,9 @@ func (h *Handle) derive(kind string, needsNode bool, make func(d described, reso
 	}
 	made = make(current.described, s)
 	current.mu.Lock()
+	if current.made == nil {
+		current.made = map[string]any{}
+	}
 	current.made[kind] = made
 	current.mu.Unlock()
 	return made
@@ -919,6 +925,9 @@ func (h *Handle) handle(id string, more func() []step) *Handle {
 	steps := append(append([]step{}, h.steps...), more()...)
 	field := newHandle(h.schemas, h.key, h.options, steps, h.view)
 	field.formMessages = h.formMessages
+	if h.handles == nil {
+		h.handles = map[string]*Handle{}
+	}
 	h.handles[id] = field
 	return field
 }

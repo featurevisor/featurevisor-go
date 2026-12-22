@@ -62,7 +62,7 @@ func adjustOnce(adjust adjustFunc, known *adjusted) adjustFunc {
 			if known.nodes == nil {
 				known.nodes = map[uintptr]*adjustedNode{}
 			}
-			byNode = &adjustedNode{node: object, objects: map[objectKey]adjustedValue{}, primitives: map[any]any{}}
+			byNode = &adjustedNode{node: object}
 			known.nodes[identity(object)] = byNode
 		}
 		var rules any
@@ -81,8 +81,14 @@ func adjustOnce(adjust adjustFunc, known *adjusted) adjustFunc {
 		rules = adjust(value, at)
 		known.mu.Lock()
 		if isObject {
+			if byNode.objects == nil {
+				byNode.objects = map[objectKey]adjustedValue{}
+			}
 			byNode.objects[key] = adjustedValue{value: at, rules: rules}
 		} else {
+			if byNode.primitives == nil {
+				byNode.primitives = map[any]any{}
+			}
 			byNode.primitives[at] = rules
 		}
 		known.mu.Unlock()

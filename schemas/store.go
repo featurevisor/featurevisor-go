@@ -107,9 +107,11 @@ type store struct {
 	revision string
 	// contextChanges counts the instance's context and sticky changes, which a view's conditions read.
 	// It counts from the first view on, which is when the store starts listening.
-	contextChanges uint64
-	watching       bool
-	watchStops     []featurevisor.Unsubscribe
+	contextChanges atomic.Uint64
+	watching       atomic.Bool
+	// watchMu keeps two first calls from both listening.
+	watchMu    sync.Mutex
+	watchStops []featurevisor.Unsubscribe
 }
 
 type compiledNode struct {
@@ -414,15 +416,12 @@ func matcherOf(scope featurevisor.PackageEvaluationScope) matcher {
 // view's conditions read. It listens from the first call on, so an instance without a view never makes
 // the SDK work out what changed.
 func (s *store) contextVersion() uint64 {
-	s.mu.Lock()
-	if !s.watching {
-		s.watching = true
-		s.mu.Unlock()
-		bump := func(featurevisor.EventDetails) {
-			s.mu.Lock()
-			s.contextChanges++
-			s.mu.Unlock()
-		}
+	if s.watching.Load() {
+		return s.contextChanges.Load()
+	}
+	s.watchMu.Lock()
+	if !s.watching.Load() {
+		bump := func(featurevisor.EventDetails) { s.contextChanges.Add(1) }
 		stops := []featurevisor.Unsubscribe{
 			s.f.On(featurevisor.EventNameContextSet, bump),
 			s.f.On(featurevisor.EventNameStickyFeaturesSet, bump),
@@ -430,9 +429,11 @@ func (s *store) contextVersion() uint64 {
 		}
 		s.mu.Lock()
 		s.watchStops = append(s.watchStops, stops...)
+		s.mu.Unlock()
+		s.watching.Store(true)
 	}
-	defer s.mu.Unlock()
-	return s.contextChanges
+	s.watchMu.Unlock()
+	return s.contextChanges.Load()
 }
 
 // once reports whether an id is new for the datafile that is current, forgetting the ids of an earlier one.
