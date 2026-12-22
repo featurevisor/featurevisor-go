@@ -46,6 +46,27 @@ type adjustedValue struct {
 
 // adjustOnce gives an adjuster that asks once for each node and value. Every field of a form walks
 // from the schema's root, so without it each would match all of the root's mutations again.
+func adjusterIn(r *run, s *store) adjustFunc {
+	return func(value any, at any) any {
+		object := asMap(value)
+		if object == nil || !hasMutations(object) {
+			return value
+		}
+		mutations, _ := asList(object["mutations"])
+		var id string
+		if len(mutations) <= 64 {
+			id = idOfMask(r.maskFor(object, mutations, at))
+		} else {
+			id = matchingMutations(object, at, r.matcherFunc())
+		}
+		rules, err := s.rules(object, id)
+		if err != nil {
+			return value
+		}
+		return rules
+	}
+}
+
 func adjustOnce(adjust adjustFunc, known *adjusted) adjustFunc {
 	return func(value any, at any) any {
 		object := asMap(value)
@@ -141,32 +162,66 @@ func childrenOf(object node, each func(child any, name string, many string) bool
 	}
 }
 
-// mapChildren copies a node with each child mapped: a property with its key, the items and an open
-// object's values with [] and *, and a oneOf branch with none.
+// mapChildren gives a node with each child mapped: a property with its key, the items and an open
+// object's values with [] and *, and a oneOf branch with none. The node itself comes back when every
+// child maps to itself, so only what a mutation, a keyword that reads or a reference changes is copied.
 func mapChildren(object node, mapChild func(child any, name string, many string) any) node {
-	copied := make(map[string]any, len(object))
-	for key, value := range object {
+	var copied map[string]any
+	change := func(key string, value any) {
+		if copied == nil {
+			copied = make(map[string]any, len(object))
+			for each, item := range object {
+				copied[each] = item
+			}
+		}
 		copied[key] = value
 	}
 	if properties := asMap(object["properties"]); properties != nil {
-		mapped := make(map[string]any, len(properties))
-		for _, key := range sortedKeys(properties) {
-			mapped[key] = mapChild(properties[key], key, "")
+		var mapped map[string]any
+		for key, property := range properties {
+			found := mapChild(property, key, "")
+			if mapped == nil && !identical(found, property) {
+				mapped = make(map[string]any, len(properties))
+				for each, item := range properties {
+					mapped[each] = item
+				}
+			}
+			if mapped != nil {
+				mapped[key] = found
+			}
 		}
-		copied["properties"] = mapped
+		if mapped != nil {
+			change("properties", mapped)
+		}
 	}
 	if items := asMap(object["items"]); items != nil {
-		copied["items"] = mapChild(items, "", "[]")
+		if found := mapChild(items, "", "[]"); !identical(found, items) {
+			change("items", found)
+		}
 	}
 	if additional := asMap(object["additionalProperties"]); additional != nil {
-		copied["additionalProperties"] = mapChild(additional, "", "*")
+		if found := mapChild(additional, "", "*"); !identical(found, additional) {
+			change("additionalProperties", found)
+		}
 	}
 	if branches, ok := asList(object["oneOf"]); ok {
-		mapped := make([]any, len(branches))
+		var mapped []any
 		for index, branch := range branches {
-			mapped[index] = mapChild(branch, "", "")
+			found := mapChild(branch, "", "")
+			if mapped == nil && !identical(found, branch) {
+				mapped = make([]any, len(branches))
+				copy(mapped, branches[:index])
+			}
+			if mapped != nil {
+				mapped[index] = found
+			}
 		}
-		copied["oneOf"] = mapped
+		if mapped != nil {
+			change("oneOf", mapped)
+		}
+	}
+	if copied == nil {
+		return object
 	}
 	return copied
 }

@@ -152,8 +152,7 @@ type packageEvaluation struct {
 func (i *Featurevisor) beginPackageEvaluation(request PackageEvaluationRequest, module *FeaturevisorModule, answers bool) *packageEvaluation {
 	kind := EvaluationType(request.Type)
 	dependencies := i.getEvaluationDependencies(request.Context, OverrideOptions{})
-	// One session for every condition the package answers in this evaluation.
-	dependencies.session = &evaluationSession{}
+	// The one session for every condition the package answers is made when the first one is asked.
 	dependencies.currentEvaluation = EvaluationDependency{Type: kind, Key: request.Key}
 	p := &packageEvaluation{
 		instance: i,
@@ -166,7 +165,26 @@ func (i *Featurevisor) beginPackageEvaluation(request PackageEvaluationRequest, 
 			evaluateDependencies: dependencies,
 		},
 	}
-	func() {
+	if hasBeforeEvaluation(p.options.modulesManager.GetAll()) {
+		p.runBeforeEvaluation()
+	}
+	p.options.currentEvaluation = EvaluationDependency{Type: kind, Key: request.Key}
+	return p
+}
+
+func hasBeforeEvaluation(modules []*FeaturevisorModule) bool {
+	for _, module := range modules {
+		if module.BeforeEvaluation != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// runBeforeEvaluation is beginPackageEvaluation's module phase.
+func (p *packageEvaluation) runBeforeEvaluation() {
+	answers := p.answers
+	{
 		// The module running when one panics, which Read's report names.
 		var running *FeaturevisorModule
 		completed := false
@@ -183,9 +201,14 @@ func (i *Featurevisor) beginPackageEvaluation(request PackageEvaluationRequest, 
 		}()
 		beforeModulesRunning(&p.options, p.options.modulesManager.GetAll(), &running)
 		completed = true
-	}()
-	p.options.currentEvaluation = EvaluationDependency{Type: kind, Key: request.Key}
-	return p
+	}
+}
+
+// ensureSession makes the evaluation's one session when its first condition or read needs it.
+func (p *packageEvaluation) ensureSession() {
+	if p.options.session == nil {
+		p.options.session = &evaluationSession{}
+	}
 }
 
 func (p *packageEvaluation) scope() PackageEvaluationScope {
@@ -239,6 +262,7 @@ func (p *packageEvaluation) match(conditions interface{}, readers map[string]Con
 			p.report("matchConditions failed", fmt.Errorf("%v", recovered))
 		}
 	}()
+	p.ensureSession()
 	current := p.options.evaluateDependencies
 	matched = p.instance.packageConditionsAreMatched(conditions, &current, readers, string(p.kind), p.key)
 	completed = true
@@ -264,6 +288,7 @@ func (p *packageEvaluation) read(source map[string]interface{}) (value interface
 			p.report("read failed", fmt.Errorf("%v", recovered))
 		}
 	}()
+	p.ensureSession()
 	current := p.options.evaluateDependencies
 	// A feature's own conditions and a variable's never see a package's readers.
 	current.readers = nil

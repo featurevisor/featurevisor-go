@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"sync"
 
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
 )
@@ -151,16 +150,11 @@ func (err *ValidationError) Flatten() FlattenedIssues { return flatten(err.Issue
 
 // MessageInfo is what a message function and a translator get besides the issue.
 type MessageInfo struct {
-	once    sync.Once
-	make    func() featurevisor.Context
 	context featurevisor.Context
 }
 
-// Context is the instance's context, with any given to the validation merged over it, merged only when read.
-func (info *MessageInfo) Context() featurevisor.Context {
-	info.once.Do(func() { info.context = info.make() })
-	return info.context
-}
+// Context is the instance's context, with any given to the validation merged over it.
+func (info *MessageInfo) Context() featurevisor.Context { return info.context }
 
 // Message words an issue: a Template, or a MessageFunc.
 type Message interface{ isMessage() }

@@ -337,8 +337,16 @@ type access struct {
 	scope   featurevisor.PackageEvaluationScope
 }
 
+// matcher answers conditions in the evaluation's session, made when the first condition is asked.
+func (a access) matcher() matcher {
+	if a.match == nil {
+		return matcherOf(a.scope)
+	}
+	return a.match
+}
+
 func accessOf(scope featurevisor.PackageEvaluationScope) access {
-	return access{context: scope.Context, match: matcherOf(scope), scope: scope}
+	return access{context: scope.Context, scope: scope}
 }
 
 // evaluate runs the body in the schema's evaluation, through every module phase, as read does and then

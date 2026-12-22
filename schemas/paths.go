@@ -129,11 +129,20 @@ func partText(part any) string { return fmt.Sprint(part) }
 
 // formatPath writes a concrete path with dots, such as items.0.name.
 func formatPath(path []any) string {
-	parts := make([]string, len(path))
-	for index, part := range path {
-		parts[index] = partText(part)
+	switch len(path) {
+	case 0:
+		return ""
+	case 1:
+		return partText(path[0])
 	}
-	return strings.Join(parts, ".")
+	var out strings.Builder
+	for index, part := range path {
+		if index > 0 {
+			out.WriteByte('.')
+		}
+		out.WriteString(partText(part))
+	}
+	return out.String()
 }
 
 // isAtOrInside reports whether inner is outer or a path inside it.

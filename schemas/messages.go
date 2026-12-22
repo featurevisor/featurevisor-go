@@ -352,8 +352,10 @@ func chooseMessage(code Code, params map[string]any, at position, from sources, 
 	_, hasTitles := params["titles"]
 	listless := code == CodeEnum && !hasOptions && !hasTitles
 
-	if form := from.form[strings.Join(at.mpath, messageSeparator)][code]; usable(form) && fits(form, listless) {
-		return applyMessage(form, params, from.info)
+	if len(from.form) > 0 {
+		if form := from.form[strings.Join(at.mpath, messageSeparator)][code]; usable(form) && fits(form, listless) {
+			return applyMessage(form, params, from.info)
+		}
 	}
 	for _, s := range at.scopes {
 		if s.base > len(at.mpath) {

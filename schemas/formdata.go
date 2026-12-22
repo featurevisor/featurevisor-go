@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 var numberPattern = regexp.MustCompile(`^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$`)
@@ -311,6 +313,30 @@ func settle(object any, value any, resolve resolver, above []any, absentRow bool
 	return value
 }
 
+// stepsKept holds the parsed names a form posts, which are the same from one request to the next. It is
+// bounded, since a name is whatever a request says, and starts again past that. Steps are only read.
+var (
+	stepsKept  sync.Map
+	stepsCount atomic.Int64
+)
+
+const maxStepsKept = 1024
+
+func formSteps(name string) []step {
+	if kept, found := stepsKept.Load(name); found {
+		return kept.([]step)
+	}
+	steps := parsePath(name)
+	if len(name) <= 256 {
+		if stepsCount.Add(1) > maxStepsKept {
+			stepsKept.Range(func(key, _ any) bool { stepsKept.Delete(key); return true })
+			stepsCount.Store(1)
+		}
+		stepsKept.Store(name, steps)
+	}
+	return steps
+}
+
 // formEntry is one name and text of a posted form.
 type formEntry struct{ name, raw string }
 
@@ -412,7 +438,7 @@ func readFormData(object any, entries []formEntry, resolve resolver) any {
 	left := &room{gaps: len(entries)}
 
 	for _, each := range entries {
-		steps := parsePath(each.name)
+		steps := formSteps(each.name)
 		skip := len(steps) == 0 || len(steps) > maxFormSteps
 		for _, s := range steps {
 			skip = skip || (s.kind == stepIndex && s.index >= len(entries))

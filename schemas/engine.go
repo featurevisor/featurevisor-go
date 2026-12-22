@@ -31,6 +31,8 @@ type run struct {
 	following []followed
 	// match answers conditions in the schema's package evaluation, with the context its modules leave.
 	match matcher
+	// matching is the evaluation conditions are asked in, which match is made from when one first is.
+	matching featurevisor.PackageEvaluationScope
 	// facts are what the schema's rules say of it, worked out once per datafile.
 	facts *schemaFacts
 	// reading is how the value is read, for a schema that does not read every value as given.
@@ -41,6 +43,89 @@ type run struct {
 	// then fails closed whatever the rules find, so no issue is kept or worded, and no application code
 	// runs for one. Its zero value, in a read, never fails.
 	scope featurevisor.PackageEvaluationScope
+	// context is what the evaluation's modules left, for the message info made when something needs it.
+	context featurevisor.Context
+	// ready says the run was set up for its validation, which a failed evaluation may not have reached.
+	ready bool
+	// at, found and read are what the walk found for the value, kept here so one validation allocates them once.
+	at    located
+	found bool
+	read  any
+	// matched are which mutations matched the value at a node, kept so reading the value and judging
+	// it, which meet the same nodes and values, ask the conditions once.
+	matched  [matchedRoom]matchedMask
+	nMatched int
+	// pathBuf and mpathBuf are the room a walk's paths grow into, so a field's costs no allocation.
+	pathBuf  [pathRoom]any
+	mpathBuf [pathRoom]string
+}
+
+// matchedRoom is how many nodes and values a run remembers the matching mutations of.
+const matchedRoom = 32
+
+// matchedMask is one remembered answer: the node, the value, and the mutations that matched it.
+type matchedMask struct {
+	node      uintptr
+	key       objectKey
+	isObject  bool
+	primitive any
+	mask      uint64
+}
+
+// comparablePrimitive reports whether a value is one that == can compare.
+func comparablePrimitive(value any) bool {
+	switch value.(type) {
+	case nil, string, float64, bool, int, int64, int32, uint, uint64, float32, json.Number:
+		return true
+	}
+	return false
+}
+
+// maskFor gives which of a node's mutations, at most 64, match the value at it, asking the
+// conditions once for a node and value in a validation.
+func (r *run) maskFor(object node, mutations []any, value any) uint64 {
+	key, isObject := objectKeyOf(value)
+	if !isObject && !comparablePrimitive(value) {
+		return matchingMask(mutations, value, r.matcherFunc())
+	}
+	at := identity(object)
+	for index := 0; index < r.nMatched; index++ {
+		entry := &r.matched[index]
+		if entry.node == at && entry.isObject == isObject && ((isObject && entry.key == key) || (!isObject && entry.primitive == value)) {
+			return entry.mask
+		}
+	}
+	mask := matchingMask(mutations, value, r.matcherFunc())
+	if r.nMatched < matchedRoom {
+		r.matched[r.nMatched] = matchedMask{node: at, key: key, isObject: isObject, primitive: value, mask: mask}
+		r.nMatched++
+	}
+	return mask
+}
+
+// runs are kept for the next validation once one has answered and nothing can hold on to it.
+var runs = sync.Pool{New: func() any { return new(run) }}
+
+// release gives a run back once its issues have been taken out of it.
+func (r *run) release() {
+	*r = run{}
+	runs.Put(r)
+}
+
+// matcherFunc gives the run's matcher, made on the first call, so a schema without conditions makes none.
+func (r *run) matcherFunc() matcher {
+	if r.match == nil {
+		r.match = matcherOf(r.matching)
+	}
+	return r.match
+}
+
+// info is what a message function and a translator get, made when one is first asked for.
+func (r *run) info() *MessageInfo {
+	if r.sources.info == nil {
+		r.sources.info = &MessageInfo{context: r.context}
+	}
+	return r.sources.info
 }
 
 // followed is a reference being followed, and how deep in the value it was.
@@ -53,7 +138,7 @@ type followed struct {
 type matcher func(conditions any, input featurevisor.ConditionReader) bool
 
 func (r *run) trialRun() *run {
-	return &run{schema: r.schema, sources: r.sources, translate: r.translate, trial: true, depth: r.depth, following: r.following, match: r.match, reading: r.reading, around: r.around, scope: r.scope, facts: r.facts}
+	return &run{schema: r.schema, sources: r.sources, translate: r.translate, trial: true, depth: r.depth, following: r.following, match: r.matcherFunc(), reading: r.reading, around: r.around, scope: r.scope, facts: r.facts}
 }
 
 // position is where validation is in a value: its path, its message path and the schema messages around it.
@@ -151,7 +236,7 @@ func translateIssues(r *run, from int) {
 		return
 	}
 	for index := from; index < len(r.issues); index++ {
-		if translated := r.translate(r.issues[index], r.sources.info); translated != "" {
+		if translated := r.translate(r.issues[index], r.info()); translated != "" {
 			r.issues[index].Message = translated
 		}
 	}
@@ -606,7 +691,10 @@ func compileString(object node, resolve resolver) typedValidator {
 		if hasFormat && !matchesFormat(format, text) {
 			report(r, at, CodeFormat, map[string]any{"format": format})
 		}
-		if limit.minLength.set || limit.maxLength.set {
+		// Code points lie between a quarter of the bytes and all of them, so they are counted only
+		// when that does not already say the text is long enough and short enough.
+		if bytes := len(text); (limit.minLength.set && float64((bytes+3)/4) < limit.minLength.value) ||
+			(limit.maxLength.set && float64(bytes) > limit.maxLength.value) {
 			length := codePointLength(text)
 			if limit.minLength.set && float64(length) < limit.minLength.value {
 				report(r, at, CodeMinLength, map[string]any{"minLength": limit.minLength.value, "length": length})
@@ -766,10 +854,11 @@ func compileObject(object node, resolve resolver) validator {
 	type property struct {
 		validate validator
 		name     any
+		key      string
 	}
 	compiled := make(map[string]property, len(properties))
 	for key, node := range properties {
-		compiled[key] = property{compileNode(node, resolve), key}
+		compiled[key] = property{compileNode(node, resolve), key, key}
 	}
 	// Without dependentRequired, what an object requires is the same for every value.
 	var required []requiredKey
@@ -783,8 +872,30 @@ func compileObject(object node, resolve resolver) validator {
 	if asMap(additional) != nil {
 		compiledAdditional = compileNode(additional, resolve)
 	}
+	// Properties in key order, so a value whose keys are all properties walks them without sorting its own.
+	sortedProperties := make([]property, 0, len(compiled))
+	for _, key := range sortedKeys(properties) {
+		sortedProperties = append(sortedProperties, compiled[key])
+	}
+	const seenRoom = 16
+	scannable := len(sortedProperties) <= seenRoom
 	return func(value any, r *run, at position) {
 		values := value.(map[string]any)
+		// One look at the object's own keys: which properties it holds, and whether it holds nothing else.
+		var held [seenRoom]any
+		var seen uint32
+		everyKeyIsProperty := false
+		if scannable && len(values) <= len(sortedProperties) {
+			count := 0
+			for index := range sortedProperties {
+				if item, found := values[sortedProperties[index].key]; found {
+					held[index] = item
+					seen |= 1 << index
+					count++
+				}
+			}
+			everyKeyIsProperty = count == len(values)
+		}
 		// Each key the object requires must be there, whatever properties holds.
 		needs := required
 		if !fixed {
@@ -804,6 +915,16 @@ func compileObject(object node, resolve resolver) validator {
 		// Its fields read the object around them, and what is around this object is back once they are judged.
 		outer := r.around
 		r.around = values
+		if everyKeyIsProperty {
+			for index := range sortedProperties {
+				if seen&(1<<index) != 0 {
+					property := &sortedProperties[index]
+					property.validate(held[index], r, position{path: pushPath(at.path, property.name), lookup: lookup{mpath: pushStrings(at.mpath, property.key), scopes: at.scopes}})
+				}
+			}
+			r.around = outer
+			return
+		}
 		// Keys in a stable order, since Go's maps have none.
 		for _, key := range sortedKeys(values) {
 			item := values[key]
@@ -880,7 +1001,7 @@ func compileRules(object node, resolve resolver) validator {
 		return compileOneOf(object, resolve)
 	}
 	ofType := compileTyped(object, resolve)
-	own := func(value any, r *run, at position) { ofType(value, r, at, nil) }
+	own := compileOwn(object, resolve, ofType)
 	// A listed date, timestamp or version must still be one, so its typed rules run after the value matches.
 	var typed validator
 	if _, hasFormat := object["format"]; hasFormat {
@@ -934,6 +1055,66 @@ func compileRules(object node, resolve resolver) validator {
 		return func(value any, r *run, at position) { listedValue(options, value, r, at) }
 	}
 	return own
+}
+
+// compileOwn is the node's own rules for a value, which for a known type checks the kind once and then runs
+// that type's keywords alone, and nothing at all for text, a number or a boolean that has none.
+func compileOwn(object node, resolve resolver, ofType typedValidator) validator {
+	declared := object["type"]
+	kind, _ := asString(declared)
+	mismatch := func(value any, r *run, at position) {
+		report(r, at, CodeType, map[string]any{"type": declared, "received": kindOf(value)})
+	}
+	has := func(keywords ...string) bool {
+		for _, keyword := range keywords {
+			if _, found := object[keyword]; found {
+				return true
+			}
+		}
+		return false
+	}
+	switch kind {
+	case "string":
+		if !has("minLength", "maxLength", "format", "pattern") {
+			return func(value any, r *run, at position) {
+				if _, isText := value.(string); !isText {
+					mismatch(value, r, at)
+				}
+			}
+		}
+		text := compileString(object, resolve)
+		return func(value any, r *run, at position) {
+			if _, isText := value.(string); !isText {
+				mismatch(value, r, at)
+				return
+			}
+			text(value, r, at, nil)
+		}
+	case "integer", "number":
+		whole := kind == "integer"
+		if !has("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf") {
+			return func(value any, r *run, at position) {
+				if n, isNumber := number(value); !isNumber || math.IsInf(n, 0) || math.IsNaN(n) || (whole && math.Trunc(n) != n) {
+					mismatch(value, r, at)
+				}
+			}
+		}
+		numeric := compileNumber(object)
+		return func(value any, r *run, at position) {
+			if n, isNumber := number(value); !isNumber || math.IsInf(n, 0) || math.IsNaN(n) || (whole && math.Trunc(n) != n) {
+				mismatch(value, r, at)
+				return
+			}
+			numeric(value, r, at, nil)
+		}
+	case "boolean":
+		return func(value any, r *run, at position) {
+			if _, isBoolean := value.(bool); !isBoolean {
+				mismatch(value, r, at)
+			}
+		}
+	}
+	return func(value any, r *run, at position) { ofType(value, r, at, nil) }
 }
 
 // compileTyped compiles a node's rules by its type: the type itself, then the keywords that type takes.
@@ -1329,7 +1510,7 @@ func compileMutations(object node, resolve resolver) validator {
 		var mask uint64
 		var id string
 		if small {
-			mask = matchingMask(mutations, value, r.match)
+			mask = r.maskFor(object, mutations, value)
 			mu.Lock()
 			current = byMask[mask]
 			mu.Unlock()
@@ -1337,7 +1518,7 @@ func compileMutations(object node, resolve resolver) validator {
 				id = idOfMask(mask)
 			}
 		} else {
-			id = matchingMutations(object, value, r.match)
+			id = matchingMutations(object, value, r.matcherFunc())
 			mu.Lock()
 			current = variants[id]
 			mu.Unlock()
@@ -1559,7 +1740,7 @@ func compileIssues(object node, rules validator, resolve resolver) validator {
 		input := inputReader(value)
 		for index, item := range entries {
 			entry := asMap(item)
-			if entry == nil || waitsFor(found, waits[index]) || !r.match(entry["conditions"], input) {
+			if entry == nil || waitsFor(found, waits[index]) || !r.matcherFunc()(entry["conditions"], input) {
 				continue
 			}
 			// The entry's own path, read once with the fields it waits for.

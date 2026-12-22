@@ -695,7 +695,7 @@ func TestEvaluationSessionDoesNotExposeRequestInternalsToRetainedModuleOptions(t
 		t.Fatalf("root = %#v", value)
 	}
 	for _, options := range retained {
-		if options.session != nil || options.stateVersion != nil || options.refreshState != nil || options.modulesManager != nil || options.instanceEvaluationDataProvider != nil {
+		if options.session != nil || options.source != nil || options.modulesManager != nil || options.instanceEvaluationDataProvider != nil {
 			t.Fatalf("retained module options still own request internals: %#v", options)
 		}
 	}

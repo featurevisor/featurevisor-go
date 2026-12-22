@@ -162,6 +162,16 @@ func (g *reading) readAt(object any, value any, depth int, hops int) any {
 	if value == nil || value == absent || hops > maxReferenceDepth {
 		return value
 	}
+	// Text, a number or a boolean under a node with no reference, oneOf or mutations reads as given, or trimmed.
+	switch v := value.(type) {
+	case string, float64, bool:
+		if rules := asMap(object); rules != nil && plainRules(rules) {
+			if text, isText := v.(string); isText && rules["trim"] == true {
+				return trimmed(text)
+			}
+			return value
+		}
+	}
 	// It was read before it was judged, so the mutations that match it now are those that did.
 	if g.settling {
 		return g.under(g.adjust(object, value), value, depth, hops)
@@ -183,6 +193,19 @@ func (g *reading) readAt(object any, value any, depth int, hops int) any {
 		rules = next
 	}
 	return g.under(rules, value, depth, hops)
+}
+
+// plainRules reports whether a node has no reference, oneOf or mutations, so a primitive under it reads by its own keywords alone.
+// A primitive has no variant to choose, since a variant is told by a field of an object.
+func plainRules(rules node) bool {
+	if _, found := rules["schema"]; found {
+		return false
+	}
+	if _, found := rules["oneOf"]; found {
+		return false
+	}
+	_, found := rules["mutations"]
+	return !found
 }
 
 func (g *reading) follow(reference node, value any, depth int, hops int) any {
@@ -208,8 +231,7 @@ func (g *reading) fieldsOf(object node, value map[string]any, depth int) any {
 	properties := asMap(object["properties"])
 	additional := object["additionalProperties"]
 	var copied map[string]any
-	for _, key := range sortedKeys(value) {
-		given := value[key]
+	for key, given := range value {
 		field, listed := properties[key]
 		if !listed {
 			field = additional

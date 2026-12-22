@@ -289,7 +289,7 @@ func TestCompositionPurposeOwnershipMemoAndJSONOnce(t *testing.T) {
 		t.Error("composition JSON memo did not borrow the decoded source")
 	}
 	for _, options := range held {
-		if options.session != nil || options.refreshState != nil || options.stateVersion != nil {
+		if options.session != nil || options.source != nil {
 			t.Error("private session leaked")
 		}
 	}

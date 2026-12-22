@@ -222,37 +222,10 @@ func (c *FeaturevisorChild) getEvaluationDependencies(context Context, options O
 		bulk:                    options.bulk,
 	}
 	c.stateMu.RUnlock()
-	version := func() uint64 { return c.parent.stateGeneration.Load()*0x9e3779b97f4a7c15 ^ c.stateGeneration.Load() }
+	source := &childSource{c: c, context: context, options: options}
 	dependencies.storedContextSnapshot = copyContext(storedContext)
-	dependencies.refreshStickyVariables = func() *StickyVariables {
-		if options.stickyVariables != nil {
-			return options.stickyVariables
-		}
-		c.stateMu.RLock()
-		defer c.stateMu.RUnlock()
-		return c.stickyVariables
-	}
-	dependencies.seenStateVersion = version()
-	dependencies.stateVersion = version
-	dependencies.refreshState = func(current *evaluateDependencies) {
-		nextVersion := version()
-		if nextVersion == current.seenStateVersion {
-			return
-		}
-		nextContext := c.GetContext(nil)
-		c.stateMu.RLock()
-		current.Context = mergeChangedStoredContext(current.Context, current.storedContextSnapshot, nextContext, context)
-		current.storedContextSnapshot = copyContext(nextContext)
-		if options.stickyFeatures == nil {
-			current.stickyFeatures = c.stickyFeatures
-		}
-		if options.stickyVariables == nil {
-			current.stickyVariables = c.stickyVariables
-		}
-		current.instanceEvaluationDataProvider = c.parent.dataProvider()
-		current.seenStateVersion = nextVersion
-		c.stateMu.RUnlock()
-	}
+	dependencies.seenStateVersion = source.version()
+	dependencies.source = source
 	return dependencies
 }
 
@@ -744,4 +717,45 @@ func (c *FeaturevisorChild) GetFeatureEvaluations(context Context, featureKeys [
 	}
 
 	return result
+}
+
+// childSource tells an evaluation whether its child's state, or its parent's, has changed since it began.
+type childSource struct {
+	c       *FeaturevisorChild
+	context Context
+	options OverrideOptions
+}
+
+func (s *childSource) version() uint64 {
+	return s.c.parent.stateGeneration.Load()*0x9e3779b97f4a7c15 ^ s.c.stateGeneration.Load()
+}
+
+func (s *childSource) currentStickyVariables() *StickyVariables {
+	if s.options.stickyVariables != nil {
+		return s.options.stickyVariables
+	}
+	s.c.stateMu.RLock()
+	defer s.c.stateMu.RUnlock()
+	return s.c.stickyVariables
+}
+
+func (s *childSource) refresh(current *evaluateDependencies) {
+	c, options := s.c, s.options
+	nextVersion := s.version()
+	if nextVersion == current.seenStateVersion {
+		return
+	}
+	nextContext := c.GetContext(nil)
+	c.stateMu.RLock()
+	current.Context = mergeChangedStoredContext(current.Context, current.storedContextSnapshot, nextContext, s.context)
+	current.storedContextSnapshot = copyContext(nextContext)
+	if options.stickyFeatures == nil {
+		current.stickyFeatures = c.stickyFeatures
+	}
+	if options.stickyVariables == nil {
+		current.stickyVariables = c.stickyVariables
+	}
+	current.instanceEvaluationDataProvider = c.parent.dataProvider()
+	current.seenStateVersion = nextVersion
+	c.stateMu.RUnlock()
 }

@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
 )
@@ -16,10 +17,11 @@ import (
 // current datafile when it is used, so one handle stays right for the life of
 // an application, and handles are safe to use from many goroutines.
 type Handle struct {
-	schemas      *Schemas
-	key          string
-	steps        []step
-	path         string
+	schemas *Schemas
+	key     string
+	steps   []step
+	// pathText is the dotted path, made when first read.
+	pathText     atomic.Pointer[string]
 	options      *HandleOptions
 	formMessages map[string]map[Code]Message
 	view         *view
@@ -84,7 +86,7 @@ type described struct {
 }
 
 func newHandle(schemas *Schemas, key string, options *HandleOptions, steps []step, v *view) *Handle {
-	h := &Handle{schemas: schemas, key: key, options: options, steps: steps, path: formatSteps(steps), view: v}
+	h := &Handle{schemas: schemas, key: key, options: options, steps: steps, view: v}
 	if options != nil {
 		h.formMessages = formMessages(options.Messages)
 	}
@@ -98,7 +100,14 @@ const maxFieldHandles = 1024
 func (h *Handle) Key() string { return h.key }
 
 // Path is the field's path in its schema, such as "address.city" or "items[].name", or empty for the schema.
-func (h *Handle) Path() string { return h.path }
+func (h *Handle) Path() string {
+	if text := h.pathText.Load(); text != nil {
+		return *text
+	}
+	text := formatSteps(h.steps)
+	h.pathText.Store(&text)
+	return text
+}
 
 // Name is its own key in the object it sits in, such as "city", or empty for the schema itself.
 func (h *Handle) Name() string {
@@ -147,15 +156,19 @@ func (h *Handle) ValidateContext(ctx context.Context, value any, options ...Vali
 	// The rules run in the schema's evaluation, and checks in code after it.
 	r, at, found, read := h.answered(given, input)
 	if !found {
-		return Result{Value: value, Issues: r.issues}, nil
+		issues := r.issues
+		r.release()
+		return Result{Value: value, Issues: issues}, nil
 	}
 	answer := h.given(value, input, read)
 	checks := h.checks()
 	if len(checks) == 0 {
-		if len(r.issues) == 0 {
+		issues := r.issues
+		r.release()
+		if len(issues) == 0 {
 			return Result{Value: answer}, nil
 		}
-		return Result{Value: value, Issues: r.issues}, nil
+		return Result{Value: value, Issues: issues}, nil
 	}
 	return h.runChecks(ctx, value, answer, given, r, at, checks)
 }
@@ -203,21 +216,30 @@ func (h *Handle) contextFor(given featurevisor.Context) featurevisor.Context {
 
 // run gives a run that reports with the handle's messages and the application's, and answers conditions with match.
 func (h *Handle) run(given access) *run {
+	r := new(run)
+	h.setup(r, given)
+	return r
+}
+
+// setup makes a run ready for a validation of the handle's schema.
+func (h *Handle) setup(r *run, given access) {
 	s := h.store()
-	context := given.context
-	info := &MessageInfo{make: func() featurevisor.Context { return context }}
-	r := &run{
-		schema:    h.key,
-		sources:   sources{form: h.formMessages, app: h.schemas.options.Messages, info: info},
-		translate: h.schemas.options.Translate,
-		match:     given.match,
-		scope:     given.scope,
-		facts:     s.factsOf(h.key),
+	r.schema = h.key
+	r.sources = sources{form: h.formMessages, app: h.schemas.options.Messages}
+	r.translate = h.schemas.options.Translate
+	r.match = given.match
+	r.matching = given.scope
+	r.scope = given.scope
+	r.context = given.context
+	r.facts = s.factsOf(h.key)
+	r.ready = true
+	// What answers no message to word, such as a plain rule that passes, needs no info.
+	if r.translate != nil || len(r.sources.app) > 0 || len(r.sources.form) > 0 {
+		r.sources.info = &MessageInfo{context: given.context}
 	}
 	if r.facts.input.get(func() bool { return readsInput(s.entry(h.key), s) }) {
-		r.reading = newReading(s.adjuster(given.match), s)
+		r.reading = newReading(adjusterIn(r, s), s)
 	}
-	return r
 }
 
 // evaluated runs the body with a run in a read of the schema, so modules see it
@@ -241,42 +263,34 @@ func (h *Handle) evaluated(given featurevisor.Context, body func(r *run)) {
 func (h *Handle) answered(given featurevisor.Context, value any) (*run, located, bool, any) {
 	s := h.store()
 	context := h.contextFor(given)
-	// What the evaluation's body finds, kept together so a call allocates it once.
-	var found struct {
-		r       *run
-		at      located
-		located bool
-		read    any
-	}
-	found.read = value
+	r := runs.Get().(*run)
+	r.read = value
 	reason := s.evaluate(h.key, context, func(given access) featurevisor.PackageAnswer {
 		root, rootFound := s.resolveRoot(h.key)
-		found.r = h.run(given)
-		found.r.scope = given.scope
-		found.at, found.located = h.applyRules(value, found.r, root, rootFound)
-		if found.located && found.r.reading != nil {
-			found.read = found.r.reading.settled(found.at.node, found.at.value)
+		h.setup(r, given)
+		r.at, r.found = h.applyRules(value, r, root, rootFound)
+		if r.found && r.reading != nil {
+			r.read = r.reading.settled(r.at.node, r.at.value)
 		}
 		if given.scope.Err() != nil {
 			// The answer is error whatever is answered.
 			return featurevisor.PackageAnswer{}
 		}
-		return validationAnswer(found.r, root, rootFound)
+		return validationAnswer(r, root, rootFound)
 	})
-	r := found.r
-	if r == nil {
-		r = h.run(access{context: context, match: func(any, featurevisor.ConditionReader) bool { return false }})
+	if !r.ready {
+		h.setup(r, access{context: context, match: func(any, featurevisor.ConditionReader) bool { return false }})
 	}
 	r.scope = featurevisor.PackageEvaluationScope{}
 	if reason == ReasonValid {
 		r.issues = nil
 	} else if reason == featurevisor.EvaluationReasonError || len(r.issues) == 0 {
 		r.issues = nil
-		found.located = false
+		r.found = false
 		report(r, position{path: []any{}}, CodeRefineError, map[string]any{})
 		translateIssues(r, 0)
 	}
-	return r, found.at, found.located, found.read
+	return r, r.at, r.found, r.read
 }
 
 // validationAnswer is what a validation of the schema's rules answers modules:
@@ -377,7 +391,7 @@ func (h *Handle) locateField(value any, r *run, resolved compiledNode, found boo
 	}
 	inside := h.steps[h.view.from:]
 	values := h.readView(h.view, root, place(h.view.values, inside, value), r.reading)
-	field, ok := locate(s, root, h.steps, lookup{}, &walk{value: values, from: h.view.from, adjust: s.adjuster(r.match)})
+	field, ok := locate(s, root, h.steps, lookup{}, &walk{value: values, from: h.view.from, adjust: adjusterIn(r, s)})
 	if !ok {
 		return located{}, false
 	}
@@ -452,7 +466,7 @@ func (h *Handle) applyRules(value any, r *run, root compiledNode, rootFound bool
 		}
 		params := map[string]any{"schema": h.key}
 		if len(h.steps) > 0 {
-			params["field"] = h.path
+			params["field"] = h.Path()
 		}
 		report(r, position{path: []any{}}, CodeSchemaNotFound, params)
 	} else if found.excluded {
@@ -466,8 +480,12 @@ func (h *Handle) applyRules(value any, r *run, root compiledNode, rootFound bool
 		r.around = found.around
 		// Paths grow into room made once, so a field's costs no more than a place in it.
 		rooted := found.lookup
-		rooted.mpath = append(make([]string, 0, len(found.lookup.mpath)+pathRoom), found.lookup.mpath...)
-		found.validate(found.value, r, position{path: make([]any, 0, pathRoom), lookup: rooted})
+		if len(found.lookup.mpath) <= pathRoom {
+			rooted.mpath = append(r.mpathBuf[:0], found.lookup.mpath...)
+		} else {
+			rooted.mpath = append(make([]string, 0, len(found.lookup.mpath)+pathRoom), found.lookup.mpath...)
+		}
+		found.validate(found.value, r, position{path: r.pathBuf[:0], lookup: rooted})
 	}
 	// Last, once mutations have named their issues.
 	translateIssues(r, 0)
@@ -544,7 +562,7 @@ func (h *Handle) describe(v *view, reads bool, open bool) (described, bool) {
 	var result described
 	var ok bool
 	s.read(h.key, v.context, func(given access) {
-		adjust := adjustOnce(s.adjuster(given.match), h.sharedOf(v).adjusted)
+		adjust := adjustOnce(s.adjuster(given.matcher()), h.sharedOf(v).adjusted)
 		field, found := locate(s, root, h.steps, lookup{}, &walk{value: h.valuesOf(v, root, adjust), from: v.from, adjust: adjust})
 		if !found {
 			return
@@ -764,6 +782,8 @@ func foundChoice(answer any) bool {
 }
 
 func (h *Handle) runChecks(ctx context.Context, original any, answer any, given featurevisor.Context, r *run, at located, checks []check) (Result, error) {
+	// Made before the checks run side by side, which read it.
+	r.matcherFunc()
 	ruleIssues := append([]Issue{}, r.issues...)
 	// In a view from the root, a field's checks see the whole input with the value in its place,
 	// as they would validating the schema, and the issues of the fields they read hold them back.
@@ -775,7 +795,7 @@ func (h *Handle) runChecks(ctx context.Context, original any, answer any, given 
 	if input == absent {
 		input = nil
 	}
-	info := CheckInfo{Input: input, Context: r.sources.info.Context()}
+	info := CheckInfo{Input: input, Context: r.info().Context()}
 
 	type job struct {
 		check  check
@@ -916,7 +936,7 @@ func (h *Handle) reportCheck(r *run, at located, code Code, c check, path []any)
 	if code == CodeRefineError {
 		own = ""
 	}
-	reporting := &run{schema: r.schema, sources: r.sources, translate: r.translate, match: r.match}
+	reporting := &run{schema: r.schema, sources: r.sources, translate: r.translate, match: r.matcherFunc()}
 	reportOwn(reporting, position{path: path, lookup: found}, code, params, own)
 	translateIssues(reporting, 0)
 	return reporting.issues
@@ -1038,7 +1058,7 @@ func (h *Handle) Progress() Progress {
 		}
 		result := Progress{Required: []string{}, Missing: []string{}}
 		s.read(h.key, context, func(given access) {
-			matching := s.adjuster(given.match)
+			matching := s.adjuster(given.matcher())
 			adjust := matching
 			var w *walk
 			if h.view != nil {
@@ -1124,7 +1144,7 @@ func (h *Handle) StartingValues(saved any, options ...ValidateOptions) any {
 		return map[string]any{}
 	}
 	var above []string
-	if h.path == "" {
+	if len(h.steps) == 0 {
 		above = []string{h.key}
 	}
 	var given any = absent
@@ -1442,7 +1462,7 @@ func (h *Handle) sourceInfo(given featurevisor.Context) CheckInfo {
 			if given != nil {
 				v = &view{values: v.values, context: v.context, from: v.from}
 			}
-			if input := h.valuesOf(v, root, s.adjuster(call.match)); input != absent {
+			if input := h.valuesOf(v, root, s.adjuster(call.matcher())); input != absent {
 				info.Input = input
 			}
 		}
