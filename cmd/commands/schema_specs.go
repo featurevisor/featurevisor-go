@@ -16,12 +16,15 @@ import (
 type SchemaChecked struct {
 	Issues      []map[string]interface{}
 	Constraints []map[string]interface{}
+	// Excluded are the paths of the fields that do not apply to the value, each a list of keys and
+	// row indexes, found by walking the view of the value as expectedExcluded describes.
+	Excluded [][]interface{}
 }
 
 // SchemaValidator validates a value with a schema of an instance's datafile, for
 // schema specs. constraintPaths lists the fields a spec expects constraints for,
 // each a path of keys and row indexes, and is empty when it expects none.
-type SchemaValidator func(f *featurevisor.Featurevisor, schema string, value interface{}, constraintPaths [][]interface{}) SchemaChecked
+type SchemaValidator func(f *featurevisor.Featurevisor, schema string, value interface{}, constraintPaths [][]interface{}, wantExcluded bool) SchemaChecked
 
 var schemaValidator SchemaValidator
 
@@ -89,10 +92,20 @@ func runSchemaAssertion(assertion map[string]interface{}, schema string, datafil
 			path, _ := item.(map[string]interface{})["path"].([]interface{})
 			paths = append(paths, path)
 		}
-		checked := schemaValidator(f, schema, assertion["value"], paths)
+		expectedExcluded, wantExcluded := assertion["expectedExcluded"].([]interface{})
+		checked := schemaValidator(f, schema, assertion["value"], paths, wantExcluded)
 		f.Close()
 		issues, found = checked.Issues, checked.Constraints
 		issues = checkIssues(assertion, issues, fail)
+		if wantExcluded {
+			if lines := excludedLines(expectedExcluded, checked.Excluded); len(lines) > 0 {
+				actual := make([]interface{}, len(checked.Excluded))
+				for index, path := range checked.Excluded {
+					actual[index] = path
+				}
+				fail("The excluded fields differ from expectedExcluded:\n"+strings.Join(lines, "\n"), expectedExcluded, actual)
+			}
+		}
 	}
 	if len(expectedConstraints) > 0 {
 		if lines := constraintLines(expectedConstraints, found); len(lines) > 0 {
@@ -125,7 +138,7 @@ func undeliveredSchemaMessage(schema string, assertion map[string]interface{}, d
 
 // constraintMembers are the constraints a spec can expect, in the order the contract lists them,
 // which a spec's own order is not kept in.
-var constraintMembers = []string{"required", "minLength", "maxLength", "min", "max", "step", "multiple"}
+var constraintMembers = []string{"required", "minLength", "maxLength", "min", "max", "step", "multiple", "minItems", "maxItems"}
 
 // constraintLines says how each constraint a spec expects differs from what a form reads, with
 // undefined for one the field does not have.
@@ -160,6 +173,33 @@ func constraintLines(expected []interface{}, found []map[string]interface{}) []s
 				text = compactJSON(got)
 			}
 			lines = append(lines, fmt.Sprintf("       %s %s: expected %s, found %s", compactJSON(entry["path"]), member, compactJSON(want), text))
+		}
+	}
+	return lines
+}
+
+// excludedLines says how the fields that do not apply differ from those a spec expects, as sets of JSON
+// encoded paths, the missing ones first.
+func excludedLines(expected []interface{}, found [][]interface{}) []string {
+	wanted := map[string]bool{}
+	given := map[string]bool{}
+	for _, path := range expected {
+		wanted[compactJSON(path)] = true
+	}
+	for _, path := range found {
+		given[compactJSON(path)] = true
+	}
+	lines := []string{}
+	for _, path := range expected {
+		if text := compactJSON(path); !given[text] {
+			lines = append(lines, "       missing: "+text)
+			given[text] = true
+		}
+	}
+	for _, path := range found {
+		if text := compactJSON(path); !wanted[text] {
+			lines = append(lines, "       unexpected: "+text)
+			wanted[text] = true
 		}
 	}
 	return lines

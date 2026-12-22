@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"unicode/utf16"
 
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
 )
@@ -142,6 +143,9 @@ type store struct {
 	// facts are what each schema's rules say of it, worked out once per datafile, and read on every validation.
 	factsMu sync.RWMutex
 	facts   map[string]*schemaFacts
+	// outside and fingerprints are what each schema reads from outside its value, and the version it last made of it.
+	outside      map[string]outsideEntry
+	fingerprints map[string]fingerprint
 	// reported and revision hold what was said for the datafile of revision, dropped for a new one.
 	reported map[string]bool
 	// datafiles counts the datafiles set, which moves even when one keeps the revision of the last.
@@ -168,7 +172,7 @@ func newStore(f *featurevisor.Featurevisor) *store {
 	if f == nil {
 		panic("schemas need a Featurevisor instance")
 	}
-	s := &store{f: f, reported: map[string]bool{}, facts: map[string]*schemaFacts{}}
+	s := &store{f: f, reported: map[string]bool{}, facts: map[string]*schemaFacts{}, outside: map[string]outsideEntry{}, fingerprints: map[string]fingerprint{}}
 	address := reflect.ValueOf(f).Pointer()
 	_, taken := named.LoadOrStore(address, true)
 	name := ""
@@ -661,14 +665,88 @@ func (s *store) followsContext(key string) bool {
 }
 
 // contextualVersion is version, and with the context for a schema whose rules read it, for what renders with the schema.
-func (s *store) contextualVersion(key string) any {
+func (s *store) contextualVersion(key string, context featurevisor.Context) any {
 	version := s.version(key)
 	text, isText := version.(string)
 	if !isText || !s.followsContext(key) {
 		return version
 	}
-	return text + " " + strconv.FormatUint(s.contextVersion(), 10)
+	// Worked out again only once the context, a sticky value or the datafile has changed.
+	stamp := strconv.FormatUint(s.contextVersion(), 10) + " " + strconv.FormatUint(s.datafiles.Load(), 10) + " " + textOf(map[string]any(context))
+	s.mu.Lock()
+	kept, found := s.fingerprints[key]
+	s.mu.Unlock()
+	if found && kept.version == text && kept.stamp == stamp {
+		return kept.made
+	}
+	entry := s.entry(key)
+	s.mu.Lock()
+	known, found := s.outside[key]
+	s.mu.Unlock()
+	if !found || identity(known.node) != identity(entry) {
+		known = outsideEntry{node: entry, reads: outsideReadsOf(entry, s)}
+		s.mu.Lock()
+		if len(s.outside) >= maxReported {
+			s.outside = map[string]outsideEntry{}
+		}
+		s.outside[key] = known
+		s.mu.Unlock()
+	}
+	answers := []any{}
+	s.read(key, context, func(given access) {
+		for _, conditions := range known.reads.conditions {
+			answers = append(answers, s.answerOutside(func() any { return given.matcher()(conditions, noInput) }))
+		}
+		for _, source := range known.reads.sources {
+			answers = append(answers, s.answerOutside(func() any {
+				value, present := given.scope.Read(source)
+				return []any{present, value}
+			}))
+		}
+	})
+	made := text + " " + digest(textOf(answers))
+	s.mu.Lock()
+	if len(s.fingerprints) >= maxReported {
+		s.fingerprints = map[string]fingerprint{}
+	}
+	s.fingerprints[key] = fingerprint{version: text, stamp: stamp, made: made}
+	s.mu.Unlock()
+	return made
 }
+
+// outsideEntry is what a schema's node reads from outside its value, kept while the node is the same.
+type outsideEntry struct {
+	node  node
+	reads outsideReads
+}
+
+// fingerprint is the version a schema last made, with what it was made at.
+type fingerprint struct{ version, stamp, made string }
+
+// noInput reads nothing, for answering a schema's conditions without a value.
+func noInput(string) (interface{}, bool) { return nil, false }
+
+// answerOutside gives what work answers, or "error" for a read that fails.
+func (s *store) answerOutside(work func() any) (answer any) {
+	defer func() {
+		if recover() != nil {
+			answer = "error"
+		}
+	}()
+	return work()
+}
+
+// digest is a short digest of text, FNV-1a in base 36, so a version holds what was read without showing it.
+func digest(text string) string {
+	hash := uint32(0x811c9dc5)
+	for _, unit := range utf16Units(text) {
+		hash ^= uint32(unit)
+		hash *= 0x01000193
+	}
+	return strconv.FormatUint(uint64(hash), 36)
+}
+
+func utf16Units(text string) []uint16 { return utf16.Encode([]rune(text)) }
 
 // stringItems are the items of an array without items, which are strings, as one node, so its validator is kept.
 var stringItems = node{"type": "string"}

@@ -1264,3 +1264,128 @@ func progressOf(object any, value any, adjust adjustFunc, resolve resolver) Prog
 	visit(object, "", value, nil, 0)
 	return progress
 }
+
+// outsideReads is what a schema reads from outside its value: conditions to answer, and sources to read.
+type outsideReads struct {
+	conditions []any
+	sources    []map[string]any
+}
+
+// outsideSources collects the parts of a source that read outside the value: an attribute or a variable, and a lookup's table and key.
+func outsideSources(source any, into *[]map[string]any) {
+	object := asMap(source)
+	if object == nil {
+		return
+	}
+	if _, isInput := object["input"].(string); isInput {
+		return
+	}
+	if lookup := asMap(object["lookup"]); lookup != nil {
+		if asMap(lookup["table"]) == nil {
+			outsideSources(lookup, into)
+		}
+		outsideSources(object["key"], into)
+		return
+	}
+	*into = append(*into, object)
+}
+
+// outsideLeaves collects the leaves of conditions that read outside the value, each alone, and the sources compared with it.
+func outsideLeaves(conditions any, reads *outsideReads) {
+	tree := conditionTree(conditions)
+	if tree == nil {
+		return
+	}
+	if list, isList := asList(tree); isList {
+		for _, each := range list {
+			outsideLeaves(each, reads)
+		}
+		return
+	}
+	if text, isText := tree.(string); isText {
+		if text != "*" {
+			reads.conditions = append(reads.conditions, text)
+		}
+		return
+	}
+	object := asMap(tree)
+	if object == nil {
+		return
+	}
+	grouped := false
+	for _, group := range []string{"and", "or", "not"} {
+		if _, found := object[group]; found {
+			grouped = true
+			outsideLeaves(object[group], reads)
+		}
+	}
+	if grouped {
+		return
+	}
+	from := object["valueFrom"]
+	if _, isInput := object["input"].(string); isInput {
+		// The value's own side is the input, so only the other side reads outside.
+		outsideSources(from, &reads.sources)
+		return
+	}
+	if side := asMap(from); side != nil {
+		if _, isInput := side["input"].(string); isInput {
+			// Compared with a field, so what the leaf's own side reads is what can change.
+			if attribute, isText := object["attribute"].(string); isText {
+				reads.sources = append(reads.sources, map[string]any{"attribute": attribute})
+			} else if variable, isText := object["variable"].(string); isText {
+				source := map[string]any{"variable": variable, "path": object["path"]}
+				if feature, found := object["feature"]; found {
+					source["feature"] = feature
+				}
+				reads.sources = append(reads.sources, source)
+			}
+			return
+		}
+	}
+	reads.conditions = append(reads.conditions, object)
+}
+
+// outsideReadsOf gives what a schema reads from outside its value, at any depth, through references and
+// what its mutations write: the leaves of its mutations' and issue entries' conditions, each alone, and
+// every attribute, variable or table its keywords, defaults and entries' params read. Answering them
+// tells whether the same value could validate otherwise, without the context itself.
+func outsideReadsOf(object any, resolve resolver) outsideReads {
+	reads := outsideReads{}
+	seen := map[uintptr]bool{}
+	var collect func(each node) bool
+	collect = func(each node) bool {
+		if seen[identity(each)] {
+			return false
+		}
+		seen[identity(each)] = true
+		for _, keyword := range readKeywords(each) {
+			outsideSources(each[keyword], &reads.sources)
+		}
+		if isDefaultRead(each) {
+			outsideSources(child(each["annotations"], "default"), &reads.sources)
+		}
+		for _, name := range []string{"mutations", "issues"} {
+			list, _ := asList(each[name])
+			for _, item := range list {
+				entry := asMap(item)
+				if entry == nil {
+					continue
+				}
+				outsideLeaves(entry["conditions"], &reads)
+				params := asMap(entry["params"])
+				for _, key := range sortedKeys(params) {
+					outsideSources(params[key], &reads.sources)
+				}
+			}
+		}
+		for _, written := range writesOf(each, resolve) {
+			if asMap(written.written.part) != nil {
+				someNode(written.written.part, resolve, collect)
+			}
+		}
+		return false
+	}
+	someNode(object, resolve, collect)
+	return reads
+}

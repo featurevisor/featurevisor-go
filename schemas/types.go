@@ -236,6 +236,9 @@ type Refinement struct {
 	// Message is its message, a template that schema messages for its key can replace.
 	Message string
 	Check   func(ctx context.Context, value any, info CheckInfo) (bool, error)
+	// Verify is Check that also gives the params of a failure, which join the issue's and fill its
+	// message, never over refine or title. It is used instead of Check when it is set.
+	Verify func(ctx context.Context, value any, info CheckInfo) (bool, map[string]any, error)
 }
 
 // OptionSource gives a field choices from the application, such as cities from

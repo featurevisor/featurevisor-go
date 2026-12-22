@@ -77,7 +77,7 @@ func TestASchemaSpecGivesTheValidatorStickyValuesAndTheFieldsItExpectsConstraint
 	defer func() { schemaValidator = previous }()
 	var seenPaths [][]interface{}
 	var seenSticky interface{}
-	RegisterSchemaValidator(func(f *featurevisor.Featurevisor, schema string, value interface{}, paths [][]interface{}) SchemaChecked {
+	RegisterSchemaValidator(func(f *featurevisor.Featurevisor, schema string, value interface{}, paths [][]interface{}, wantExcluded bool) SchemaChecked {
 		seenPaths = paths
 		seenSticky = f.GetGlobalVariable("limit")
 		return SchemaChecked{Issues: []map[string]interface{}{}, Constraints: []map[string]interface{}{{"required": true, "maxLength": 5}, {}}}
@@ -120,5 +120,19 @@ func TestASchemaSpecSaysWhyTheDatafileLacksTheSchema(t *testing.T) {
 		if result.Errors != "      ✘ "+testCase.message+"\n" {
 			t.Fatalf("%v: %q", testCase.assertion, result.Errors)
 		}
+	}
+}
+
+func TestExcludedLinesNameWhatIsMissingAndWhatIsNot(t *testing.T) {
+	lines := excludedLines([]interface{}{[]interface{}{"a"}, []interface{}{"b", 0.0}}, [][]interface{}{{"b", 0}, {"c"}})
+	want := []string{"       missing: [\"a\"]", "       unexpected: [\"c\"]"}
+	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("%q", lines)
+	}
+	if lines := excludedLines([]interface{}{}, nil); len(lines) != 0 {
+		t.Fatalf("%q", lines)
+	}
+	if got := constraintLines([]interface{}{map[string]interface{}{"path": []interface{}{"invites"}, "minItems": 2.0}}, []map[string]interface{}{{"multiple": true, "minItems": 1}}); len(got) != 1 || got[0] != "       [\"invites\"] minItems: expected 2, found 1" {
+		t.Fatalf("%q", got)
 	}
 }

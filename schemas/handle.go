@@ -402,7 +402,7 @@ func (h *Handle) locateField(value any, r *run, resolved compiledNode, found boo
 		if r.reading != nil {
 			read = readAlone(field.node, value, h.steps, r.reading)
 		}
-		return located{validate: field.validate, node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes}, required: field.required,
+		return located{validate: field.validate, node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes, listTitle: h.itemListTitle(root, r, nil)}, required: field.required,
 			dependentOn: field.dependentOn, around: field.around, excluded: field.excluded, value: read, input: read}, true
 	}
 	inside := h.steps[h.view.from:]
@@ -454,8 +454,36 @@ func (h *Handle) locateField(value any, r *run, resolved compiledNode, found boo
 	// An optional object the input does not hold, or that holds no values once read, asks for none of
 	// its fields, as validating the whole input does not.
 	required := field.required && !(placedAt && len(inside) > 1 && field.around == nil)
-	return located{validate: s.compile(field.node), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes}, required: required,
+	listTitle := h.itemListTitle(root, r, &walk{value: values, from: h.view.from, adjust: adjusterIn(r, s)})
+	return located{validate: s.compile(field.node), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes, listTitle: listTitle}, required: required,
 		dependentOn: field.dependentOn, around: field.around, excluded: field.excluded, value: read, input: input, whole: around}, true
+}
+
+// listTitleOf gives the title of the nearest list a field's path is an item of, the one an item without
+// a title of its own takes, or empty.
+func listTitleOf(s *store, root any, steps []step, w *walk) string {
+	for end := len(steps) - 1; end >= 0; end-- {
+		if steps[end].kind != stepIndex && steps[end].kind != stepItems {
+			break
+		}
+		if list, ok := locate(s, root, steps[:end], lookup{}, w); ok {
+			if title := titleOf(list.node, s); title != "" {
+				return title
+			}
+		}
+	}
+	return ""
+}
+
+// itemListTitle is listTitleOf for this handle's own path, worked out only for an item.
+func (h *Handle) itemListTitle(root any, r *run, w *walk) string {
+	if len(h.steps) == 0 || (h.steps[len(h.steps)-1].kind != stepIndex && h.steps[len(h.steps)-1].kind != stepItems) {
+		return ""
+	}
+	if w == nil {
+		w = h.plainWalk(r.matcherFunc())
+	}
+	return listTitleOf(h.store(), root, h.steps, w)
 }
 
 // plainLocation gives where this handle's field sits outside a view, kept until its schema changes.
@@ -906,46 +934,32 @@ func (h *Handle) runChecks(ctx context.Context, original any, answer any, given 
 	}
 	// Each check's issues keep their place, whatever order answers arrive in.
 	outcomes := make([]Code, len(jobs))
+	// What a failed check gave for its message.
+	extras := make([]map[string]any, len(jobs))
 	// The error a check panicked with or returned, which fails closed and is told once.
 	failures := make([]error, len(jobs))
-	var group sync.WaitGroup
+	// Checks on one place run in order and stop at the first that fails, so a typo the first finds is
+	// never sent to the service the second asks. Places run side by side.
+	places := map[string][]int{}
+	order := []string{}
 	for index, current := range jobs {
+		key := stringify(plain(current.target.path))
+		if _, found := places[key]; !found {
+			order = append(order, key)
+		}
+		places[key] = append(places[key], index)
+	}
+	var group sync.WaitGroup
+	for _, key := range order {
 		group.Add(1)
-		go func(index int, current job) {
+		go func(indexes []int) {
 			defer group.Done()
-			// A check that panics, with nil too, which recover reports as nothing when GODEBUG has panicnil=1, fails closed.
-			completed := false
-			defer func() {
-				if completed {
+			for _, index := range indexes {
+				if !runCheck(ctx, jobs[index].check, jobs[index].target, info, &outcomes[index], &extras[index], &failures[index]) {
 					return
 				}
-				panicked := recover()
-				outcomes[index] = CodeRefineError
-				if err, isError := panicked.(error); isError {
-					failures[index] = err
-				} else {
-					failures[index] = fmt.Errorf("check panicked with %v", panicked)
-				}
-			}()
-			if current.check.kind == checkRefine {
-				passed, err := current.check.refinement.Check(ctx, current.target.value, info)
-				if err != nil {
-					outcomes[index] = CodeRefineError
-					failures[index] = err
-				} else if !passed {
-					outcomes[index] = CodeRefine
-				}
-			} else {
-				found, err := current.check.source.Lookup(ctx, current.target.value, info)
-				if err != nil {
-					outcomes[index] = CodeRefineError
-					failures[index] = err
-				} else if !foundChoice(found) {
-					outcomes[index] = CodeEnum
-				}
 			}
-			completed = true
-		}(index, current)
+		}(places[key])
 	}
 	group.Wait()
 	if err := ctx.Err(); err != nil {
@@ -957,13 +971,64 @@ func (h *Handle) runChecks(ctx context.Context, original any, answer any, given 
 			if failures[index] != nil {
 				h.store().fail(failure{code: "schema_check_error", schema: h.key, check: jobs[index].check.key, path: jobs[index].check.path, err: failures[index]})
 			}
-			issues = append(issues, h.reportCheck(r, at, outcome, jobs[index].check, jobs[index].target.path)...)
+			issues = append(issues, h.reportCheck(r, at, outcome, jobs[index].check, jobs[index].target.path, extras[index])...)
 		}
 	}
 	if len(issues) == 0 {
 		return Result{Value: answer}, nil
 	}
 	return Result{Value: original, Issues: issues}, nil
+}
+
+// runCheck runs one check on one target and says whether it passed, so the checks after it on the same
+// place may run. A check that panics, with nil too, which recover reports as nothing when GODEBUG has
+// panicnil=1, fails closed.
+func runCheck(ctx context.Context, c check, t target, info CheckInfo, outcome *Code, params *map[string]any, failure *error) (passed bool) {
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		panicked := recover()
+		*outcome = CodeRefineError
+		if err, isError := panicked.(error); isError {
+			*failure = err
+		} else {
+			*failure = fmt.Errorf("check panicked with %v", panicked)
+		}
+		passed = false
+	}()
+	if c.kind == checkRefine {
+		var ok bool
+		var err error
+		var more map[string]any
+		if c.refinement.Verify != nil {
+			ok, more, err = c.refinement.Verify(ctx, t.value, info)
+		} else {
+			ok, err = c.refinement.Check(ctx, t.value, info)
+		}
+		completed = true
+		if err != nil {
+			*outcome, *failure = CodeRefineError, err
+			return false
+		}
+		if !ok {
+			*outcome, *params = CodeRefine, more
+			return false
+		}
+		return true
+	}
+	found, err := c.source.Lookup(ctx, t.value, info)
+	completed = true
+	if err != nil {
+		*outcome, *failure = CodeRefineError, err
+		return false
+	}
+	if !foundChoice(found) {
+		*outcome = CodeEnum
+		return false
+	}
+	return true
 }
 
 // ruleBlocked reports whether an issue of the rules sits at or inside a target.
@@ -1002,11 +1067,27 @@ func (h *Handle) rootRuleIssues(input any, given featurevisor.Context) []Issue {
 	return issues
 }
 
-func (h *Handle) reportCheck(r *run, at located, code Code, c check, path []any) []Issue {
+func (h *Handle) reportCheck(r *run, at located, code Code, c check, path []any, extra map[string]any) []Issue {
 	s := h.store()
 	var found lookup
-	if field, ok := locate(s, at.node, stepsOf(path), at.lookup, nil); ok {
-		found = lookup{mpath: field.mpath, scopes: field.scopes, title: titleOf(field.node, s)}
+	// The field as the value's mutations leave it, as the rules' issues name it, so one a mutation adds has its title.
+	field, ok := locate(s, at.node, stepsOf(path), at.lookup, &walk{value: at.value, from: 0, adjust: adjusterIn(r, s)})
+	if ok {
+		// An item without a title of its own takes its list's, as the rules' issues do.
+		title := titleOf(field.node, s)
+		if title == "" && len(path) > 0 {
+			if _, isIndex := path[len(path)-1].(int); isIndex {
+				if list, found := locate(s, at.node, stepsOf(path[:len(path)-1]), at.lookup, nil); found {
+					title = titleOf(list.node, s)
+				}
+				if title == "" && len(path) == 1 {
+					title = at.lookup.listTitle
+				}
+			}
+		} else if title == "" && len(path) == 0 {
+			title = at.lookup.listTitle
+		}
+		found = lookup{mpath: field.mpath, scopes: field.scopes, title: title}
 	} else {
 		mpath := append([]string{}, at.lookup.mpath...)
 		for _, part := range path {
@@ -1014,9 +1095,17 @@ func (h *Handle) reportCheck(r *run, at located, code Code, c check, path []any)
 		}
 		found = lookup{mpath: mpath, scopes: at.lookup.scopes}
 	}
-	params := map[string]any{"refine": c.key}
-	if c.kind == checkLookup {
-		params = map[string]any{"optionSource": c.key}
+	params := map[string]any{}
+	if c.kind == checkRefine {
+		// What a refinement that failed gave for its message, never over refine or title.
+		for name, value := range extra {
+			if name != "refine" && name != "title" {
+				params[name] = value
+			}
+		}
+		params["refine"] = c.key
+	} else {
+		params["optionSource"] = c.key
 	}
 	own := c.message
 	if code == CodeRefineError {
@@ -1103,9 +1192,44 @@ func (h *Handle) Reads() []string {
 		return readsOf(h.written(), h.store())
 	}).([]string)
 	if reads == nil {
-		return []string{}
+		reads = []string{}
 	}
-	return reads
+	// On the schema's handle, what its checks in code and option sources name in their Reads is read too.
+	var extra []string
+	for _, each := range h.checkReads() {
+		if !contains(reads, each.read) && !contains(extra, each.read) {
+			extra = append(extra, each.read)
+		}
+	}
+	if len(extra) == 0 {
+		return reads
+	}
+	return append(append([]string{}, reads...), extra...)
+}
+
+// checkRead is a field a check or an option source reads, beside the field it is for, as canonical paths.
+type checkRead struct{ read, target string }
+
+// checkReads gives what the checks of the schema's handle read, each beside the field it checks.
+func (h *Handle) checkReads() []checkRead {
+	if len(h.steps) > 0 || h.options == nil {
+		return nil
+	}
+	found := []checkRead{}
+	add := func(path string, reads []string) {
+		target, _ := canonicalRead(parsePath(path))
+		for _, read := range reads {
+			own, _ := canonicalRead(parsePath(read))
+			found = append(found, checkRead{read: own, target: target})
+		}
+	}
+	for _, source := range h.options.OptionSources {
+		add(source.Path, source.Reads)
+	}
+	for _, refinement := range h.options.Refine {
+		add(refinement.Path, refinement.Reads)
+	}
+	return found
 }
 
 // Hash gives the hash the build wrote for the schema, which names the rules that answer, or empty
@@ -1120,12 +1244,13 @@ func (h *Handle) Hash() string {
 // validates again when it does refuses an amount typed before its limit arrived.
 func (h *Handle) Version() string {
 	s := h.store()
-	text, isText := s.contextualVersion(h.key).(string)
+	var context featurevisor.Context
+	if h.view != nil {
+		context = h.view.context
+	}
+	text, isText := s.contextualVersion(h.key, context).(string)
 	if !isText {
 		return s.api.GetRevision()
-	}
-	if h.view != nil && h.view.context != nil && s.followsContext(h.key) {
-		return text + " " + textOf(map[string]any(h.view.context))
 	}
 	return text
 }
@@ -1139,8 +1264,15 @@ func (h *Handle) Dependents(path string) []string {
 		return dependentsOf(h.written(), h.store())
 	}).(map[string][]string)
 	read, indexes := canonicalRead(parsePath(path))
+	found := append([]string{}, index[read]...)
+	// What a check in code or an option source reads makes its field one to validate again.
+	for _, each := range h.checkReads() {
+		if each.read == read && each.target != read && !contains(found, each.target) {
+			found = append(found, each.target)
+		}
+	}
 	dependents := []string{}
-	for _, dependent := range index[read] {
+	for _, dependent := range found {
 		dependents = append(dependents, placeIndexes(dependent, read, indexes))
 	}
 	return dependents

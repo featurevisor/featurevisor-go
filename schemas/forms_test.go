@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"reflect"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 
@@ -211,7 +212,7 @@ func TestKeywordsReadAVariableATableAndAnAttribute(t *testing.T) {
 
 func TestAHandleSaysWhenToValidateAgain(t *testing.T) {
 	f, s := readingInstance(t, keywordSchemas, featurevisor.Context{"minimumAge": 18})
-	view := s.Get("order").WithInput(map[string]any{"age": 17}, ValidateOptions{Context: featurevisor.Context{"minimumAge": 18}})
+	view := s.Get("order").WithInput(map[string]any{"age": 17})
 	before := view.Version()
 	if view.Hash() != "o1" || s.Get("nothing").Hash() != "" {
 		t.Fatalf("hash %q", view.Hash())
@@ -221,8 +222,14 @@ func TestAHandleSaysWhenToValidateAgain(t *testing.T) {
 		t.Fatalf("the context its keywords read changed, and its version did not")
 	}
 	plain := s.Get("order")
-	if text := plain.Version(); text == "" {
-		t.Fatal("a version")
+	if text := plain.Version(); text == "" || strings.Contains(text, "21") {
+		t.Fatalf("a version holds no context in clear: %q", text)
+	}
+	// A context that changes nothing the rules read keeps the version.
+	kept := plain.Version()
+	f.SetContext(featurevisor.Context{"locale": "nl"})
+	if plain.Version() != kept {
+		t.Fatal("an attribute nothing reads changed the version")
 	}
 }
 
