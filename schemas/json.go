@@ -1,8 +1,10 @@
 package schemas
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
+	"math/big"
 	"reflect"
 	"sort"
 	"strconv"
@@ -196,10 +198,46 @@ func plainValue(value any) (any, bool) {
 		return value, true
 	}
 	var decoded any
-	if err := json.Unmarshal(data, &decoded); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&decoded); err != nil {
 		return value, true
 	}
-	return decoded, true
+	return doubles(decoded), true
+}
+
+// doubles reads the numbers of a value just decoded as float64, as encoding/json does, and leaves
+// those that need it as the json.Number they are.
+func doubles(value any) any {
+	switch v := value.(type) {
+	case json.Number:
+		if read, err := v.Float64(); err == nil && !needsNumber(v) {
+			return read
+		}
+	case []any:
+		for index, item := range v {
+			v[index] = doubles(item)
+		}
+	case map[string]any:
+		for key, item := range v {
+			v[key] = doubles(item)
+		}
+	}
+	return value
+}
+
+// needsNumber says whether a float64 would change a whole number, as it does a large id, or cannot hold
+// it. It stays a json.Number then, so what validating gives back names the same record.
+func needsNumber(value json.Number) bool {
+	read, err := value.Float64()
+	if err != nil {
+		return true
+	}
+	if math.Abs(read) < 1<<53 || strings.ContainsAny(string(value), ".eE") {
+		return false
+	}
+	whole, _ := big.NewFloat(read).Int(nil)
+	return whole.String() != string(value)
 }
 
 // quickDepth is how deep scanQuick recurses before it hands a value to scanPlain, which does not.
@@ -211,6 +249,8 @@ func scanQuick(value any, depth int) (pure bool, nested bool) {
 	switch v := value.(type) {
 	case nil, string, bool, float64:
 		return true, false
+	case json.Number:
+		return needsNumber(v), false
 	case []any:
 		if depth >= quickDepth {
 			return false, true
@@ -264,8 +304,10 @@ func scanPlain(value any) (pure bool, deep bool) {
 			return pure, true
 		}
 		push := func(item any) {
-			switch item.(type) {
+			switch v := item.(type) {
 			case nil, string, bool, float64:
+			case json.Number:
+				pure = pure && needsNumber(v)
 			case []any, map[string]any:
 				stack = append(stack, level{item, top.depth + 1})
 			default:

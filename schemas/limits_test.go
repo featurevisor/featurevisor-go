@@ -477,3 +477,41 @@ func TestASchemaMergedUnderAKeptRevisionIsReadThroughTheSchemaThatReferencesIt(t
 		t.Fatal("the version follows what the merged schema reads now")
 	}
 }
+
+func TestAWholeNumberPastWhatADoubleHoldsComesBackAsItWasGiven(t *testing.T) {
+	type row struct {
+		ID   int64  `json:"id"`
+		Name string `json:"name"`
+	}
+	s := New(limitsInstance(object{
+		"row":  object{"hash": "row", "type": "object", "properties": object{"id": object{"type": "integer"}, "name": object{"type": "string", "trim": true}}},
+		"rows": object{"hash": "rows", "type": "array", "items": object{"schema": "row"}},
+	}))
+	given := `[{"id":9007199254740993,"name":" a "},{"id":9007199254740992,"name":" a "},{"id":-9223372036854775807,"name":" a "},{"id":12,"name":" a "}]`
+	decoder := json.NewDecoder(strings.NewReader(given))
+	decoder.UseNumber()
+	var numbers any
+	if err := decoder.Decode(&numbers); err != nil {
+		t.Fatal(err)
+	}
+	var rows []row
+	if err := json.Unmarshal([]byte(given), &rows); err != nil {
+		t.Fatal(err)
+	}
+	want := strings.ReplaceAll(given, " a ", "a")
+	for name, value := range map[string]any{"json.Number": numbers, "a struct": rows, "json.RawMessage": json.RawMessage(given)} {
+		result := s.Validate("rows", value)
+		if len(result.Issues) > 0 {
+			t.Fatalf("%s: %v", name, result.Issues)
+		}
+		if found, _ := json.Marshal(result.Value); string(found) != want {
+			t.Errorf("%s validated: %s", name, found)
+		}
+		if found, _ := json.Marshal(s.Get("rows").WithInput(value).Payload()); string(found) != want {
+			t.Errorf("%s in a view: %s", name, found)
+		}
+		if id := result.Value.([]any)[3].(map[string]any)["id"]; id != float64(12) {
+			t.Errorf("%s: a small number is %T", name, id)
+		}
+	}
+}

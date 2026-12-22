@@ -1303,7 +1303,7 @@ A datafile that changes none of these calls nothing. `s.Close()` stops every lis
 
 ### Values in other shapes
 
-A value can be maps, slices and primitives as `encoding/json` decodes them, `json.RawMessage`, or anything `encoding/json` encodes, such as a request struct, whose `json` tags and `omitempty` apply. A number that is `NaN` reads as an empty one. A struct goes through `encoding/json`, so a field without `omitempty` that is a nil slice is `null`, which a list field refuses, and two fields that encode to one name drop out as `encoding/json` drops them. Numbers are read as doubles, as in JavaScript, so a `json.Number` too large for one is not finite and fails `type`. Text that is not valid UTF-8 counts each bad byte as one character and matches no pattern.
+A value can be maps, slices and primitives as `encoding/json` decodes them, `json.RawMessage`, or anything `encoding/json` encodes, such as a request struct, whose `json` tags and `omitempty` apply. A number that is `NaN` reads as an empty one. A struct goes through `encoding/json`, so a field without `omitempty` that is a nil slice is `null`, which a list field refuses, and two fields that encode to one name drop out as `encoding/json` drops them. Rules read numbers as doubles, as in JavaScript, so a `json.Number` too large for one is not finite and fails `type`. What validating gives back holds `float64`, and a `json.Number` for a whole number a `float64` would change, so a large id comes back as it was sent. Text that is not valid UTF-8 counts each bad byte as one character and matches no pattern.
 
 ### Patterns
 

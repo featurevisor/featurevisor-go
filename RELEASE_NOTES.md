@@ -59,6 +59,7 @@ Fixes and other changes:
 - `FromFormData` reads choices written as constants, such as `oneOf: [{const: 1}, {const: 2}]`, as the numbers or booleans they are, nullable or not, and a list that can be `null` by its name given several times. Both were read as text before, which the field's rules refused.
 - A request can no longer decide how long a validation takes. A `oneOf` whose branches lead back to its own schema, a check in code beside many failing rows, a node with many mutations and a form name or field path of thousands of steps are each bounded by the size of what was sent. A name or a path of more than 256 steps is left out of form data, judged on its own and has no dependents.
 - A listener registered before the schemas instance reads the new rules from a handle or a view it already holds.
+- A whole number that a `float64` would change, such as a large id in a struct or a `json.Number`, comes back from validating as a `json.Number` with every digit, rather than rounded.
 - Validating every field of a view reads the view's input once rather than once for each field.
 - A schema spec's `expectedConstraints` fails a path that names no field, and `expectedExcluded` walks a value that is not an object by its fields.
 
