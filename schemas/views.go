@@ -2,7 +2,6 @@ package schemas
 
 import (
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -672,15 +671,21 @@ type written struct {
 	rest []any
 	// part is the field's node as the operation writes it, with nothing but what it writes.
 	part any
+	// inBranch is whether the field is one branch's of the object's oneOf, so choosing another takes it away.
+	inBranch bool
 	// past are the schemas its path goes past, each with the field that references it.
 	past []pastNode
 }
+
+// addsItem reports whether an operation writes one item into a list, where the others write what their
+// path names.
+func addsItem(op any) bool { return op == "append" || op == "prepend" || op == "appendUnique" }
 
 // writtenBy follows an operation's path through properties, items and references to the field it writes into.
 func writtenBy(operation node, object node, resolve resolver) written {
 	path, _ := asList(operation["path"])
 	result := written{before: object}
-	index := 0
+	index, entered := 0, false
 follow:
 	for index < len(path) {
 		var next any
@@ -715,18 +720,21 @@ follow:
 			result.owner, result.hasOwner = result.at, true
 			result.at = joinKey(result.at, name)
 			result.before = child(child(result.before, "properties"), name)
+			result.inBranch, entered = entered, false
 			index += 2
 		case path[index] == "items":
 			result.at += "[]"
 			result.before = child(result.before, "items")
+			result.inBranch, entered = false, false
 			index++
-		case path[index] == "oneOf" && isPosition:
-			// A branch's fields sit where the node's do.
+		case path[index] == "oneOf" && isPosition && index+2 < len(path):
+			// A branch's fields sit where the node's do. A whole branch is a change to the list.
 			branches, _ := asList(child(result.before, "oneOf"))
 			result.before = nil
 			if position >= 0 && int(position) < len(branches) && position == float64(int(position)) {
 				result.before = branches[int(position)]
 			}
+			entered = true
 			index += 2
 		default:
 			break follow
@@ -734,6 +742,9 @@ follow:
 	}
 	result.rest = path[index:]
 	part := operation["value"]
+	if addsItem(operation["op"]) {
+		part = []any{part}
+	}
 	for step := len(result.rest) - 1; step >= 0; step-- {
 		inside := part
 		if key, isText := result.rest[step].(string); isText {
@@ -780,384 +791,6 @@ func ownerOf(at string, w written, owner *string) *string {
 	}
 	text := joinPaths(at, w.owner)
 	return &text
-}
-
-// namesIn adds the names a value lists, a string, strings, or the lists of a map, for a change to what is required.
-func namesIn(value any, into *[]string) {
-	switch v := value.(type) {
-	case string:
-		if !slices.Contains(*into, v) {
-			*into = append(*into, v)
-		}
-	case []any:
-		for _, item := range v {
-			namesIn(item, into)
-		}
-	case map[string]any:
-		for _, key := range sortedKeys(v) {
-			namesIn(v[key], into)
-		}
-	}
-}
-
-// changedFields gives the fields, relative to a node, that one of its mutation's operations changes:
-// the field it writes into, or for a change to what that object requires, every field it names. One
-// that sets or removes a whole list changes every field the list can hold too, whether the node,
-// another mutation or a schema it reaches into put it there. A change to messages changes no rule.
-func changedFields(operation node, w written, listedBy func(at string, keyword string) []any, resolve resolver) []string {
-	keyword := ""
-	if len(w.rest) > 0 {
-		keyword, _ = w.rest[0].(string)
-	}
-	if keyword == "required" || keyword == "dependentRequired" {
-		names := []string{}
-		namesIn(operation["value"], &names)
-		if op := operation["op"]; op == "set" || op == "remove" {
-			namesIn(child(w.before, keyword), &names)
-			for _, other := range listedBy(w.at, keyword) {
-				namesIn(other, &names)
-			}
-			// A change to one use of a schema comes after the schema's own, so it undoes those too.
-			for _, past := range w.past {
-				for _, earlier := range writesOf(past.node, resolve) {
-					if joinPaths(past.at, earlier.written.at) == w.at && len(earlier.written.rest) > 0 && earlier.written.rest[0] == keyword {
-						namesIn(earlier.operation["value"], &names)
-					}
-				}
-			}
-		}
-		fields := make([]string, len(names))
-		for index, name := range names {
-			fields[index] = joinKey(w.at, name)
-		}
-		return fields
-	}
-	if w.at != "" {
-		return []string{w.at}
-	}
-	return nil
-}
-
-// orderedSet is strings in the order first added, each once, without searching the list for one.
-type orderedSet struct {
-	list []string
-	has  map[string]bool
-}
-
-func (o *orderedSet) add(item string) {
-	if o.has[item] {
-		return
-	}
-	if o.has == nil {
-		o.has = map[string]bool{}
-	}
-	o.has[item] = true
-	o.list = append(o.list, item)
-}
-
-// dependentsOf gives which fields, relative to a node, to validate again when another changes: for
-// each field the conditions of a mutation or an issue entry read, at any depth and through
-// references, the fields that mutation changes and the field that entry reports at, whether its
-// conditions match now or not, as readsOf writes paths. An entry's params read too, since its
-// message words what they read. An entry also waits while a field it reads is malformed, so what can
-// change that field's rules changes the entry's answer, and any rule reads an excluded field as absent.
-func dependentsOf(object any, resolve resolver) map[string][]string {
-	index := map[string]*orderedSet{}
-	type issueRead struct {
-		reads  []string
-		target string
-	}
-	var entries []issueRead
-	// The fields whose exclusion a field decides, by that field.
-	type hide struct{ by, field string }
-	var hides []hide
-	// The places whose required a mutation writes, and those it writes whole, which can change what
-	// an object always requires.
-	rewritten := map[string]bool{}
-	add := func(read string, target string) {
-		if target == "" || target == read {
-			return
-		}
-		targets := index[read]
-		if targets == nil {
-			targets = &orderedSet{}
-			index[read] = targets
-		}
-		targets.add(target)
-	}
-	var visit func(current any, at string, seen []string, owner *string)
-	visit = func(current any, at string, seen []string, owner *string) {
-		held := asMap(current)
-		if held == nil {
-			return
-		}
-		join := func(path string) string { return joinDots(at, path) }
-		if owner != nil {
-			for _, keyword := range readKeywords(held) {
-				inputsOfSource(held[keyword], func(path string) { add(joinDots(*owner, path), at) })
-			}
-		}
-		writes := writesOf(held, resolve)
-		listedBy := func(field string, keyword string) []any {
-			values := []any{}
-			for _, each := range writes {
-				if each.written.at == field && len(each.written.rest) > 0 && each.written.rest[0] == keyword {
-					values = append(values, each.operation["value"])
-				}
-			}
-			return values
-		}
-		for _, each := range writes {
-			fields := changedFields(each.operation, each.written, listedBy, resolve)
-			// A field written whole is excluded, or not, as what is written says.
-			excludes := len(each.written.rest) == 0 || has(each.written.part, "excluded")
-			if len(each.written.rest) == 0 || each.written.rest[0] == "required" {
-				rewritten[joinPaths(at, each.written.at)] = true
-			}
-			inputsOf(each.mutation["conditions"], func(path string) {
-				for _, field := range fields {
-					add(join(path), joinPaths(at, field))
-					if excludes {
-						hides = append(hides, hide{by: join(path), field: joinPaths(at, field)})
-					}
-				}
-			})
-			// What it writes reads once the mutation matches, as what the node holds does.
-			visit(each.written.part, joinPaths(at, each.written.at), seen, ownerOf(at, each.written, owner))
-		}
-		issues, _ := asList(held["issues"])
-		for _, item := range issues {
-			entry := asMap(item)
-			if entry == nil {
-				continue
-			}
-			target := at
-			if path, isText := entry["path"].(string); isText {
-				target = join(path)
-			}
-			reads := []string{}
-			inputsOf(entry["conditions"], func(path string) { reads = append(reads, join(path)) })
-			params := asMap(entry["params"])
-			for _, name := range sortedKeys(params) {
-				inputsOfSource(params[name], func(path string) { reads = append(reads, join(path)) })
-			}
-			entries = append(entries, issueRead{reads: reads, target: target})
-		}
-		// Choosing another variant takes away the fields of the one before.
-		if found := variantsOf(held, resolve); found != nil {
-			by := joinKey(at, found.key)
-			for _, branch := range found.branches {
-				for _, name := range sortedKeys(asMap(branch.node["properties"])) {
-					add(by, joinKey(at, name))
-					if name != found.key {
-						hides = append(hides, hide{by: by, field: joinKey(at, name)})
-					}
-				}
-			}
-		}
-		dependent := asMap(held["dependentRequired"])
-		for _, trigger := range sortedKeys(dependent) {
-			names := []string{}
-			namesIn(dependent[trigger], &names)
-			for _, name := range names {
-				add(joinKey(at, trigger), joinKey(at, name))
-			}
-		}
-		if key, isReference := asString(held["schema"]); isReference && !slices.Contains(seen, key) {
-			visit(referenceOf(held, resolve), at, append(append([]string{}, seen...), key), owner)
-		}
-		childrenOf(held, func(child any, name string, many string) bool {
-			childAt := childPath(at, name, many)
-			childOwner := owner
-			if name != "" || many == "*" {
-				childOwner = &at
-			}
-			visit(child, childAt, seen, childOwner)
-			return true
-		})
-	}
-	visit(object, "", nil, nil)
-	// An optional object left with no values once read is not there, so each field inside one
-	// decides whether its own fields are asked for, at every depth.
-	holdsObjectField := func(field any) bool {
-		target := asMap(field)
-		if target != nil {
-			if _, isReference := target["schema"].(string); isReference {
-				target = asMap(referenceOf(target, resolve))
-			}
-		}
-		_, hasOneOf := asList(target["oneOf"])
-		return target != nil && (target["type"] == "object" || asMap(target["properties"]) != nil || hasOneOf)
-	}
-	var ownFields func(current any, seen []string, found *orderedSet)
-	ownFields = func(current any, seen []string, found *orderedSet) {
-		held := asMap(current)
-		if held == nil {
-			return
-		}
-		if key, isReference := asString(held["schema"]); isReference {
-			if !slices.Contains(seen, key) {
-				ownFields(referenceOf(held, resolve), append(append([]string{}, seen...), key), found)
-			}
-			return
-		}
-		for _, name := range sortedKeys(asMap(held["properties"])) {
-			found.add(name)
-		}
-		// An open object can require a key it does not list.
-		required, _ := asList(held["required"])
-		for _, item := range required {
-			if name, isText := item.(string); isText {
-				found.add(name)
-			}
-		}
-		branches, _ := asList(held["oneOf"])
-		for _, branch := range branches {
-			ownFields(branch, seen, found)
-		}
-	}
-	var inside func(current any, at string, seen []string, found *orderedSet)
-	inside = func(current any, at string, seen []string, found *orderedSet) {
-		held := asMap(current)
-		if held == nil {
-			return
-		}
-		if key, isReference := asString(held["schema"]); isReference {
-			if !slices.Contains(seen, key) {
-				inside(referenceOf(held, resolve), at, append(append([]string{}, seen...), key), found)
-			}
-			return
-		}
-		childrenOf(held, func(child any, name string, many string) bool {
-			path := childPath(at, name, many)
-			if name != "" || many != "" {
-				found.add(path)
-			}
-			inside(child, path, seen, found)
-			return true
-		})
-	}
-	var optionals func(current any, at string, seen []string)
-	optionals = func(current any, at string, seen []string) {
-		held := asMap(current)
-		if held == nil {
-			return
-		}
-		if key, isReference := asString(held["schema"]); isReference {
-			if !slices.Contains(seen, key) {
-				optionals(referenceOf(held, resolve), at, append(append([]string{}, seen...), key))
-			}
-			return
-		}
-		childrenOf(held, func(child any, name string, many string) bool {
-			path := childPath(at, name, many)
-			// An object the parent always requires is there whatever its fields hold, so they decide
-			// nothing about it, unless a mutation can change what the parent requires.
-			always := false
-			if required, _ := asList(held["required"]); name != "" && !rewritten[at] {
-				for _, each := range required {
-					always = always || each == name
-				}
-				always = always && !takesNull(child, resolve, map[uintptr]bool{})
-			}
-			if name != "" && !always && holdsObjectField(child) {
-				own := &orderedSet{}
-				ownFields(child, seen, own)
-				found := &orderedSet{}
-				inside(child, path, seen, found)
-				for _, read := range found.list {
-					for _, field := range own.list {
-						add(read, joinKey(path, field))
-					}
-				}
-			}
-			optionals(child, path, seen)
-			return true
-		})
-	}
-	optionals(object, "", nil)
-	// Entries judge no shape themselves, so one pass over what the rest can change is enough.
-	shaped := make(map[string]map[string]bool, len(index))
-	for changed, fields := range index {
-		held := make(map[string]bool, len(fields.list))
-		for _, field := range fields.list {
-			held[field] = true
-		}
-		shaped[changed] = held
-	}
-	for _, entry := range entries {
-		for _, read := range entry.reads {
-			add(read, entry.target)
-		}
-		for changed, fields := range shaped {
-			for _, read := range entry.reads {
-				if fields[read] {
-					add(changed, entry.target)
-					break
-				}
-			}
-		}
-	}
-	// Rules read an excluded field as absent, so what decides that decides what they answer too,
-	// through as many fields as exclude one another in turn.
-	size := func() int {
-		total := 0
-		for _, fields := range index {
-			total += len(fields.list)
-		}
-		return total
-	}
-	for before := -1; len(hides) > 0 && before != size(); {
-		before = size()
-		for _, each := range hides {
-			reads := make([]string, 0, len(index))
-			for read := range index {
-				reads = append(reads, read)
-			}
-			sort.Strings(reads)
-			for _, read := range reads {
-				if read == each.field || strings.HasPrefix(read, each.field+".") || strings.HasPrefix(read, each.field+"[]") {
-					for _, target := range append([]string{}, index[read].list...) {
-						add(each.by, target)
-					}
-				}
-			}
-		}
-	}
-	listed := make(map[string][]string, len(index))
-	for read, targets := range index {
-		listed[read] = targets.list
-	}
-	return listed
-}
-
-// canonicalRead gives a path as readsOf writes it, with [] for every index.
-func canonicalRead(steps []step) string {
-	general := make([]step, len(steps))
-	for at, each := range steps {
-		if each.kind == stepIndex {
-			each = step{kind: stepItems}
-		}
-		general[at] = each
-	}
-	return formatSteps(general)
-}
-
-// placeDependent gives a dependent's path for a form library, by the row and the key of the field
-// that changed where the two share a list or an open object, so a row's dependents are that row's:
-// items[].price for items.2.room is items.2.price, and labels.*.note for labels.nl.text is
-// labels.nl.note. What they do not share keeps [] and *. read is what the change was found by, as
-// readsOf writes it.
-func placeDependent(dependent string, read string, changed []step) string {
-	steps := parsePath(dependent)
-	readSteps := parsePath(read)
-	for at := 0; at < len(steps) && at < len(changed) && at < len(readSteps); at++ {
-		if steps[at].kind != readSteps[at].kind || (steps[at].kind == stepKey && steps[at].key != readSteps[at].key) {
-			break
-		}
-		steps[at] = changed[at]
-	}
-	return formatSteps(steps)
 }
 
 // Progress is what a form has yet to fill: every field required now, and those of them without a value.

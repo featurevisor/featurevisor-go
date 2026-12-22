@@ -8,9 +8,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
-	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -29,6 +27,10 @@ type Handle struct {
 	options      *HandleOptions
 	formMessages map[string]map[Code]Message
 	view         *view
+
+	// paths are those of the checks in options, read when first needed.
+	pathsOnce sync.Once
+	paths     []checkPath
 
 	mu       sync.Mutex
 	handles  map[string]*Handle
@@ -1398,9 +1400,11 @@ func (h *Handle) Reads() []string {
 	}
 	// On the schema's handle, what its checks in code and option sources name in their Reads is read too.
 	var extra []string
-	for _, each := range h.checkReads() {
-		if !slices.Contains(reads, each.read) && !slices.Contains(extra, each.read) {
-			extra = append(extra, each.read)
+	for _, each := range h.checkPaths() {
+		for _, steps := range each.reads {
+			if read := canonicalRead(steps); !slices.Contains(reads, read) && !slices.Contains(extra, read) {
+				extra = append(extra, read)
+			}
 		}
 	}
 	if len(extra) == 0 {
@@ -1409,28 +1413,31 @@ func (h *Handle) Reads() []string {
 	return append(append([]string{}, reads...), extra...)
 }
 
-// checkRead is a field a check or an option source reads, beside the field it is for, as canonical paths.
-type checkRead struct{ read, target string }
+// checkPath is the field a check or an option source is for, and what it says it reads.
+type checkPath struct {
+	target string
+	steps  []step
+	reads  [][]step
+}
 
-// checkReads gives what the checks of the schema's handle read, each beside the field it checks.
-func (h *Handle) checkReads() []checkRead {
+// checkPaths gives the paths of the checks of the schema's handle, read once per handle.
+func (h *Handle) checkPaths() []checkPath {
 	if len(h.steps) > 0 || h.options == nil {
 		return nil
 	}
-	found := []checkRead{}
-	add := func(path string, reads []string) {
-		target := canonicalRead(parsePath(path))
-		for _, read := range reads {
-			found = append(found, checkRead{read: canonicalRead(parsePath(read)), target: target})
+	h.pathsOnce.Do(func() {
+		add := func(path string, reads []string) {
+			steps := parsePath(path)
+			h.paths = append(h.paths, checkPath{target: formatSteps(steps), steps: steps, reads: parseReads(reads)})
 		}
-	}
-	for _, source := range h.options.OptionSources {
-		add(source.Path, source.Reads)
-	}
-	for _, refinement := range h.options.Refine {
-		add(refinement.Path, refinement.Reads)
-	}
-	return found
+		for _, source := range h.options.OptionSources {
+			add(source.Path, source.Reads)
+		}
+		for _, refinement := range h.options.Refine {
+			add(refinement.Path, refinement.Reads)
+		}
+	})
+	return h.paths
 }
 
 // Hash gives the hash the build wrote for the schema, which names the rules that answer, or empty
@@ -1458,88 +1465,119 @@ func (h *Handle) Version() string {
 
 // Dependents gives the fields, relative to this handle, whose rules read the field at path, so a form validates
 // them again when it changes: where a mutation's or an issue entry's conditions read it, the fields that
-// mutation changes and the field that entry reports at, matching now or not. A row's path, such as
+// mutation changes and the field that entry reports at, matching now or not. A field told of what is inside
+// it, such as a list whose items may not repeat, is one of what is inside. A row's path, such as
 // items.2.room, gives that row's fields, items.2.price, and a key of an open object that key's. After what
-// reads the path itself come what reads around it, the nearest prefix first, and what reads inside it, bar the
-// fields at or inside the path.
+// reads the path itself come what reads around it, the nearest prefix first, what reads inside it, bar the
+// fields at or inside the path, and then the fields of checks in code and option sources.
 func (h *Handle) Dependents(path string) []string {
 	own := parsePath(path)
 	// No form holds a field so deep, so a path a request makes up costs nothing.
 	if len(own) > maxPathSteps {
 		return []string{}
 	}
-	index, _ := h.derive("dependents", false, func(described, resolver) any {
+	known, _ := h.derive("dependents", false, func(described, resolver) any {
 		return dependentsOf(h.written(), h.store())
-	}).(map[string][]string)
+	}).(*dependents)
 	general := withOpenKeys(own, h.written(), h.store())
 	read := canonicalRead(general)
-	found := []string{}
-	for _, dependent := range index[read] {
-		found = append(found, placeDependent(dependent, read, own))
-	}
-	// What a check in code or an option source reads makes its field one to validate again. A check reads
-	// every row its Reads name, so its field stays every row's, and one that reads its own field across
-	// rows, such as a unique email, makes the other rows' fields dependents.
-	checks := h.checkReads()
-	readBy := func(at string) []string {
-		targets := []string{}
-		for _, each := range checks {
-			if each.read == at && (each.target != at || strings.Contains(each.target, "[]")) {
-				targets = append(targets, each.target)
-			}
+	list := &orderedSet{list: []string{}}
+	if known != nil {
+		for _, dependent := range namedBy(&known.index, own, general, read) {
+			list.add(dependent)
 		}
-		return targets
+	}
+	// What a check in code or an option source reads makes its field one to validate again, named as the
+	// check names it. One that reads its own field across rows or keys, such as a unique email, makes
+	// the fields of the others dependents. A check can name any one row or key, which a schema's rules
+	// cannot, so its paths are compared by step.
+	checks := h.checkPaths()
+	if len(checks) == 0 {
+		return list.list
+	}
+	changed := parseReads(list.list)
+	var reached [][]step
+	if known != nil {
+		reached = parseReads(namedBy(&known.reaching, own, general, read))
+	}
+	// A check also waits while a field it reads, or its own, is malformed, so what changes the rules
+	// there changes its answer.
+	waitsFor := func(steps []step) bool {
+		return slices.ContainsFunc(changed, func(field []step) bool { return len(field) >= len(steps) && meets(steps, field) }) ||
+			slices.ContainsFunc(reached, func(field []step) bool { return meets(steps, field) })
+	}
+	// Asked for every row or key at once, the field of the others is the field itself.
+	others := slices.ContainsFunc(own, func(s step) bool { return s.kind == stepItems || s.kind == stepValues })
+	readsChange := func(at []step) bool { return meets(at, own) || waitsFor(at) }
+	for _, each := range checks {
+		if list.has[each.target] || (startsWith(each.steps, own) && !(others && each.target == read)) {
+			continue
+		}
+		if slices.ContainsFunc(each.reads, readsChange) ||
+			(len(each.steps) < len(own) && meets(each.steps, own)) ||
+			waitsFor(each.steps) {
+			list.add(each.target)
+		}
+	}
+	return list.list
+}
+
+// namedBy gives what an index names for a change at a path, each placed by the path's rows and keys.
+// general is the path with * for the keys an open object does not list, and read is how rules name it.
+func namedBy(index *pathIndex, own []step, general []step, read string) []string {
+	named := []string{}
+	at := func(into []string, key string) []string {
+		targets := index.targets(key)
+		if len(targets) == 0 {
+			return into
+		}
+		keySteps := parsePath(key)
+		for _, dependent := range targets {
+			into = append(into, placeDependent(dependent, keySteps, own))
+		}
+		return into
+	}
+	self := formatSteps(own)
+	for _, dependent := range at(nil, read) {
+		if dependent != self {
+			named = append(named, dependent)
+		}
+	}
+	// A change inside what a rule reads changes what it reads, so what reads around this field is a
+	// dependent too, the nearest first and never the whole value. Only the prefixes are looked up.
+	others := []string{}
+	for length := len(own) - 1; length > 0; length-- {
+		others = at(others, canonicalRead(general[:length]))
 	}
 	// A change here changes everything inside it, so what reads a field inside is a dependent too,
 	// except the fields at or inside this one, which validating it covers.
 	readSteps := parsePath(read)
-	within := func(inner string) bool {
-		return len(inner) > len(read) && strings.HasPrefix(inner, read) && (inner[len(read)] == '.' || inner[len(read)] == '[') &&
-			startsWith(parsePath(inner), readSteps)
-	}
-	outside := func(dependent string) bool { return !startsWith(parsePath(dependent), own) }
-	// A change inside what a rule reads changes what it reads, so what reads around this field is a
-	// dependent too, the nearest first and never the whole value. Only the prefixes are looked up.
-	around := []string{}
-	for length := len(own) - 1; length > 0; length-- {
-		key := canonicalRead(general[:length])
-		for _, dependent := range index[key] {
-			around = append(around, placeDependent(dependent, key, own))
-		}
-		around = append(around, readBy(key)...)
-	}
-	inner := []string{}
-	keys := make([]string, 0, len(index))
-	for key := range index {
-		if within(key) {
-			keys = append(keys, key)
+	for _, key := range index.keys {
+		if isInside(key, read) && startsWith(parsePath(key), readSteps) {
+			others = at(others, key)
 		}
 	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		for _, dependent := range index[key] {
-			inner = append(inner, placeDependent(dependent, key, own))
+	for _, dependent := range others {
+		if !startsWith(parsePath(dependent), own) {
+			named = append(named, dependent)
 		}
 	}
-	for _, each := range checks {
-		if within(each.read) && (each.target != each.read || strings.Contains(each.target, "[]")) {
-			inner = append(inner, each.target)
+	seen := orderedSet{list: []string{}}
+	for _, dependent := range named {
+		seen.add(dependent)
+	}
+	return seen.list
+}
+
+// meets reports whether steps lead to, around or inside what others do, where [] is every index and
+// * every key.
+func meets(steps []step, others []step) bool {
+	for at := 0; at < len(steps) && at < len(others); at++ {
+		if !reachesStep(steps[at], others[at]) && !reachesStep(others[at], steps[at]) {
+			return false
 		}
 	}
-	list := &orderedSet{list: []string{}}
-	for _, group := range [][]string{found, readBy(read)} {
-		for _, dependent := range group {
-			list.add(dependent)
-		}
-	}
-	for _, group := range [][]string{around, inner} {
-		for _, dependent := range group {
-			if outside(dependent) {
-				list.add(dependent)
-			}
-		}
-	}
-	return list.list
+	return true
 }
 
 // Progress gives every field required now, relative to this handle, under the mutations that match

@@ -4,7 +4,8 @@ import (
 	"encoding/json"
 	"net/url"
 	"os"
-	"sort"
+	"strings"
+	"sync"
 	"testing"
 
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
@@ -154,6 +155,19 @@ type builtExpectations struct {
 		Before mergedAnswers   `json:"before"`
 		After  mergedAnswers   `json:"after"`
 	} `json:"keptRevisionMerged"`
+	Diagnostics struct {
+		Context featurevisor.Context `json:"context"`
+		First   json.RawMessage      `json:"first"`
+		Second  json.RawMessage      `json:"second"`
+		Cases   []struct {
+			Schema  string           `json:"schema"`
+			Value   any              `json:"value"`
+			First   []map[string]any `json:"first"`
+			Again   []map[string]any `json:"again"`
+			Renewed []map[string]any `json:"renewed"`
+			Issues  []map[string]any `json:"issues"`
+		} `json:"cases"`
+	} `json:"diagnostics"`
 	Codes struct {
 		Issues   []string `json:"issues"`
 		RenderAs []string `json:"renderAs"`
@@ -195,23 +209,75 @@ func TestBuiltDatafileValidatesAsJavaScriptDoes(t *testing.T) {
 	for _, testCase := range readBuiltExpectations(t).Cases {
 		s := New(builtInstance(t, testCase.Context))
 		result := s.Validate(testCase.Schema, testCase.Value)
-		actual := []string{}
-		for _, issue := range result.Issues {
-			object := map[string]any{"message": issue.Message, "path": issue.Path, "code": string(issue.Code), "params": issue.Params, "schema": issue.Schema}
-			if issue.Mutation != "" {
-				object["mutation"] = issue.Mutation
-			}
-			actual = append(actual, canonical(object))
-		}
-		expected := []string{}
-		for _, issue := range testCase.Issues {
-			expected = append(expected, canonical(issue))
-		}
-		sort.Strings(actual)
-		sort.Strings(expected)
+		actual := issueTexts(result.Issues)
+		expected := objectTexts(testCase.Issues)
 		if canonical(actual) != canonical(expected) {
 			t.Fatalf("%s %v\nactual:   %v\nexpected: %v", testCase.Schema, testCase.Value, actual, expected)
 		}
+	}
+}
+
+// issueTexts writes issues whole, sorted, as the fixture's are compared.
+func issueTexts(issues []Issue) []string {
+	texts := []string{}
+	for _, issue := range issues {
+		object := map[string]any{"message": issue.Message, "path": issue.Path, "code": string(issue.Code), "params": issue.Params, "schema": issue.Schema}
+		if issue.Mutation != "" {
+			object["mutation"] = issue.Mutation
+		}
+		texts = append(texts, canonical(object))
+	}
+	return sortedTexts(texts)
+}
+
+func objectTexts(objects []map[string]any) []string {
+	texts := []string{}
+	for _, object := range objects {
+		texts = append(texts, canonical(object))
+	}
+	return sortedTexts(texts)
+}
+
+func TestBuiltDatafileReportsDiagnosticsAsJavaScriptDoes(t *testing.T) {
+	expected := readBuiltExpectations(t).Diagnostics
+	if len(expected.Cases) == 0 {
+		t.Fatal("the fixture has no diagnostics")
+	}
+	for _, testCase := range expected.Cases {
+		level := featurevisor.LogLevelDebug
+		var mu sync.Mutex
+		told := []map[string]any{}
+		f := featurevisor.CreateFeaturevisor(featurevisor.FeaturevisorOptions{
+			Datafile: string(expected.First), Context: expected.Context, LogLevel: &level,
+			OnDiagnostic: func(diagnostic featurevisor.FeaturevisorDiagnostic) {
+				if strings.HasPrefix(diagnostic.Code, "schema_") {
+					mu.Lock()
+					defer mu.Unlock()
+					told = append(told, map[string]any{"level": string(diagnostic.Level), "code": diagnostic.Code, "details": diagnostic.Details})
+				}
+			},
+		})
+		s := New(f)
+		validate := func(step string, wanted []map[string]any) []Issue {
+			mu.Lock()
+			told = []map[string]any{}
+			mu.Unlock()
+			result := s.Validate(testCase.Schema, testCase.Value)
+			mu.Lock()
+			defer mu.Unlock()
+			if actual, want := canonical(objectTexts(told)), canonical(objectTexts(wanted)); actual != want {
+				t.Errorf("%s %s\nactual:   %s\nexpected: %s", testCase.Schema, step, actual, want)
+			}
+			return result.Issues
+		}
+		issues := validate("first", testCase.First)
+		if actual, want := canonical(issueTexts(issues)), canonical(objectTexts(testCase.Issues)); actual != want {
+			t.Errorf("%s issues\nactual:   %s\nexpected: %s", testCase.Schema, actual, want)
+		}
+		validate("again", testCase.Again)
+		f.SetDatafile(string(expected.Second))
+		validate("renewed", testCase.Renewed)
+		f.Close()
 	}
 }
 

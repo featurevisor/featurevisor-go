@@ -90,11 +90,12 @@ func TestDependentsAreWhatReadsInsideAndAroundAFieldAndNotTheFieldsInsideIt(t *t
 		"notifications":     {"contact"},
 		"invites":           {"summary"},
 		"invites.0":         {"invites[].email", "summary"},
-		"invites.1.name":    {"invites.1.email"},
-		"invites.1.email":   {"invites[].email", "summary"},
-		"lines.0.qty":       {"total"},
-		"lines":             {"total"},
-		"nothing.here":      {},
+		// A name makes its row's email required, which the checks that read every email wait for.
+		"invites.1.name":  {"invites.1.email", "invites[].email", "summary"},
+		"invites.1.email": {"invites[].email", "summary"},
+		"lines.0.qty":     {"total"},
+		"lines":           {"total"},
+		"nothing.here":    {},
 	} {
 		if got := sortedTexts(handle.Dependents(path)); !reflect.DeepEqual(got, sortedTexts(want)) {
 			t.Fatalf("%s dependents %v, expected %v", path, got, want)
