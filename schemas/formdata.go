@@ -51,10 +51,36 @@ func listedType(values []any) string {
 	return ""
 }
 
-// fieldType gives the type the rules a field's text is read by say: a nullable field's are its other branch's.
+// agreedKind gives the kind several branches' texts are read as: the one they all have, or empty where they differ.
+func agreedKind(kinds []string) string {
+	first := kinds[0]
+	same, numbers := true, true
+	for _, kind := range kinds {
+		same = same && kind == first
+		numbers = numbers && (kind == "integer" || kind == "number")
+	}
+	if same {
+		if first == "object" || first == "array" {
+			return ""
+		}
+		return first
+	}
+	if numbers {
+		return "number"
+	}
+	return ""
+}
+
+// fieldType gives the kind of value a field's text fills. A nullable field's is its other branch's,
+// and that of a oneOf of several, such as choices written as constants, is the kind they all have.
 func fieldType(value any, resolve resolver) string {
+	return fieldTypeSeen(value, resolve, nil)
+}
+
+// fieldTypeSeen is fieldType with the nodes on the way, so a schema that comes back to itself stops.
+func fieldTypeSeen(value any, resolve resolver, seen map[uintptr]bool) string {
 	resolved := resolveNode(value, resolve)
-	if resolved == nil {
+	if resolved == nil || seen[identity(resolved)] {
 		return ""
 	}
 	if kind, isText := resolved["type"].(string); isText {
@@ -66,13 +92,33 @@ func fieldType(value any, resolve resolver) string {
 	if constant, found := resolved["const"]; found {
 		return listedType([]any{constant})
 	}
-	if _, isList := asList(resolved["oneOf"]); isList {
-		if branch := nonNullBranch(resolved, resolve, nil); branch != nil {
-			kind, _ := branch["type"].(string)
-			return kind
-		}
+	branches, isList := asList(resolved["oneOf"])
+	if !isList {
+		return ""
 	}
-	return ""
+	inside := make(map[uintptr]bool, len(seen)+1)
+	for key := range seen {
+		inside[key] = true
+	}
+	inside[identity(resolved)] = true
+	kinds := []string{}
+	for _, branch := range branches {
+		held := resolveNode(branch, resolve)
+		if held == nil {
+			continue
+		}
+		if constant, found := held["const"]; found && constant == nil {
+			continue
+		}
+		kinds = append(kinds, fieldTypeSeen(held, resolve, inside))
+	}
+	if len(kinds) == 0 {
+		return ""
+	}
+	if len(kinds) == 1 {
+		return kinds[0]
+	}
+	return agreedKind(kinds)
 }
 
 // readText gives text from a form, read by the type it fills.
@@ -669,13 +715,15 @@ func readFormData(object any, entries []formEntry, resolve resolver, last formWa
 			continue
 		}
 		// A name given several times, or written tags[], fills an array field.
-		if resolved := resolveNode(field.node, resolve); resolved != nil && resolved["type"] == "array" && steps[len(steps)-1].kind != stepItems {
+		kind := fieldType(field.node, resolve)
+		if kind == "array" && steps[len(steps)-1].kind != stepItems {
 			steps = append(append([]step{}, steps...), step{kind: stepItems})
 			if field, ok = find(steps); !ok {
 				continue
 			}
+			kind = fieldType(field.node, resolve)
 		}
-		setAt(result, steps, readText(each.raw, fieldType(field.node, resolve)), false)
+		setAt(result, steps, readText(each.raw, kind), false)
 	}
 	places := placesOf(result)
 	return settle(object, finishRows(result), resolve, last.adjust, nil, false), places

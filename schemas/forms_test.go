@@ -629,3 +629,20 @@ func TestTextThatIsNotUTF8MatchesNoPatternAndCountsEachByteOnce(t *testing.T) {
 		t.Fatal("a NUL is a character")
 	}
 }
+
+func TestChoicesWrittenAsConstantsAndNullableListsReadByTheirKind(t *testing.T) {
+	const schemas = `{
+  "form": {"hash": "f1", "type": "object", "properties": {
+    "level": {"oneOf": [{"const": 1}, {"const": 2}]},
+    "size": {"oneOf": [{"enum": [1, 2]}, {"const": null}]},
+    "extras": {"oneOf": [{"type": "array", "items": {"type": "string", "enum": ["a", "b"]}}, {"const": null}]},
+    "loop": {"schema": "loop"}
+  }},
+  "loop": {"hash": "l1", "oneOf": [{"schema": "loop"}, {"const": null}]}
+}`
+	_, s := readingInstance(t, schemas, nil)
+	got := s.Get("form").FromFormData(url.Values{"level": {"2"}, "size": {"1"}, "extras": {"a", "b"}, "loop": {"1"}})
+	if want := `{"extras":["a","b"],"level":2,"loop":"1","size":1}`; canonical(got) != want {
+		t.Fatalf("got %s, want %s", canonical(got), want)
+	}
+}

@@ -50,6 +50,7 @@ New:
 - A datafile set with the revision of the last now replaces what views, handles and diagnostics kept, a `oneOf` whose branches reference other schemas is judged against them at each call, and a field path with an index far past the end of its list is judged on its own rather than growing a list to it.
 - Validation is faster, 25 to 45 percent on plain and mutated objects: a package evaluation makes its session and its matcher only when a condition needs one, the instance shares one snapshot of its context, evaluations ask the instance for changes through one value instead of three closures, and the schemas package reuses its run, paths and message info, walks properties in compiled order and counts code points only when the length is near a limit.
 - `Progress` lists an object's fields in the order `required` lists them, then those `dependentRequired` brings, then what the fields hold by name, and a `required` issue brought by several keys names the first by name, in order of code points, as in every SDK.
+- `FromFormData` reads choices written as constants, such as `oneOf: [{const: 1}, {const: 2}]`, as the numbers or booleans they are, nullable or not, and a list that can be `null` by its name given several times. Both were read as text before, which the field's rules refused.
 
 ## 4.3.0
 
