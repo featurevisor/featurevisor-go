@@ -18,6 +18,7 @@ New:
 - Conditions written as JSON text may start with white space, as the SDK reads them, for a schema's `Reads` and `Dependents` too.
 - Schemas judge `oneOf` variants, objects told apart by one field, as one object for a value. The field is required, an unknown choice is an `enum` issue, and the fields of other variants are left out.
 - A mutation's path can go on past a `schema` reference and changes that use of the schema alone.
+- `Dependents` of a group, a list or a row lists what reads around it and inside it too, so a check that reads `lines` is a dependent of `lines.0.qty`, and the fields of a group its parent always requires no longer list each other. A field's handle runs a check whose `Reads` all lie inside the field.
 - Limits, lengths, counts and an `enum` can be read from an attribute, a variable or a table, with `ifMissing` saying what to do without a value, and so can a field's `default` and an issues entry's `params`.
 - New rules `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` and `dependentRequired`, with issue codes of the same names, and `RenderAsDate` for `format: date`.
 - An issue names the mutation that asked for its rule, and a mutation that adds one key to `required` is never named for the others.
