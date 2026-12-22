@@ -893,7 +893,7 @@ A handle is stable and reads the current datafile whenever it is used. `s.Get(ke
 | `Hash()`                                       | Text the build writes, which changes with the schema or what its conditions read                                           |
 | `Key()`, `Path()`, `Name()`                    | The schema's key, and the field's path and own name                                                                        |
 
-`Field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references, and goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart). It stops at any other `oneOf`. A field's handle reports issues with paths relative to the field, and a path the schema lacks fails closed with `schemaNotFound`.
+`Field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. A key a path would read otherwise, one that holds a dot or a bracket, is empty or `*`, or is digits that read as an index, is quoted in brackets, `labels["member.joined"]`, and every path the package writes, such as an issue's `Params["field"]`, flattened keys, `Reads()`, `Dependents`, progress, constraints and form messages, writes it so. `schemas.FormatPath(parts)` writes one from keys and row indexes. It follows references, and goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart). It stops at any other `oneOf`. A field's handle reports issues with paths relative to the field, and a path the schema lacks fails closed with `schemaNotFound`.
 
 A field of a view, such as `signUp.WithInput(values).Field("confirmPassword")`, runs the `issues` entries of the objects around it that are about it: an entry whose `path` is the field, or lies inside it, judges the view's whole input with the value in the field's place, and reports at a path that starts at the field. An entry about another field reports nothing there. A field handle outside a view has no input to judge one on. `WithInput` on a field of a view keeps the view's whole input and places the value at the field, so the mutations around it still see the rest.
 
@@ -978,7 +978,7 @@ for _, field := range signUp.Fields() {
 }
 ```
 
-The three fields `order` lists come first, and the rest follow in name order by code point, as in every SDK. Each field from `Fields()` is the handle `Field` gives, with its own `Name()` and its `Path()`, the name form libraries and issues all use. An object field's `Fields()` follow its own [`order`](https://featurevisor.com/docs/schemas/annotations/#order-nested-fields), a referenced schema's included, and a handle from `WithInput` follows the mutations that [change it](https://featurevisor.com/docs/schemas/annotations/#change-the-order-by-condition). A field or schema the datafile lacks has no annotations.
+`readOnly` on an object makes the annotations of every field inside it say `readOnly` too, as `excluded` reaches them. The three fields `order` lists come first, and the rest follow in name order by code point, as in every SDK. Each field from `Fields()` is the handle `Field` gives, with its own `Name()` and its `Path()`, the name form libraries and issues all use. An object field's `Fields()` follow its own [`order`](https://featurevisor.com/docs/schemas/annotations/#order-nested-fields), a referenced schema's included, and a handle from `WithInput` follows the mutations that [change it](https://featurevisor.com/docs/schemas/annotations/#change-the-order-by-condition). A field or schema the datafile lacks has no annotations.
 
 ### Start a form
 
@@ -999,7 +999,7 @@ signUp.StartingValues(map[string]any{
 - A key the schema does not have is left out, such as the record's `id`, since it would fail the whole form.
 - A field saved as `nil` starts empty, never from its default, so nobody's cleared answer comes back. A record that is `nil` itself is no record, and starts from the defaults.
 - A default follows the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match, in the context and for the values the form starts with. Pass `schemas.ValidateOptions{Context: ...}` second for another context.
-- An object nothing was saved for starts only where the object around it requires it, so an optional address stays absent.
+- An object nothing was saved for starts only where the object around it requires it, so an optional address stays absent. A saved optional object that holds no value at all, empty or with only blank values, starts as one nothing was saved for, and one that holds only an excluded field's value starts from it.
 - `signUp.Field("invites[]").StartingValues(nil)` is what a new row of a list starts with.
 
 It checks nothing and changes nothing you give it. Before the datafile has arrived it gives an empty map.
@@ -1060,7 +1060,7 @@ progress.Required // [email confirmEmail displayName country accountType taxId]
 progress.Missing  // [email confirmEmail country taxId]
 ```
 
-A required object is no field to fill, so its own required fields are counted, even when nothing was entered for it. An empty list counts as missing, and so does a value that is no longer one of its field's choices. Within an object, the fields come in the order `required` lists them, then those `dependentRequired` brings, then what the fields hold, by field name in order of code points, and rows by index. It writes the JSON `{"required": [...], "missing": [...]}`.
+A required object is no field to fill, so its own required fields are counted, even when nothing was entered for it. An empty list counts as missing, and so does a value that is no longer one of its field's choices, such as one a lookup by another field took away. Within an object, the fields come in the order `required` lists them, then those `dependentRequired` brings, then what the fields hold, by field name in order of code points, and rows by index. It writes the JSON `{"required": [...], "missing": [...]}`.
 
 ### Validate again at the right time
 
@@ -1083,7 +1083,7 @@ f.SetContext(featurevisor.Context{"depositLimit": 500})
 order.Version() == before // false
 ```
 
-`Hash()` is the hash the build wrote for the schema, or an empty string for one the datafile lacks.
+`Hash()` is the hash the build wrote for the schema, or an empty string for one the datafile lacks. A datafile set with the revision of the last still changes `Version()` when it changes a segment, a flag or a variable the rules read.
 
 ### Choose the messages
 
@@ -1165,8 +1165,9 @@ result, err := signUp.ValidateContext(ctx, value)
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
 - Without a `Path`, the check gets the whole value, and runs only when the value has no issue at all. `Reads` names other fields whose issues hold it back too, such as `items` for a check of an order's total.
 - A check passes with `true` and fails with `false`. Give `Verify` instead of `Check` to fail with params, `return false, map[string]any{"taken": name}, nil`, which join the issue's and fill its message, never over `refine` or `title`.
+- A check runs only for a field the value's rules have now, under the mutations that match, so none runs for a field of a variant the context does not offer, as none runs behind a rule issue. The params `Verify` gives hold JSON values only, and anything else, such as a function or `NaN`, fails the check closed with `refineError` and `schema_check_error`. A `ValidateContext` whose context is already cancelled calls no check and returns the context's error.
 - Checks on one place run in order, an option source's lookups first and then the refinements, and stop at the first that fails, so a typo the first finds is never sent to the service the second asks. Places run side by side.
-- On the schema's handle, a field a check or an option source names in its `Reads` is in `Reads()` too, and has the field the check is for among its `Dependents`. A check's issue on a field only a mutation adds has that field's title.
+- On the schema's handle, a field a check or an option source names in its `Reads` is in `Reads()` too, and has the field the check is for among its `Dependents`. A check that reads its own field across rows, such as a unique email, makes `invites[].email` a dependent of each row's email. A check's issue on a field only a mutation adds has that field's title.
 - Its issue has code `refine` and `Params["refine"]` `"nameAvailable"`, with the field's title. A check that panics or returns an error gives `refineError`, and validation fails closed, with a [`schema_check_error`](#when-validation-fails-closed) diagnostic that carries the error.
 - Checks on different places run concurrently, each place in its own goroutine, and get `ctx`, so they must return when it is done. `ValidateContext` waits for every check, then returns the context's error if it ended. `Validate` waits without a deadline. A panic in your own `Translate` or message function reaches the caller as a panic, as any panic in your code does.
 
@@ -1250,7 +1251,7 @@ signUp.FromFormData(url.Values{
 
 Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. So a form that sends nothing for the `notifications` of [Rendering forms](https://featurevisor.com/docs/use-cases/rendering-forms/#add-a-group-and-a-list) reads both its boxes as `false`. An optional object no input names is filled in only when that is all it requires, so an optional address that needs a city stays absent rather than failing. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. An index must be below the number of entries the form data holds. A form of three entries that names `invites.5000.email` reads no such row, so one field cannot build a list of thousands.
 
-A list's rows come in index order and are numbered from 0, so a form that removed a row reads the rest in order, a far index is one row, and every row posted stays: a row whose inputs were all empty is an empty map, and an empty text named by its index in a list of values is an empty string. Text for an `integer` is one when it is a sign and digits, white space around them aside, and for a `number` when it is a decimal with a point and an exponent, so `55.000` or `1e3` in an integer field stay text its type refuses. A name with a `__proto__`, `prototype` or `constructor` step is left out, and a key that holds a dot is quoted in brackets, `labels["member.joined"]`. Where the schema has mutations, `FromFormData` reads again under a view of what it read, with the context passed to it, until two readings agree and ten times at most, so the fields a mutation brings, such as a variant it appends, are read: `signUp.FromFormData(body, schemas.ValidateOptions{Context: ctx})`.
+A list's rows come in index order and are numbered from 0, so a form that removed a row reads the rest in order, a far index is one row, and every row posted stays: a row whose inputs were all empty is an empty map, and an empty text named by its index in a list of values is an empty string. Text for an `integer` is one when it is a sign and digits, white space around them aside, and for a `number` when it is a decimal with a point and an exponent, so `55.000` or `1e3` in an integer field stay text its type refuses. A name with a `__proto__`, `prototype` or `constructor` step is left out, and a key that holds a dot is quoted in brackets, `labels["member.joined"]`. Where the schema has mutations or variants, `FromFormData` reads again under a view of what it read, with the context passed to it, until a reading comes back and ten times at most, from the handle's own place with no input. So each row and each open value is read under the mutations its own value brings, a field several variants share is read by the variant the value chooses, so `0042` stays text for a bank and is 42 for a card, and the fields a mutation brings, such as a variant it appends, are read: `signUp.FromFormData(body, schemas.ValidateOptions{Context: ctx})`. Only a box reads a missing answer as `false`, a yes or no question with both `true` and `false` as choices stays missing, an optional object nothing was posted for is absent, an all empty row of nullable objects is kept, and the keys of an object that allows any value, `additionalProperties: true`, read as text.
 
 `url.Values` keeps no order across names, so they are read in name order, and the values of one name in the order they were posted. A raw body and pairs are read in the order posted, as `URLSearchParams` does, with `+` as a space, a `%` that no two hex digits follow kept as it is, bytes that are not UTF-8 read as U+FFFD, and an empty pair naming no field.
 
@@ -1284,7 +1285,7 @@ The handler answers `{"formErrors": [...], "fieldErrors": {...}}`, which a JavaS
 
 ### Listen for changes
 
-`Subscribe` calls back when a new datafile changes the schema, through a schema it references too, and returns a function that stops it. A change to a segment, flag or global variable its conditions read counts too, since a schema's `Hash()` covers them:
+`Subscribe` calls back when `Version()` changes, and returns a function that stops it: with a new datafile that changes the schema, through a schema it references too, and with a change of the context or the sticky values its rules read. A change to a segment, flag or global variable its conditions read counts too, since a schema's `Hash()` covers them:
 
 ```go
 country := s.Get("signUp").Field("country")
