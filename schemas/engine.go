@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -189,8 +190,8 @@ type failure struct {
 // resolver gives the schemas of the current datafile by key, compiled, and what compiling a node reads.
 type resolver interface {
 	resolve(key string) (node, validator, bool)
-	// node gives a schema's node without compiling it, for what reads a node: references, annotations and messages.
-	node(key string) node
+	// entry gives a schema's node without compiling it, for what reads a node: references, annotations and messages.
+	entry(key string) node
 	// compile gives a node's validator, compiled once for the node.
 	compile(object any) validator
 	// rules gives a node's rules with the mutations an id names applied, the same map for the same node and id.
@@ -298,7 +299,7 @@ const overridesKey = "\x00overrides"
 // and every other use stays as it is.
 func referenceOf(reference node, resolve resolver) node {
 	key, _ := reference["schema"].(string)
-	target := resolve.node(key)
+	target := resolve.entry(key)
 	overrides, isList := asList(reference[overridesKey])
 	if target == nil || !isList {
 		return target
@@ -1958,9 +1959,10 @@ func compileIssues(object node, rules validator, resolve resolver) validator {
 				held = child(held, part)
 				scopes = ownScopes(field, len(at.mpath)+depth+1, resolve, scopes, nil)
 			}
-			title := at.title
+			// An entry about the node itself is titled, and names its key, as the node's rules are.
+			named := lookup{title: at.title, listTitle: at.listTitle, valueKey: at.valueKey}
 			if len(parts) > 0 {
-				title = titleOf(field, resolve)
+				named = lookup{title: titleOf(field, resolve)}
 			}
 			path := append([]any{}, at.path...)
 			for _, part := range parts {
@@ -1973,7 +1975,8 @@ func compileIssues(object node, rules validator, resolve resolver) validator {
 				params = entryParams(given, value, r.scope.Read)
 			}
 			params["refine"] = entry["key"]
-			report(r, position{path: path, lookup: lookup{mpath: appendStrings(at.mpath, parts...), scopes: scopes, title: title, own: own}}, CodeRefine, params)
+			named.mpath, named.scopes, named.own = appendStrings(at.mpath, parts...), scopes, own
+			report(r, position{path: path, lookup: named}, CodeRefine, params)
 		}
 	}
 }
@@ -2051,7 +2054,7 @@ func unknownShape(object node) (string, bool) {
 // Keys under annotations and messages are not keywords, so a newer annotation never fails a schema.
 func unsupportedKeyword(object node) (failure, bool) {
 	for _, key := range sortedKeys(object) {
-		if !contains(knownKeys, key) && key != unchosenKey {
+		if !slices.Contains(knownKeys, key) && key != unchosenKey {
 			return failure{code: "schema_keyword_unsupported", keyword: key}, true
 		}
 	}

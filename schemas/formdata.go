@@ -126,7 +126,11 @@ func readText(raw string, kind string) any {
 	switch kind {
 	case "integer", "number":
 		text := trimmed(raw)
-		if pattern := numberPattern; (kind == "integer" && !integerPattern.MatchString(text)) || (kind == "number" && !pattern.MatchString(text)) {
+		pattern := numberPattern
+		if kind == "integer" {
+			pattern = integerPattern
+		}
+		if !pattern.MatchString(text) {
 			return raw
 		}
 		parsed, err := strconv.ParseFloat(text, 64)

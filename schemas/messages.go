@@ -172,7 +172,8 @@ func applyMessage(message Message, params map[string]any, info *MessageInfo) str
 	return ""
 }
 
-func typeName2(value any) string {
+// withArticle names a type as a default message does, such as "an integer".
+func withArticle(value any) string {
 	switch value {
 	case "string":
 		return "a string"
@@ -329,7 +330,7 @@ func defaultMessage(code Code, params map[string]any, path []any, mpath []string
 	at := subject(path)
 	switch code {
 	case CodeType:
-		return at + " must be " + typeName2(params["type"]) + " (got " + param(params, "received") + ")."
+		return at + " must be " + withArticle(params["type"]) + " (got " + param(params, "received") + ")."
 	case CodeConst:
 		return at + " must equal " + stringify(params["const"]) + "."
 	case CodeEnum:

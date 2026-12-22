@@ -26,12 +26,12 @@ func main() {
 // validate gives the issues a value has, as a test result shows them, without the
 // schema key every issue repeats, and what a form reads at each path a spec expects
 // constraints for, once the schema's handle has the value.
-func validate(f *featurevisor.Featurevisor, schema string, value interface{}, constraintPaths [][]interface{}, wantExcluded bool) commands.SchemaChecked {
+func validate(f *featurevisor.Featurevisor, schema string, value any, constraintPaths [][]any, wantExcluded bool) commands.SchemaChecked {
 	s := schemas.New(f)
 	defer s.Close()
-	checked := commands.SchemaChecked{Issues: []map[string]interface{}{}}
+	checked := commands.SchemaChecked{Issues: []map[string]any{}}
 	for _, issue := range s.Validate(schema, value).Issues {
-		described := map[string]interface{}{
+		described := map[string]any{
 			"path":    issue.Path,
 			"code":    string(issue.Code),
 			"message": issue.Message,
@@ -46,7 +46,7 @@ func validate(f *featurevisor.Featurevisor, schema string, value interface{}, co
 		view := s.Get(schema).WithInput(value)
 		for _, path := range constraintPaths {
 			// Nil says the path names no field.
-			var found map[string]interface{}
+			var found map[string]any
 			if namesField(view, value, path) {
 				found = constraintsAt(view, path)
 			}
@@ -54,7 +54,7 @@ func validate(f *featurevisor.Featurevisor, schema string, value interface{}, co
 		}
 	}
 	if wantExcluded {
-		checked.Excluded = excludedFields(s.Get(schema).WithInput(value), value, []interface{}{}, checked.Excluded)
+		checked.Excluded = excludedFields(s.Get(schema).WithInput(value), value, []any{}, checked.Excluded)
 	}
 	return checked
 }
@@ -66,23 +66,23 @@ func fieldPath(path []any) string { return schemas.Issue{Path: path}.Field() }
 // the handle renders as a list is walked row by row. Otherwise, for the value itself and every object it
 // holds, the keys are the handle's fields in order, then the value's own keys not among them, and an
 // excluded field is recorded and not entered, while any other is entered when its value holds more.
-func excludedFields(handle *schemas.Handle, value interface{}, path []interface{}, found [][]interface{}) [][]interface{} {
-	if list, isList := value.([]interface{}); isList && handle.RenderAs() == schemas.RenderAsList {
+func excludedFields(handle *schemas.Handle, value any, path []any, found [][]any) [][]any {
+	if list, isList := value.([]any); isList && handle.RenderAs() == schemas.RenderAsList {
 		for index, row := range list {
 			if isHolder(row) {
-				here := append(append([]interface{}{}, path...), index)
+				here := append(append([]any{}, path...), index)
 				found = excludedFields(handle.Field(fmt.Sprint(index)), row, here, found)
 			}
 		}
 		return found
 	}
-	held, isObject := value.(map[string]interface{})
+	held, isObject := value.(map[string]any)
 	if !isObject && len(path) > 0 {
 		return found
 	}
 	seen := map[string]bool{}
 	visit := func(key string, field *schemas.Handle) {
-		here := append(append([]interface{}{}, path...), key)
+		here := append(append([]any{}, path...), key)
 		if field.Excluded() {
 			found = append(found, here)
 			return
@@ -112,12 +112,12 @@ func excludedFields(handle *schemas.Handle, value interface{}, path []interface{
 // field with no constraints. Text is a key the value holds, a field the object lists, or a key whose
 // values the schema describes. A number is a row the value holds, or any row of a list, since a form can
 // add it.
-func namesField(view *schemas.Handle, value interface{}, path []interface{}) bool {
+func namesField(view *schemas.Handle, value any, path []any) bool {
 	at, held := view, value
 	for _, step := range path {
-		var next interface{}
+		var next any
 		if number, isRow := step.(float64); isRow {
-			list, _ := held.([]interface{})
+			list, _ := held.([]any)
 			if number < 0 || number != math.Trunc(number) || number >= float64(len(list)) {
 				renderAs := at.RenderAs()
 				if (renderAs != schemas.RenderAsList && renderAs != schemas.RenderAsMultiselect) || number < 0 || number != math.Trunc(number) {
@@ -129,7 +129,7 @@ func namesField(view *schemas.Handle, value interface{}, path []interface{}) boo
 			at = at.Field(strconv.FormatFloat(number, 'f', -1, 64))
 		} else {
 			key := fmt.Sprint(step)
-			object, _ := held.(map[string]interface{})
+			object, _ := held.(map[string]any)
 			inner, holds := object[key]
 			child := at.Field(fieldPath([]any{key}))
 			if !holds && child.RenderAs() == "" && !listsField(at, key) {
@@ -153,9 +153,9 @@ func listsField(handle *schemas.Handle, key string) bool {
 }
 
 // isHolder reports whether a value is an object or a list, which can hold fields of its own.
-func isHolder(value interface{}) bool {
+func isHolder(value any) bool {
 	switch value.(type) {
-	case map[string]interface{}, []interface{}:
+	case map[string]any, []any:
 		return true
 	}
 	return false
@@ -163,18 +163,18 @@ func isHolder(value interface{}) bool {
 
 // constraintsAt gives a field's constraints as a form reads them from a view: the object holding it
 // lists them by key, so a row's field reads its row's, and the value itself has its own.
-func constraintsAt(view *schemas.Handle, path []interface{}) map[string]interface{} {
+func constraintsAt(view *schemas.Handle, path []any) map[string]any {
 	if len(path) == 0 {
 		// The value itself, which an object's constraints, listed by field, are not about.
 		if view.RenderAs() == schemas.RenderAsObject {
-			return map[string]interface{}{}
+			return map[string]any{}
 		}
 		return constraintsMap(view.Constraints())
 	}
 	name, isName := path[len(path)-1].(string)
 	if !isName {
 		// A row's own place has no constraints of its own.
-		return map[string]interface{}{}
+		return map[string]any{}
 	}
 	parent := view
 	if len(path) > 1 {
@@ -190,12 +190,12 @@ func constraintsAt(view *schemas.Handle, path []interface{}) map[string]interfac
 	if constraints, found := parent.FieldConstraints()[name]; found {
 		return constraintsMap(constraints)
 	}
-	return map[string]interface{}{}
+	return map[string]any{}
 }
 
 // constraintsMap names constraints as a spec does, the ones the rules set only.
-func constraintsMap(c schemas.FieldConstraints) map[string]interface{} {
-	constraints := map[string]interface{}{}
+func constraintsMap(c schemas.FieldConstraints) map[string]any {
+	constraints := map[string]any{}
 	if c.Required {
 		constraints["required"] = true
 	}

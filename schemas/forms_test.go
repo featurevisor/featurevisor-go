@@ -646,3 +646,183 @@ func TestChoicesWrittenAsConstantsAndNullableListsReadByTheirKind(t *testing.T) 
 		t.Fatalf("got %s, want %s", canonical(got), want)
 	}
 }
+
+func TestAKeyOfAnOpenObjectHasThatKeysDependentsAndAListedKeyItsOwn(t *testing.T) {
+	text := func(min int) string {
+		return fmt.Sprintf(`{"type": "object", "properties": {"text": {"type": "string"}, "note": {"type": "string"}}, "required": [],
+		  "mutations": [{"key": "noted", "conditions": [{"input": "text", "operator": "exists"}],
+		    "operations": [{"op": "set", "path": ["properties", "note", "minLength"], "value": %d}]}]}`, min)
+	}
+	_, s := readingInstance(t, `{"page": {"hash": "p1", "type": "object", "properties": {
+	  "titles": {"type": "object", "properties": {"en": {"type": "string"}}, "additionalProperties": `+text(2)+`},
+	  "rows": {"type": "array", "items": {"type": "object", "additionalProperties": `+text(3)+`}}}, "required": ["titles"]}}`, nil)
+	handle := s.Get("page")
+	for path, want := range map[string][]string{
+		"titles.*.text":        {"titles.*.note"},
+		"titles.nl.text":       {"titles.nl.note"},
+		`titles["nl.be"].text`: {`titles["nl.be"].note`},
+		"rows.1.nl.text":       {"rows.1.nl.note"},
+		// en is a field of its own, which none of the others' rules are about.
+		"titles.en.text": {},
+	} {
+		if got := handle.Dependents(path); !reflect.DeepEqual(got, want) {
+			t.Errorf("dependents of %s %v, expected %v", path, got, want)
+		}
+	}
+	if got := handle.Field("titles").Dependents("nl.text"); !reflect.DeepEqual(got, []string{"nl.note"}) {
+		t.Errorf("dependents from the group %v", got)
+	}
+}
+
+func TestAFieldOfAnOptionalOpenObjectDecidesWhetherAKeyItRequiresIsAskedFor(t *testing.T) {
+	_, s := readingInstance(t, `{"page": {"hash": "p2", "type": "object", "properties": {
+	  "titles": {"type": "object", "properties": {"en": {"type": "string"}}, "additionalProperties": {"type": "string"}, "required": ["nl"]}}}}`, nil)
+	handle := s.Get("page")
+	if result := handle.Validate(map[string]any{}); !result.Valid() {
+		t.Fatalf("no titles %v", result.Issues)
+	}
+	if result := handle.Validate(map[string]any{"titles": map[string]any{"en": "Home"}}); len(result.Issues) != 1 {
+		t.Fatalf("titles without nl %v", result.Issues)
+	}
+	if got := handle.Dependents("titles.en"); !reflect.DeepEqual(got, []string{"titles.nl"}) {
+		t.Errorf("dependents of titles.en %v", got)
+	}
+	if got := sortedTexts(handle.Dependents("titles.de")); !reflect.DeepEqual(got, []string{"titles.en", "titles.nl"}) {
+		t.Errorf("dependents of titles.de %v", got)
+	}
+}
+
+func TestProgressCountsInsideTheValuesOfAnOpenObjectInNameOrderAfterItsListedFields(t *testing.T) {
+	label := `{"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}`
+	_, s := readingInstance(t, `{"page": {"hash": "p1", "type": "object", "properties": {"labels": {"type": "object", "properties": {"nl": `+label+`}}}},
+	  "titles": {"hash": "t1", "type": "object", "properties": {"en": `+label+`}, "additionalProperties": `+label+`, "required": ["en", "fr"]}}`, nil)
+	progress := s.Get("titles").WithInput(map[string]any{
+		"nl": map[string]any{"text": "Thuis"}, "de": map[string]any{}, "en": map[string]any{}, "nl.be": map[string]any{},
+	}).Progress()
+	want := Progress{
+		Required: []string{"fr", "en.text", "de.text", "nl.text", `["nl.be"].text`},
+		Missing:  []string{"fr", "en.text", "de.text", `["nl.be"].text`},
+	}
+	if !reflect.DeepEqual(progress, want) {
+		t.Fatalf("progress %v, expected %v", progress, want)
+	}
+}
+
+func TestProgressCountsInsideASchemaThatHoldsItselfAtEveryDepthTheValueReaches(t *testing.T) {
+	_, s := readingInstance(t, `{
+	  "comment": {"hash": "c1", "type": "object", "properties": {"text": {"type": "string"}, "replies": {"type": "array", "items": {"schema": "comment"}}}, "required": ["text"]},
+	  "chain": {"hash": "c2", "type": "object", "properties": {"name": {"type": "string"}, "next": {"schema": "chain"}}, "required": ["name", "next"]}}`, nil)
+	progress := s.Get("comment").WithInput(map[string]any{
+		"text":    "Hello",
+		"replies": []any{map[string]any{"replies": []any{map[string]any{"text": "Hi", "replies": []any{map[string]any{}}}}}},
+	}).Progress()
+	if want := []string{"replies.0.text", "replies.0.replies.0.replies.0.text"}; !reflect.DeepEqual(progress.Missing, want) {
+		t.Errorf("missing %v, expected %v", progress.Missing, want)
+	}
+	// One that always requires itself has no end, so what nothing was entered for is not followed.
+	chain := s.Get("chain").WithInput(map[string]any{"next": map[string]any{"name": "b"}}).Progress()
+	if want := []string{"name"}; !reflect.DeepEqual(chain.Missing, want) {
+		t.Errorf("missing %v, expected %v", chain.Missing, want)
+	}
+}
+
+func TestAFieldValidatedAloneInsideAnEmptyOrAbsentOptionalObjectIsNotRequired(t *testing.T) {
+	_, s := readingInstance(t, `{"form": {"hash": "e1", "type": "object", "properties": {
+		"address": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}}`, nil)
+	handle := s.Get("form")
+
+	for _, input := range []map[string]any{{}, {"address": map[string]any{}}} {
+		if result := handle.WithInput(input).Field("address.city").Validate(nil); !result.Valid() {
+			t.Fatal(input, result.Issues)
+		}
+	}
+}
+
+func TestProgressDoesNotMissARequiredOpenKeyThatHoldsAnEmptyObject(t *testing.T) {
+	_, s := readingInstance(t, `{"titles": {"hash": "o1", "type": "object",
+		"additionalProperties": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+		"required": ["nl"]}}`, nil)
+
+	progress := s.Get("titles").WithInput(map[string]any{"nl": map[string]any{}}).Progress()
+
+	if !reflect.DeepEqual(progress.Required, []string{"nl", "nl.text"}) || !reflect.DeepEqual(progress.Missing, []string{"nl.text"}) {
+		t.Fatal(progress.Required, progress.Missing)
+	}
+}
+
+func TestVariantsCanBeToldApartBySchemasThatHoldTheirConstants(t *testing.T) {
+	f, s := readingInstance(t, `{
+			"order": {"hash": "o1", "type": "object", "properties": {"pay": {"oneOf": [
+				{"type": "object", "properties": {"method": {"schema": "card", "messages": {"enum": "Pay by card or bank."}}, "token": {"type": "string"}}, "required": ["method", "token"]},
+				{"type": "object", "properties": {"method": {"schema": "bank"}, "iban": {"type": "string"}}, "required": ["method", "iban"]}
+			]}}},
+			"card": {"hash": "k1", "type": "string", "const": "card"},
+			"bank": {"hash": "k2", "type": "string", "const": "bank", "messages": {"required": "Choose."}}
+		}`, nil)
+	handle := s.Get("order")
+	said := func(pay map[string]any) []string { return messagesOf(handle.Validate(map[string]any{"pay": pay})) }
+	expect := func(pay map[string]any, expected ...string) {
+		t.Helper()
+		if actual := said(pay); !reflect.DeepEqual(actual, append([]string{}, expected...)) {
+			t.Fatal(pay, actual)
+		}
+	}
+
+	expect(map[string]any{"method": "card", "token": "t"})
+	expect(map[string]any{"method": "bank", "iban": "i"})
+	expect(map[string]any{"method": "bank"}, `Value at "pay.iban" is required.`)
+	expect(map[string]any{"method": "cash"}, "Pay by card or bank.")
+	if options := handle.Field("pay.method").Options(); len(options) != 2 || options[0].Value != "card" || options[1].Value != "bank" {
+		t.Fatal(options)
+	}
+
+	// A datafile with the referenced schema alone keeps the oneOf, and what that schema says is still followed.
+	f.SetDatafile(testDatafile("2", `{"card": {"hash": "k3", "type": "string", "const": "card", "minLength": 5}}`))
+	if length := handle.Field("pay.method").Constraints().MinLength; length == nil || *length != 5 {
+		t.Fatal(length)
+	}
+}
+
+func TestAGroupNobodyFilledInAsksForNoOtherAndOneThatIsAskedForDoes(t *testing.T) {
+	group := func(field string) string {
+		return `{"type": "object", "properties": {"` + field + `": {"type": "string"}}, "required": ["` + field + `"]}`
+	}
+	_, s := readingInstance(t, `{"form": {"hash": "d1", "type": "object", "properties": {
+		"code": {"type": "string", "blank": "absent"}, "billing": `+group("name")+`, "shipping": `+group("street")+`, "contact": `+group("phone")+`},
+		"dependentRequired": {"code": ["shipping"], "billing": ["shipping"], "shipping": ["contact"]}}}`, nil)
+	untouched := func(more map[string]any) map[string]any {
+		return merged(map[string]any{"billing": map[string]any{}, "shipping": map[string]any{}, "contact": map[string]any{}}, more)
+	}
+
+	for _, value := range []map[string]any{untouched(nil), untouched(map[string]any{"code": " "})} {
+		result := s.Validate("form", value)
+		if !result.Valid() || !reflect.DeepEqual(result.Value, map[string]any{}) {
+			t.Fatal(result.Value, result.Issues)
+		}
+	}
+	said := []string{}
+	for _, issue := range s.Validate("form", untouched(map[string]any{"billing": map[string]any{"name": "Ada"}})).Issues {
+		said = append(said, string(issue.Code)+" "+formatPath(issue.Path))
+	}
+	// A Go map keeps no order, so the fields are walked sorted.
+	if !reflect.DeepEqual(said, []string{"required contact.phone", "required shipping.street"}) {
+		t.Fatal(said)
+	}
+}
+
+func TestAKeyAddedToAnOpenObjectIsStillThereWhenTheFormOpensAgain(t *testing.T) {
+	page := `{"type": "object", "properties": {"title": {"type": "string", "blank": "absent"}}}`
+	_, s := readingInstance(t, `{"form": {"hash": "p1", "type": "object", "properties": {
+		"cover": `+page+`, "pages": {"type": "object", "additionalProperties": `+page+`}}}}`, nil)
+	handle := s.Get("form")
+	pages := map[string]any{"en": map[string]any{"title": "Hello"}, "nl": map[string]any{"title": ""}}
+	saved := map[string]any{"cover": map[string]any{"title": ""}, "pages": pages}
+
+	if values := handle.StartingValues(saved); !reflect.DeepEqual(values, map[string]any{"pages": pages}) {
+		t.Fatal(values)
+	}
+	empty := map[string]any{"pages": map[string]any{"nl": map[string]any{}}}
+	if values := handle.StartingValues(empty); !reflect.DeepEqual(values, empty) {
+		t.Fatal(values)
+	}
+}

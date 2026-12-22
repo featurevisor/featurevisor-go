@@ -8,8 +8,6 @@ import (
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
 )
 
-func fmtType(value any) string { return fmt.Sprintf("%T", value) }
-
 // Code says what went wrong with a value, such as CodeRequired or CodeMinLength.
 type Code string
 
@@ -158,7 +156,7 @@ func (err *Error) Error() string {
 	return err.Schema + ": " + count + "." + first
 }
 
-// Flatten groups the issues by field, for an error response.
+// Flattened groups the issues by field, for an error response.
 func (err *Error) Flattened() FlattenedIssues { return flatten(err.Issues) }
 
 // MessageInfo is what a message function and a translator get besides the issue.

@@ -2,6 +2,7 @@ package schemas
 
 import (
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -23,15 +24,6 @@ var sourceKeys = []string{"attribute", "variable", "feature", "path", "lookup", 
 
 // sourceFields name what a source outside the schema is named by.
 var sourceFields = []string{"attribute", "variable", "feature", "path"}
-
-func contains(list []string, item string) bool {
-	for _, each := range list {
-		if each == item {
-			return true
-		}
-	}
-	return false
-}
 
 // readProblem is why a read gave no value a keyword can use.
 type readProblem struct {
@@ -71,7 +63,7 @@ func isDefaultRead(object node) bool {
 		return false
 	}
 	for key := range value {
-		if !contains(sourceKeys, key) {
+		if !slices.Contains(sourceKeys, key) {
 			return false
 		}
 	}
@@ -86,7 +78,7 @@ func unsupportedPart(part any, own string) (string, bool) {
 		return "", true
 	}
 	for _, key := range sortedKeys(object) {
-		if key != own && !contains(sourceFields, key) {
+		if key != own && !slices.Contains(sourceFields, key) {
 			return "." + key, true
 		}
 	}
@@ -108,7 +100,7 @@ func unsupportedRead(object node) (string, bool) {
 	for _, keyword := range readKeywords(object) {
 		source := asMap(object[keyword])
 		for _, key := range sortedKeys(source) {
-			if !contains(sourceKeys, key) {
+			if !slices.Contains(sourceKeys, key) {
 				return keyword + "." + key, true
 			}
 		}

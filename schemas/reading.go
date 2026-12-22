@@ -2,6 +2,7 @@ package schemas
 
 import (
 	"math"
+	"slices"
 	"strings"
 )
 
@@ -41,7 +42,7 @@ func holdsObject(field any, resolve resolver) bool {
 	if resolved == nil {
 		return false
 	}
-	return isObjectNode(resolved) || variantsOf(resolved, resolve) != nil || isObjectNode(nonNullBranch(resolved, resolve, nil))
+	return isObjectNode(resolved) || isObjectNode(nonNullBranch(resolved, resolve, nil))
 }
 
 // hasObjectField reports whether a node has a field that holds an object, which is absent when it is left with no values.
@@ -58,6 +59,32 @@ func hasObjectField(object node, resolve resolver) bool {
 func isEmptyObject(value any) bool {
 	object, isObject := value.(map[string]any)
 	return isObject && len(object) == 0
+}
+
+// notAskedFor gives, of an object's keys whose own object holds nothing, as a form's untouched group
+// does, those that nothing asks for, which are not there. One that is asked for is there, and so can
+// bring others in turn.
+func notAskedFor(object node, value map[string]any, empty []string) []string {
+	held := merged(value)
+	for _, key := range empty {
+		delete(held, key)
+	}
+	left := empty
+	for {
+		required := requiredKeys(object, held)
+		rest := left[:0]
+		for _, key := range left {
+			if slices.ContainsFunc(required, func(need requiredKey) bool { return need.key == key }) {
+				held[key] = value[key]
+			} else {
+				rest = append(rest, key)
+			}
+		}
+		if len(rest) == 0 || len(rest) == len(left) {
+			return rest
+		}
+		left = rest
+	}
 }
 
 // readsDifferently reports whether a node's own keywords change how a value is read.
@@ -259,7 +286,7 @@ func (g *reading) fieldsOf(object node, value map[string]any, depth int) any {
 	properties := asMap(object["properties"])
 	additional := object["additionalProperties"]
 	var copied map[string]any
-	var required map[string]bool
+	var empty []string
 	for key, given := range value {
 		field, own := properties[key]
 		if !own {
@@ -272,15 +299,8 @@ func (g *reading) fieldsOf(object node, value map[string]any, depth int) any {
 		var found any
 		if !absent {
 			found = g.readAt(field, given, depth, 0)
-			// An optional object left with no values, as a form's untouched group is, is not there.
 			if own && isEmptyObject(found) && holdsObject(field, g.resolve) {
-				if required == nil {
-					required = map[string]bool{}
-					for _, need := range requiredKeys(object, value) {
-						required[need.key] = true
-					}
-				}
-				absent = !required[key]
+				empty = append(empty, key)
 			}
 			if !absent && identical(found, given) {
 				continue
@@ -293,6 +313,20 @@ func (g *reading) fieldsOf(object node, value map[string]any, depth int) any {
 			delete(copied, key)
 		} else {
 			copied[key] = found
+		}
+	}
+	if len(empty) > 0 {
+		read := value
+		if copied != nil {
+			read = copied
+		}
+		if untouched := notAskedFor(object, read, empty); len(untouched) > 0 {
+			if copied == nil {
+				copied = merged(value)
+			}
+			for _, key := range untouched {
+				delete(copied, key)
+			}
 		}
 	}
 	if copied != nil {

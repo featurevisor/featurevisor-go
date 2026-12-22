@@ -28,6 +28,8 @@ type knownVariants struct {
 	// fixed is whether every branch is written in place, so the nodes it leads to never change.
 	fixed bool
 	found *variants
+	// told is the schema the first branch's telling field leads to, whose rules the choice copies.
+	told node
 	// at is the edition the constants were last read at, since a field can reference another schema.
 	at atomic.Uint64
 
@@ -66,7 +68,7 @@ func findVariants(nodes []node, resolve resolver) *variants {
 	branches := make([]node, 0, len(nodes))
 	for _, each := range nodes {
 		kind, typed := each["type"]
-		if each != nil && asMap(each["properties"]) != nil && (!typed || kind == "object") {
+		if asMap(each["properties"]) != nil && (!typed || kind == "object") {
 			branches = append(branches, each)
 		}
 	}
@@ -155,7 +157,7 @@ func knownOf(object node, resolve resolver) *knownVariants {
 			return false
 		}
 		if at := resolve.edition(); entry.at.Load() != at {
-			if !sameVariants(entry.found, find(entry.nodes)) {
+			if !sameVariants(entry.found, find(entry.nodes)) || identity(entry.told) != identity(toldBy(entry.found, resolve)) {
 				return false
 			}
 			entry.at.Store(at)
@@ -169,8 +171,17 @@ func knownOf(object node, resolve resolver) *knownVariants {
 			entry.fixed = entry.fixed && asMap(branch)["schema"] == nil
 		}
 		entry.found = find(entry.nodes)
+		entry.told = toldBy(entry.found, resolve)
 		return entry
 	})
+}
+
+// toldBy gives the rules of the field that tells the variants apart, as the first branch gives them.
+func toldBy(found *variants, resolve resolver) node {
+	if found == nil {
+		return nil
+	}
+	return followNode(fieldsOf(found.branches[0].node)[found.key], resolve, nil)
 }
 
 // variantsOf gives the variants a node has, or nil for one that has none.
@@ -221,7 +232,11 @@ func choiceOf(object node, found *variants, resolve resolver) any {
 	for index, branch := range found.branches {
 		values[index] = branch.value
 	}
-	choice := merged(child(fieldsOf(found.branches[0].node), found.key), own, map[string]any{
+	// Followed, since a reference left in would lead to the first branch's constant for every branch.
+	first := fieldsOf(found.branches[0].node)[found.key]
+	rules := toldBy(found, resolve)
+	messages := merged(rules["messages"], child(first, "messages"))
+	choice := merged(rules, map[string]any{"messages": messages}, own, map[string]any{
 		"enum":        values,
 		"annotations": merged(map[string]any{"options": options}, own["annotations"]),
 	})
@@ -388,21 +403,16 @@ func variantFor(object node, value any, resolve resolver) node {
 	return settledAt(object, entry, entry.found.chosen(value), resolve)
 }
 
-// variantWith gives the first variant that has a field, for a path in a schema that no value has chosen a variant of.
+// variantWith gives the first variant that has a field the variants do not share, for a path no value has chosen one for.
 func variantWith(object node, key string, resolve resolver) node {
 	entry := knownOf(object, resolve)
 	if entry == nil || entry.found == nil {
 		return nil
 	}
-	index := -1
-	if _, shared := fieldsOf(object)[key]; !shared && key != entry.found.key {
-		for at, branch := range entry.found.branches {
-			if _, own := fieldsOf(branch.node)[key]; own {
-				index = at
-				break
-			}
-		}
-	}
+	index := slices.IndexFunc(entry.found.branches, func(branch variantBranch) bool {
+		_, own := fieldsOf(branch.node)[key]
+		return own
+	})
 	return settledAt(object, entry, index, resolve)
 }
 

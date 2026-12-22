@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,9 +17,9 @@ import (
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
 )
 
-// Handle is a schema's handle, or a field's. Everything it does reads the
-// current datafile when it is used, so one handle stays right for the life of
-// an application, and handles are safe to use from many goroutines.
+// Handle is a schema's handle, or a field's. Everything it does reads the current datafile when it is used, so
+// one handle stays right for the life of an application, and handles are safe to use from many goroutines. The
+// maps and slices its members give are kept and shared by every caller, so read them and never change them.
 type Handle struct {
 	schemas *Schemas
 	key     string
@@ -412,7 +413,7 @@ func (h *Handle) locateField(value any, r *run, resolved compiledNode, found boo
 		if r.reading != nil {
 			read = readAlone(field.node, value, h.steps, r.reading)
 		}
-		return located{validate: field.validate, node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes, listTitle: h.itemListTitle(root, r, nil), valueKey: h.valueKey(field.mpath)}, required: field.required,
+		return located{validate: field.validate, node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes, listTitle: h.itemListTitle(root, r, nil), valueKey: openKeyOf(h.steps, field.mpath)}, required: field.required,
 			dependentOn: field.dependentOn, around: field.around, excluded: field.excluded, value: read, input: read}, true
 	}
 	inside := h.steps[h.view.from:]
@@ -476,7 +477,7 @@ func (h *Handle) locateField(value any, r *run, resolved compiledNode, found boo
 	// its fields, as validating the whole input does not.
 	required := field.required && !(placedAt && len(inside) > 1 && field.around == absent)
 	listTitle := h.itemListTitle(root, r, &walk{value: values, from: h.view.from, adjust: adjusterIn(r, s)})
-	return located{validate: s.compile(field.node), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes, listTitle: listTitle, valueKey: h.valueKey(field.mpath)}, required: required,
+	return located{validate: s.compile(field.node), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes, listTitle: listTitle, valueKey: openKeyOf(h.steps, field.mpath)}, required: required,
 		dependentOn: field.dependentOn, around: field.around, excluded: field.excluded, value: read, input: input, whole: around}, true
 }
 
@@ -500,12 +501,12 @@ func listTitleOf(s *store, root any, steps []step, w *walk) string {
 	return ""
 }
 
-// valueKey is the key of the open object's value a field's handle is for, or empty.
-func (h *Handle) valueKey(mpath []string) string {
-	if len(h.steps) == 0 || len(mpath) == 0 || mpath[len(mpath)-1] != "*" {
+// openKeyOf is the key of the open object's value that steps lead to, which its issues carry, or empty.
+func openKeyOf(steps []step, mpath []string) string {
+	if len(steps) == 0 || len(mpath) == 0 || mpath[len(mpath)-1] != "*" {
 		return ""
 	}
-	if last := h.steps[len(h.steps)-1]; last.kind == stepKey {
+	if last := steps[len(steps)-1]; last.kind == stepKey {
 		return last.key
 	}
 	return ""
@@ -680,9 +681,17 @@ func (h *Handle) valuesOf(v *view, root any, adjust adjustFunc, changes uint64) 
 	}
 	shared := h.sharedOf(v, changes)
 	v.mu.Lock()
+	read, hasRead := shared.read, shared.hasRead
+	v.mu.Unlock()
+	if hasRead {
+		return read
+	}
+	// Read outside the lock, since conditions run the application's modules.
+	read = h.readView(v, root, v.values, newReading(adjust, s))
+	v.mu.Lock()
 	defer v.mu.Unlock()
 	if !shared.hasRead {
-		shared.read, shared.hasRead = h.readView(v, root, v.values, newReading(adjust, s)), true
+		shared.read, shared.hasRead = read, true
 	}
 	return shared.read
 }
@@ -787,14 +796,14 @@ func sameHeld(first any, second any) bool {
 }
 
 // describe gives the node this handle describes, in a view with the matching mutations applied at
-// every depth, and whether the object it sits in requires it. With open, it keeps every variant,
-// whichever one the view's values say.
-func (h *Handle) describe(v *view, reads bool, open bool) (described, bool) {
+// every depth, and whether the object it sits in requires it.
+func (h *Handle) describe(reads bool) (described, bool) {
 	s := h.store()
 	root, _, found := s.resolve(h.key)
 	if !found {
 		return described{}, false
 	}
+	v := h.view
 	if v == nil {
 		describeIn := func(given *access) (described, bool) {
 			var match matcher
@@ -843,7 +852,7 @@ func (h *Handle) describe(v *view, reads bool, open bool) (described, bool) {
 		if reads {
 			read = given.scope.Read
 		}
-		result = described{node: resolveTree(field.node, field.value, adjust, s, read, field.around, open || field.open, nil, 0), required: field.required, excluded: field.excluded, readOnly: field.readOnly, value: field.value}
+		result = described{node: resolveTree(field.node, field.value, adjust, s, read, field.around, field.open, nil, 0), required: field.required, excluded: field.excluded, readOnly: field.readOnly, value: field.value}
 		ok = true
 	})
 	return result, ok
@@ -880,7 +889,7 @@ func (h *Handle) derive(kind string, needsNode bool, make func(d described, reso
 	if needsNode {
 		current.once.Do(func() {
 			var found bool
-			current.described, found = h.describe(h.view, current.reads, false)
+			current.described, found = h.describe(current.reads)
 			if !found {
 				current.described = described{value: absent}
 			}
@@ -1266,24 +1275,21 @@ func (h *Handle) rootRuleIssues(input any, given featurevisor.Context) []Issue {
 func (h *Handle) reportCheck(r *run, at located, code Code, c check, path []any, extra map[string]any) []Issue {
 	s := h.store()
 	var found lookup
+	steps := stepsOf(path)
 	// The field as the value's mutations leave it, as the rules' issues name it, so one a mutation adds has its title.
-	field, ok := locate(s, at.node, stepsOf(path), at.lookup, &walk{value: at.value, from: 0, adjust: adjusterIn(r, s)})
+	walked := &walk{value: at.value, from: 0, adjust: adjusterIn(r, s)}
+	field, ok := locate(s, at.node, steps, at.lookup, walked)
 	if ok {
 		// An item without a title of its own takes its list's, as the rules' issues do.
 		title := titleOf(field.node, s)
-		if title == "" && len(path) > 0 {
-			if _, isIndex := path[len(path)-1].(int); isIndex {
-				if list, found := locate(s, at.node, stepsOf(path[:len(path)-1]), at.lookup, nil); found {
-					title = titleOf(list.node, s)
-				}
-				if title == "" && len(path) == 1 {
-					title = at.lookup.listTitle
-				}
-			}
-		} else if title == "" && len(path) == 0 {
+		if title == "" {
+			title = listTitleOf(s, at.node, steps, walked)
+		}
+		// A field's own handle can be of a list inside the one with the title.
+		if title == "" && !slices.ContainsFunc(path, func(part any) bool { _, isIndex := part.(int); return !isIndex }) {
 			title = at.lookup.listTitle
 		}
-		found = lookup{mpath: field.mpath, scopes: field.scopes, title: title}
+		found = lookup{mpath: field.mpath, scopes: field.scopes, title: title, valueKey: openKeyOf(append(append([]step{}, h.steps...), steps...), field.mpath)}
 	} else {
 		mpath := append([]string{}, at.lookup.mpath...)
 		for _, part := range path {
@@ -1393,7 +1399,7 @@ func (h *Handle) Reads() []string {
 	// On the schema's handle, what its checks in code and option sources name in their Reads is read too.
 	var extra []string
 	for _, each := range h.checkReads() {
-		if !contains(reads, each.read) && !contains(extra, each.read) {
+		if !slices.Contains(reads, each.read) && !slices.Contains(extra, each.read) {
 			extra = append(extra, each.read)
 		}
 	}
@@ -1413,10 +1419,9 @@ func (h *Handle) checkReads() []checkRead {
 	}
 	found := []checkRead{}
 	add := func(path string, reads []string) {
-		target, _ := canonicalRead(parsePath(path))
+		target := canonicalRead(parsePath(path))
 		for _, read := range reads {
-			own, _ := canonicalRead(parsePath(read))
-			found = append(found, checkRead{read: own, target: target})
+			found = append(found, checkRead{read: canonicalRead(parsePath(read)), target: target})
 		}
 	}
 	for _, source := range h.options.OptionSources {
@@ -1451,12 +1456,12 @@ func (h *Handle) Version() string {
 	return text
 }
 
-// Dependents gives the fields, relative to this handle, whose rules read the field at path, so a form
-// validates them again when it changes: where a mutation's or an issue entry's conditions read it,
-// the fields that mutation changes and the field that entry reports at, matching now or not. A row's
-// path, such as items.2.room, gives that row's fields, items.2.price. After what reads the path itself
-// come what reads around it, the nearest prefix first, and what reads inside it, bar the fields at or
-// inside the path.
+// Dependents gives the fields, relative to this handle, whose rules read the field at path, so a form validates
+// them again when it changes: where a mutation's or an issue entry's conditions read it, the fields that
+// mutation changes and the field that entry reports at, matching now or not. A row's path, such as
+// items.2.room, gives that row's fields, items.2.price, and a key of an open object that key's. After what
+// reads the path itself come what reads around it, the nearest prefix first, and what reads inside it, bar the
+// fields at or inside the path.
 func (h *Handle) Dependents(path string) []string {
 	own := parsePath(path)
 	// No form holds a field so deep, so a path a request makes up costs nothing.
@@ -1466,10 +1471,11 @@ func (h *Handle) Dependents(path string) []string {
 	index, _ := h.derive("dependents", false, func(described, resolver) any {
 		return dependentsOf(h.written(), h.store())
 	}).(map[string][]string)
-	read, indexes := canonicalRead(own)
+	general := withOpenKeys(own, h.written(), h.store())
+	read := canonicalRead(general)
 	found := []string{}
 	for _, dependent := range index[read] {
-		found = append(found, placeIndexes(dependent, read, indexes))
+		found = append(found, placeDependent(dependent, read, own))
 	}
 	// What a check in code or an option source reads makes its field one to validate again. A check reads
 	// every row its Reads name, so its field stays every row's, and one that reads its own field across
@@ -1496,9 +1502,9 @@ func (h *Handle) Dependents(path string) []string {
 	// dependent too, the nearest first and never the whole value. Only the prefixes are looked up.
 	around := []string{}
 	for length := len(own) - 1; length > 0; length-- {
-		key, _ := canonicalRead(own[:length])
+		key := canonicalRead(general[:length])
 		for _, dependent := range index[key] {
-			around = append(around, placeIndexes(dependent, key, indexes))
+			around = append(around, placeDependent(dependent, key, own))
 		}
 		around = append(around, readBy(key)...)
 	}
@@ -1512,7 +1518,7 @@ func (h *Handle) Dependents(path string) []string {
 	sort.Strings(keys)
 	for _, key := range keys {
 		for _, dependent := range index[key] {
-			inner = append(inner, placeIndexes(dependent, key, indexes))
+			inner = append(inner, placeDependent(dependent, key, own))
 		}
 	}
 	for _, each := range checks {
@@ -1677,7 +1683,7 @@ func (h *Handle) start(saved any, above []string, written bool, optional bool) a
 	}).([]string)
 	if written || saved == absent {
 		for _, key := range references {
-			if contains(above, key) {
+			if slices.Contains(above, key) {
 				return saved
 			}
 		}
@@ -1720,12 +1726,12 @@ func (h *Handle) start(saved any, above []string, written bool, optional bool) a
 	values := map[string]any{}
 	// An object nothing was saved for starts only where the object around it requires it.
 	constraints := h.FieldConstraints()
-	keep := func(key string, value any) {
+	keep := func(key string, value any, listed bool) {
 		if value == nil {
 			return
 		}
 		held, has := constraints[key]
-		optional := !(has && held.Required)
+		optional := listed && !(has && held.Required)
 		child := h.child(key)
 		// An optional object saved with no value once read, as a form keeps an untouched group, starts as
 		// one nothing was saved for, as validating reads it as absent.
@@ -1741,17 +1747,18 @@ func (h *Handle) start(saved any, above []string, written bool, optional bool) a
 	for _, key := range keys {
 		listed[key] = true
 		if value, found := object[key]; found {
-			keep(key, value)
+			keep(key, value, true)
 		} else {
-			keep(key, absent)
+			keep(key, absent, true)
 		}
 	}
-	// Any other key is one the schema allows, or one it would refuse the whole form for.
+	// Any other key is one the schema allows, or one it would refuse the whole form for. Somebody added it,
+	// so it stays whatever it holds.
 	if isObject {
 		if open, _ := h.derive("open", true, func(d described, resolve resolver) any { return allowsOtherKeys(d.node, resolve) }).(bool); open {
 			for _, key := range sortedKeys(object) {
 				if !listed[key] {
-					keep(key, object[key])
+					keep(key, object[key], false)
 				}
 			}
 		}
@@ -1865,7 +1872,7 @@ func (h *Handle) FromFormData(data any, options ...ValidateOptions) any {
 	for round := 1; round < maxStartingRounds; round++ {
 		reading, places = h.WithInput(reading, options...).readForm(entries, places)
 		text := textOf(reading)
-		if contains(seen, text) {
+		if slices.Contains(seen, text) {
 			break
 		}
 		seen = append(seen, text)
@@ -2023,7 +2030,6 @@ func (h *Handle) sourceInfo(given featurevisor.Context) CheckInfo {
 // with a change of the context or the sticky values its rules read.
 func (h *Handle) Subscribe(listener func()) featurevisor.Unsubscribe {
 	var mu sync.Mutex
-	// A version, which follows the context and the sticky values its rules read, and the datafile.
 	version := h.Version()
 	return h.schemas.listen(func() {
 		next := h.Version()

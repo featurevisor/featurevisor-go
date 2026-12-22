@@ -3,6 +3,7 @@ package schemas
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"math/big"
 	"reflect"
@@ -16,9 +17,9 @@ import (
 // node is a schema node as the datafile holds it.
 type node = map[string]any
 
-// absent marks a value that is not there, which differs from a JSON null.
 type absentValue struct{}
 
+// absent marks a value that is not there, which differs from a JSON null.
 var absent any = absentValue{}
 
 func asMap(value any) map[string]any {
@@ -155,11 +156,11 @@ func kindOf(value any) string {
 		}
 		return "number"
 	}
-	return strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(typeName(value), "*"), "main."))
+	return strings.ToLower(typeName(value))
 }
 
 func typeName(value any) string {
-	name := strings.TrimPrefix(strings.TrimPrefix(fmtType(value), "*"), "[]")
+	name := strings.TrimPrefix(strings.TrimPrefix(fmt.Sprintf("%T", value), "*"), "[]")
 	if index := strings.LastIndex(name, "."); index != -1 {
 		name = name[index+1:]
 	}

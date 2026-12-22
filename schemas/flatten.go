@@ -5,7 +5,7 @@ import (
 	"strconv"
 )
 
-// Flatten groups the issues by field, for showing them next to inputs or in an error response.
+// Flattened groups the issues by field, for showing them next to inputs or in an error response.
 func (result Result) Flattened() FlattenedIssues { return flatten(result.Issues) }
 
 // FlattenedIssues are issues' messages grouped by field, in the shape of Zod's flattenError.

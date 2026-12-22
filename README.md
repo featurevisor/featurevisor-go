@@ -756,7 +756,7 @@ import (
 s := schemas.New(f)
 ```
 
-It holds no copy of the schemas. Every call reads the datafile `f` has now, so a [new datafile](#update-the-datafile) applies at the next validation. Validate once `f` has its datafile, as you would evaluate flags. Compiled schemas are kept until a datafile changes them, and an instance and its handles are safe to use from many goroutines.
+It holds no copy of the schemas. Every call reads the datafile `f` has now, so a [new datafile](#update-the-datafile) applies at the next validation. Validate once `f` has its datafile, as you would evaluate flags. Compiled schemas are kept until a datafile changes them, and an instance and its handles are safe to use from many goroutines. The maps and slices a handle gives, such as its annotations and choices, are shared by every caller, so never change them.
 
 ### Validate a value
 
@@ -887,10 +887,10 @@ A handle is stable and reads the current datafile whenever it is used. `s.Get(ke
 | `Excluded()`                                   | Whether the field [does not apply](#leave-out-what-does-not-apply) now                                                     |
 | `Payload()`                                    | With an input, that input [as the rules read it](#leave-out-what-does-not-apply)                                           |
 | `Progress()`                                   | The fields required now, and those [without a value](#show-what-is-left)                                                   |
-| `Reads()`                                      | The fields its rules' conditions read                                                                                      |
+| `Reads()`                                      | The fields its rules and checks in code read                                                                               |
 | `Dependents(path)`                             | The fields to [validate again](#validate-again-at-the-right-time) when one changes                                         |
 | `Version()`                                    | Text that changes when the same value could [validate otherwise](#validate-again-at-the-right-time)                        |
-| `Subscribe(listener)`                          | A call when a [new datafile](#listen-for-changes) changes the schema                                                       |
+| `Subscribe(listener)`                          | A call when `Version()` [changes](#listen-for-changes)                                                                     |
 | `Hash()`                                       | Text the build writes, which changes with the schema or what its conditions read                                           |
 | `Key()`, `Path()`, `Name()`                    | The schema's key, and the field's path and own name                                                                        |
 
@@ -1007,7 +1007,7 @@ It checks nothing and changes nothing you give it. Before the datafile has arriv
 
 ### Follow the values typed so far
 
-A handle's constraints and choices describe the schema's own rules, with the mutations that always apply. `WithInput(input)` gives the same handle with an input, such as a form's values, and the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match it applied. A tax ID then shows as required once a business account is chosen, before anything is sent:
+Without an input, a handle's constraints and choices apply only the mutations whose conditions read none, answered with the instance's context. `WithInput(input)` gives the same handle with an input, such as a form's values, and the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match it applied. A tax ID then shows as required once a business account is chosen, before anything is sent:
 
 ```go
 values := map[string]any{
@@ -1242,15 +1242,14 @@ form = signUp.FromFormData(string(body))
 
 ```go
 signUp.FromFormData(url.Values{
-    "email":          {"user-1@example.com"},
-    "accountType":    {"business"},
-    "seats":          {"10"},
-    "newsletter":     {"on"},
-    "invites.0.name": {"Grace"},
-    "invites.1.name": {""},
-    "submit":         {"Sign up"},
+    "email":           {"user-1@example.com"},
+    "accountType":     {"business"},
+    "invites.0.name":  {"Grace"},
+    "invites.0.admin": {"on"},
+    "invites.1.name":  {""},
+    "submit":          {"Sign up"},
 })
-// map[accountType:business email:user-1@example.com invites:[map[name:Grace] map[]] newsletter:true seats:10]
+// map[accountType:business email:user-1@example.com invites:[map[admin:true name:Grace] map[admin:false]]]
 ```
 
 Unchecked boxes and empty required lists read this way at every depth, inside a required object no input names too. An optional object no input names stays absent, whatever it requires, as a form that never opened it leaves it. So a form that sends nothing for the `notifications` of [Rendering forms](https://featurevisor.com/docs/use-cases/rendering-forms/#add-a-group-and-a-list) has no `notifications`, and one that ticks a box in it reads the other as `false`. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. An index must be below the number of entries the form data holds. A form of three entries that names `invites.5000.email` reads no such row, so one field cannot build a list of thousands.
@@ -1325,7 +1324,7 @@ A schema that cannot be applied fails the values it applies to closed, and so do
 | `schema_keyword_unsupported` | The schema has a rule or a `format` this release of the package does not know, or conditions with a construct this SDK does not know, named in `construct` under `keyword` `conditions`, so an old SDK that meets a newer datafile says so |
 | `schema_read_skipped`        | `ifMissing: skip` let a value pass without its limit, at `debug`                                                                                        |
 
-Each but the last fails the value closed, with the issue [Read the issues](#read-the-issues) lists for it. They are reported once until the next datafile, for each schema and what went wrong in it. `schema_read_skipped` is reported every time, so telemetry can count what passed without its limit. A validation whose context was cancelled reports no `schema_check_error`.
+Each but the last fails the value closed, with the issue [Read the issues](#read-the-issues) lists for it. They are reported once until the next datafile, for each schema and what went wrong in it. `schema_read_skipped` is reported every time, so telemetry can count what passed without its limit. `schema_pattern_unsupported` holds only the `pattern` and is reported once for each pattern. A validation whose context was cancelled reports no `schema_check_error`.
 
 What a request names is bounded, so none of it can make validation do unbounded work:
 

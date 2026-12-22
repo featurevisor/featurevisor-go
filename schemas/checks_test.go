@@ -4,6 +4,8 @@ import (
 	"context"
 	"math"
 	"reflect"
+	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -189,7 +191,7 @@ func TestParamsThatAreNotJSONFailTheCheckClosed(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !contains(recorded, "schema_check_error") {
+	if !slices.Contains(recorded, "schema_check_error") {
 		t.Fatalf("%v", recorded)
 	}
 }
@@ -251,5 +253,67 @@ func TestParamsMayBeTypedListsAndMaps(t *testing.T) {
 		if stray := strayParam(each.params); stray != each.stray {
 			t.Errorf("%s: %q, not %q", name, stray, each.stray)
 		}
+	}
+}
+
+const namedSchemas = `{"form": {"hash": "n1", "type": "object",
+	"properties": {
+		"grid": {"type": "array", "annotations": {"title": "Grid"}, "items": {"type": "array", "items": {"type": "string"}}},
+		"tags": {"type": "array", "items": {"type": "string"}},
+		"rows": {"type": "array", "annotations": {"title": "Rows"}, "items": {"type": "object", "properties": {"by": {"type": "string"}},
+			"issues": [{"key": "entry", "conditions": [{"input": "by", "operator": "equals", "value": "entry"}], "message": "{title}, entry"}]}},
+		"labels": {"type": "object", "additionalProperties": {"type": "object", "properties": {"by": {"type": "string"}},
+			"issues": [{"key": "entry", "conditions": [{"input": "by", "operator": "equals", "value": "entry"}], "message": "{key}, entry"}]}}
+	},
+	"mutations": [{"key": "titled", "conditions": "*", "operations": [{"op": "set", "path": ["properties", "tags", "annotations"], "value": {"title": "Tags"}}]}]
+}}`
+
+func refused(path string, message string) Refinement {
+	return Refinement{Key: path, Path: path, Message: message, Check: func(context.Context, any, CheckInfo) (bool, error) { return false, nil }}
+}
+
+func messagesOf(result Result) []string {
+	said := []string{}
+	for _, issue := range result.Issues {
+		said = append(said, issue.Message)
+	}
+	return said
+}
+
+func TestACheckWordsAnItemByItsListsTitleHoweverDeepListsNestAndWhateverSetIt(t *testing.T) {
+	_, s := readingInstance(t, namedSchemas, nil)
+	handle := s.Get("form", HandleOptions{Refine: []Refinement{refused("grid[][]", "{title} is refused"), refused("tags[]", "{title} is refused")}})
+	value := map[string]any{"grid": []any{[]any{"a"}}, "tags": []any{"a"}}
+
+	if said := messagesOf(handle.Validate(value)); !reflect.DeepEqual(said, []string{"Grid is refused", "Tags is refused"}) {
+		t.Fatal(said)
+	}
+	view := handle.WithInput(value)
+	if said := messagesOf(view.Field("grid.0.0").Validate("a")); !reflect.DeepEqual(said, []string{"Grid is refused"}) {
+		t.Fatal(said)
+	}
+	if said := messagesOf(view.Field("tags.0").Validate("a")); !reflect.DeepEqual(said, []string{"Tags is refused"}) {
+		t.Fatal(said)
+	}
+}
+
+func TestRulesEntriesAndChecksNameAListsItemAndAnOpenObjectsValueAlike(t *testing.T) {
+	_, s := readingInstance(t, namedSchemas, nil)
+	handle := s.Get("form", HandleOptions{
+		Refine:   []Refinement{refused("rows[]", "{title}, check"), refused("labels.*", "{key}, check")},
+		Messages: map[string]any{"rows[]": map[string]any{"type": "{title}, rule"}, "labels.*": map[string]any{"type": "{key}, rule"}},
+	})
+
+	// An issue at a place holds back the checks of it, so each place has one.
+	said := messagesOf(handle.Validate(map[string]any{
+		"rows":   []any{1, map[string]any{"by": "entry"}, map[string]any{}},
+		"labels": map[string]any{"nl": 1, "a.b": map[string]any{"by": "entry"}, "de": map[string]any{}},
+	}))
+	// Open values are walked in order of their keys, where JavaScript keeps the order they were written in.
+	sort.Strings(said)
+	expected := []string{"Rows, rule", "Rows, entry", "nl, rule", "a.b, entry", "Rows, check", "de, check"}
+	sort.Strings(expected)
+	if !reflect.DeepEqual(said, expected) {
+		t.Fatal(said)
 	}
 }
