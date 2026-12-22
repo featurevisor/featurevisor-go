@@ -245,6 +245,33 @@ func (p *packageEvaluation) match(conditions interface{}, readers map[string]Con
 	return matched
 }
 
+// read answers what a source holds in the evaluation's session, as match answers
+// conditions: a failure fails the evaluation in Evaluate, and only the read in Read.
+func (p *packageEvaluation) read(source map[string]interface{}) (value interface{}, present bool) {
+	if p.failure != nil {
+		return nil, false
+	}
+	completed := false
+	defer func() {
+		if !completed {
+			recovered := recover()
+			value, present = nil, false
+			if p.answers {
+				p.failure = panicValueError(recovered)
+				return
+			}
+			*p.options.session = evaluationSession{}
+			p.report("read failed", fmt.Errorf("%v", recovered))
+		}
+	}()
+	current := p.options.evaluateDependencies
+	// A feature's own conditions and a variable's never see a package's readers.
+	current.readers = nil
+	value, present = readSide(source, &current)
+	completed = true
+	return value, present
+}
+
 // readPackage reads a package's own entry for FeaturevisorModuleApi.Read: the
 // body's result is its own, and nothing after it runs.
 func (i *Featurevisor) readPackage(request PackageEvaluationRequest, body func(scope PackageEvaluationScope), module *FeaturevisorModule) {

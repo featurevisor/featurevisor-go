@@ -115,6 +115,20 @@ func (s PackageEvaluationScope) MatchConditions(conditions interface{}, readers 
 	return s.evaluation.match(conditions, readers)
 }
 
+// Read gives what a condition's valueFrom reads, in the evaluation's one
+// dependency session, with the entry as what asked for it: an attribute of the
+// scope's context, or a global variable or a feature's variable with its path,
+// by the keys "attribute", "variable", "feature" and "path". It gives false for
+// a source with no value, which differs from a null one. In Evaluate, a read
+// that fails, such as a variable that reads itself, fails the evaluation and
+// reads nothing after it. In Read it fails only itself.
+func (s PackageEvaluationScope) Read(source map[string]interface{}) (interface{}, bool) {
+	if s.evaluation == nil {
+		return nil, false
+	}
+	return s.evaluation.read(source)
+}
+
 // Err returns what failed the evaluation, a module or a condition that could not
 // be answered, or nil while nothing has. Once it is not nil, Evaluate answers
 // "error" whatever the callback returns, so a callback can stop there, and
