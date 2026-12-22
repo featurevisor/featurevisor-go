@@ -1053,6 +1053,8 @@ result, err := signUp.ValidateContext(ctx, value)
 - In a field's handle, a check's input is the field's value, not the whole value, unless the handle is a view from the schema's root.
 - A check that panics or returns an error fails closed with `refineError` and reports one `schema_check_error` [diagnostic](#diagnostics) at `error`, once per schema and check key and datafile revision, with `Details` `schemaKey`, `check` and `path`, and the error as `OriginalError`. A validation whose context was cancelled reports none.
 
+A check runs once for every row or value its path reaches, so a list of 1,000 rows calls it 1,000 times, and an asynchronous validation makes those calls at the same time. A check that calls a service can keep its answers by value, or limit how many calls it makes at once.
+
 ### Options from your application
 
 Some lists only your application can answer for, such as cities for a `city` field. Give a handle an option source in `OptionSources`, with a `Key`, a `Path`, and a `Search`, a `Lookup` or both:
