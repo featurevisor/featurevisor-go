@@ -91,6 +91,9 @@ func newHandle(schemas *Schemas, key string, options *HandleOptions, steps []ste
 	return h
 }
 
+// maxFieldHandles is how many field handles a handle keeps for the paths asked of it, before it starts again.
+const maxFieldHandles = 1024
+
 // Key is the schema's key, such as "signUp".
 func (h *Handle) Key() string { return h.key }
 
@@ -128,8 +131,15 @@ func (h *Handle) Validate(value any, options ...ValidateOptions) Result {
 // ValidateContext validates a value, giving ctx to every check in code, which
 // run concurrently. It returns ctx's error when ctx ends before they answer.
 func (h *Handle) ValidateContext(ctx context.Context, value any, options ...ValidateOptions) (Result, error) {
-	input := plain(value)
+	input, shallow := plainValue(value)
 	given := contextOf(options)
+	if !shallow {
+		// Too deep to walk, so it fails closed, worded as any issue is.
+		r := h.run(access{context: h.contextFor(given), match: func(any, featurevisor.ConditionReader) bool { return false }})
+		report(r, position{path: []any{}}, CodeRefineError, map[string]any{})
+		translateIssues(r, 0)
+		return Result{Value: value, Issues: r.issues}, nil
+	}
 	// A field validated alone, as form libraries' field validators do, is absent without a value.
 	if value == nil && len(h.steps) > 0 {
 		input = absent
@@ -454,12 +464,18 @@ func (h *Handle) applyRules(value any, r *run, root compiledNode, rootFound bool
 		}
 	} else {
 		r.around = found.around
-		found.validate(found.value, r, position{path: []any{}, lookup: found.lookup})
+		// Paths grow into room made once, so a field's costs no more than a place in it.
+		rooted := found.lookup
+		rooted.mpath = append(make([]string, 0, len(found.lookup.mpath)+pathRoom), found.lookup.mpath...)
+		found.validate(found.value, r, position{path: make([]any, 0, pathRoom), lookup: rooted})
 	}
 	// Last, once mutations have named their issues.
 	translateIssues(r, 0)
 	return found, ok
 }
+
+// pathRoom is the depth a validation's paths have room for before they grow.
+const pathRoom = 8
 
 // valuesOf gives a view's values as its rules read them, read once for all its handles.
 func (h *Handle) valuesOf(v *view, root any, adjust adjustFunc) any {
@@ -591,7 +607,12 @@ func (h *Handle) derive(kind string, needsNode bool, make func(d described, reso
 	if found {
 		return made
 	}
-	made = make(current.described, s)
+	// What describes the node is only read once it has been made, which a member that needs none does not wait for.
+	var d described
+	if needsNode {
+		d = current.described
+	}
+	made = make(d, s)
 	current.mu.Lock()
 	if current.made == nil {
 		current.made = map[string]any{}
@@ -925,7 +946,8 @@ func (h *Handle) handle(id string, more func() []step) *Handle {
 	steps := append(append([]step{}, h.steps...), more()...)
 	field := newHandle(h.schemas, h.key, h.options, steps, h.view)
 	field.formMessages = h.formMessages
-	if h.handles == nil {
+	// A long lived handle can be asked for any row a request names, so what it keeps is bounded.
+	if h.handles == nil || len(h.handles) >= maxFieldHandles {
 		h.handles = map[string]*Handle{}
 	}
 	h.handles[id] = field

@@ -31,6 +31,12 @@ type builtExpectations struct {
 		Context        featurevisor.Context `json:"context"`
 		StartingValues any                  `json:"startingValues"`
 	} `json:"starts"`
+	Paths []struct {
+		Schema string `json:"schema"`
+		Field  string `json:"field"`
+		Path   string `json:"path"`
+		Name   string `json:"name"`
+	} `json:"paths"`
 	Forms []struct {
 		Schema string      `json:"schema"`
 		Data   [][2]string `json:"data"`
@@ -274,6 +280,20 @@ func TestBuiltDatafileReadsFormDataAsJavaScriptDoes(t *testing.T) {
 		actual := s.Get(testCase.Schema).FromFormData(data)
 		if canonical(actual) != canonical(testCase.Value) {
 			t.Fatalf("%s %v reads as\nactual:   %v\nexpected: %v", testCase.Schema, testCase.Data, canonical(actual), canonical(testCase.Value))
+		}
+	}
+}
+
+func TestBuiltDatafileReadsFieldPathsAsJavaScriptDoes(t *testing.T) {
+	expected := readBuiltExpectations(t)
+	if len(expected.Paths) == 0 {
+		t.Fatal("the fixture has no paths")
+	}
+	s := New(builtInstance(t, nil))
+	for _, testCase := range expected.Paths {
+		field := s.Get(testCase.Schema).Field(testCase.Field)
+		if field.Path() != testCase.Path || field.Name() != testCase.Name {
+			t.Fatalf("%s: path %q name %q, expected %q and %q", testCase.Field, field.Path(), field.Name(), testCase.Path, testCase.Name)
 		}
 	}
 }

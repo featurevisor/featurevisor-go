@@ -436,6 +436,9 @@ func (s *store) contextVersion() uint64 {
 	return s.contextChanges.Load()
 }
 
+// maxReported is how many reports are remembered as made, before they start again.
+const maxReported = 1024
+
 // once reports whether an id is new for the datafile that is current, forgetting the ids of an earlier one.
 func (s *store) once(id string) bool {
 	revision := s.api.GetRevision()
@@ -447,6 +450,10 @@ func (s *store) once(id string) bool {
 	}
 	if s.reported[id] {
 		return false
+	}
+	// Keys a request names can be anything, so what is remembered is bounded, and told again past it.
+	if len(s.reported) >= maxReported {
+		s.reported = map[string]bool{}
 	}
 	s.reported[id] = true
 	return true
@@ -498,7 +505,7 @@ func (s *store) fail(failed failure) {
 		diagnostic.Message = fmt.Sprintf("Keyword %s of schema %s reads %s, whose value it cannot use, so the values it applies to fail closed.", failed.keyword, name, failed.read)
 		diagnostic.Details = map[string]interface{}{"schemaKey": failed.schema, "keyword": failed.keyword, "read": failed.read}
 	default:
-		diagnostic.Message = fmt.Sprintf("Schema %s fails the value closed, since the value is nested more than %d references deep.", name, maxReferenceDepth)
+		diagnostic.Message = fmt.Sprintf("Schema %s fails the value closed, since its references nest more than %d deep in the value, or come back to it at the same value.", name, maxReferenceDepth)
 		diagnostic.Details = map[string]interface{}{"schemaKey": failed.schema}
 	}
 	s.api.ReportDiagnostic(diagnostic)

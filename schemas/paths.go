@@ -89,7 +89,7 @@ func parsePath(path string) []step {
 				steps = append(steps, step{kind: stepItems})
 			} else {
 				// The step is read before the quotes go, so ["0"] is the key 0.
-				steps = append(steps, stepOf(inside, strings.Trim(inside, `"'`)))
+				steps = append(steps, stepOf(inside, trimQuotes(inside)))
 			}
 		default:
 			key.WriteByte(character)
@@ -185,8 +185,27 @@ func appendPath(path []any, part any) []any {
 	return append(next, part)
 }
 
+// pushPath gives a path with one more part, written after the path where it has room, which the walk
+// that calls it relies on: what it passes down is read only while the call lasts, and a sibling writes
+// over it after. A path to keep is made with appendPath.
+func pushPath(path []any, part any) []any { return append(path, part) }
+
+// pushStrings is pushPath for a message path.
+func pushStrings(path []string, part string) []string { return append(path, part) }
+
 func appendStrings(path []string, part ...string) []string {
 	next := make([]string, len(path), len(path)+len(part))
 	copy(next, path)
 	return append(next, part...)
+}
+
+// trimQuotes takes one quote off each end, as a bracket's quotes are written.
+func trimQuotes(text string) string {
+	if text != "" && (text[0] == '"' || text[0] == '\'') {
+		text = text[1:]
+	}
+	if text != "" && (text[len(text)-1] == '"' || text[len(text)-1] == '\'') {
+		text = text[:len(text)-1]
+	}
+	return text
 }

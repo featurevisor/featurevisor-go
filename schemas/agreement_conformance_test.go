@@ -61,6 +61,7 @@ func TestSchemasAgreementConformance(t *testing.T) {
 				value, _ := json.Marshal(expected.Value)
 				t.Fatalf("case %d value %d: %s\nactual:   %v\nexpected: %v\nschemas: %s\nvalue: %s", index, position, what, canonical(actual), canonical(wanted), text, value)
 			}
+			given := canonical(expected.Value)
 			result := handle.Validate(expected.Value)
 			actual, wanted := []string{}, []string{}
 			for _, issue := range result.Issues {
@@ -75,6 +76,9 @@ func TestSchemasAgreementConformance(t *testing.T) {
 			}
 			if canonical(sortedTexts(actual)) != canonical(sortedTexts(wanted)) {
 				fail("issues", sortedTexts(actual), sortedTexts(wanted))
+			}
+			if canonical(expected.Value) != given {
+				fail("the value given changed", expected.Value, given)
 			}
 			if len(result.Issues) == 0 && canonical(result.Value) != canonical(expected.Validated) {
 				fail("validated", result.Value, expected.Validated)

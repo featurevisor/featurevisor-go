@@ -53,12 +53,9 @@ func validate(f *featurevisor.Featurevisor, schema string, value interface{}, co
 // lists them by key, so a row's field reads its row's, and the value itself has its own.
 func constraintsAt(view *schemas.Handle, path []interface{}) map[string]interface{} {
 	if len(path) == 0 {
+		// The value itself, which an object's constraints, listed by field, are not about.
 		if view.RenderAs() == schemas.RenderAsObject {
-			byField := map[string]interface{}{}
-			for name, constraints := range view.FieldConstraints() {
-				byField[name] = constraintsMap(constraints)
-			}
-			return byField
+			return map[string]interface{}{}
 		}
 		return constraintsMap(view.Constraints())
 	}

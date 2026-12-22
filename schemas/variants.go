@@ -21,6 +21,8 @@ type knownVariants struct {
 	object node
 	// nodes are what the branches led to, since a reference can lead to another schema in a later datafile.
 	nodes []node
+	// fixed is whether every branch is written in place, so the nodes it leads to never change.
+	fixed bool
 	found *variants
 
 	mu      sync.Mutex
@@ -112,18 +114,30 @@ func knownOf(object node, resolve resolver) *knownVariants {
 	if !isList {
 		return nil
 	}
-	nodes := make([]node, len(branches))
-	for index, branch := range branches {
-		nodes[index] = followNode(branch, resolve, nil)
-	}
-	// A branch that is the node itself would be a variant of itself without end, which lint refuses.
-	for _, each := range nodes {
-		if each != nil && identity(each) == identity(object) {
-			return nil
+	var nodes []node
+	followed := func() []node {
+		if nodes == nil {
+			nodes = make([]node, len(branches))
+			for index, branch := range branches {
+				nodes[index] = followNode(branch, resolve, nil)
+			}
 		}
+		return nodes
 	}
-	return resolve.variants(object, func(entry *knownVariants) bool { return sameNodes(entry.nodes, nodes) }, func() *knownVariants {
-		return &knownVariants{object: object, nodes: nodes, found: findVariants(nodes, resolve), settled: map[int]node{}}
+	// Asked on every validation of the node, so branches written in place, which lead nowhere else, are followed once.
+	return resolve.variants(object, func(entry *knownVariants) bool { return entry.fixed || sameNodes(entry.nodes, followed()) }, func() *knownVariants {
+		entry := &knownVariants{object: object, nodes: followed(), fixed: true, settled: map[int]node{}}
+		for _, branch := range branches {
+			entry.fixed = entry.fixed && asMap(branch)["schema"] == nil
+		}
+		// A branch that is the node itself would be a variant of itself without end, which lint refuses.
+		for _, each := range entry.nodes {
+			if each != nil && identity(each) == identity(object) {
+				return entry
+			}
+		}
+		entry.found = findVariants(entry.nodes, resolve)
+		return entry
 	})
 }
 

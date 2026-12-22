@@ -52,8 +52,9 @@ func number(value any) (float64, bool) {
 	case uint64:
 		return float64(v), true
 	case json.Number:
+		// One too large for a double is infinite, and so no number a rule takes.
 		parsed, err := v.Float64()
-		return parsed, err == nil
+		return parsed, err == nil || math.IsInf(parsed, 0)
 	}
 	return 0, false
 }
@@ -163,48 +164,126 @@ func typeName(value any) string {
 	return name
 }
 
+// maxPlainDepth is how deep a value can nest and still be validated. A value nested deeper fails
+// closed, since walking it, or encoding it as JSON, could run out of stack, which Go cannot recover.
+const maxPlainDepth = 100000
+
 // plain gives a value as JSON decodes it: maps, lists, strings, float64 numbers,
 // booleans and nil. Structs, typed maps and slices, integers and json.RawMessage
-// go through encoding/json, so json tags and omitempty apply.
+// go through encoding/json, so json tags and omitempty apply. A value nested deeper than
+// maxPlainDepth is nil.
 func plain(value any) any {
-	if isPlain(value, 0) {
-		return value
+	found, _ := plainValue(value)
+	return found
+}
+
+// plainValue is plain, and says false for a value nested deeper than maxPlainDepth.
+func plainValue(value any) (any, bool) {
+	pure, nested := scanQuick(value, 0)
+	deep := false
+	if nested {
+		pure, deep = scanPlain(value)
+	}
+	if deep {
+		return nil, false
+	}
+	if pure {
+		return value, true
 	}
 	data, err := json.Marshal(value)
 	if err != nil {
 		// Kept as it is, so an issue names its kind.
-		return value
+		return value, true
 	}
 	var decoded any
 	if err := json.Unmarshal(data, &decoded); err != nil {
-		return value
+		return value, true
 	}
-	return decoded
+	return decoded, true
 }
 
-func isPlain(value any, depth int) bool {
-	if depth > 256 {
-		return false
-	}
+// quickDepth is how deep scanQuick recurses before it hands a value to scanPlain, which does not.
+const quickDepth = 64
+
+// scanQuick says whether a value holds only what JSON decodes to, without allocating, and whether it
+// nests deeper than quickDepth, in which case scanPlain answers.
+func scanQuick(value any, depth int) (pure bool, nested bool) {
 	switch v := value.(type) {
 	case nil, string, bool, float64:
-		return true
+		return true, false
 	case []any:
-		for _, item := range v {
-			if !isPlain(item, depth+1) {
-				return false
-			}
+		if depth >= quickDepth {
+			return false, true
 		}
-		return true
+		pure = true
+		for _, item := range v {
+			itemPure, itemNested := scanQuick(item, depth+1)
+			if itemNested {
+				return false, true
+			}
+			pure = pure && itemPure
+		}
+		return pure, false
 	case map[string]any:
+		if depth >= quickDepth {
+			return false, true
+		}
+		pure = true
 		for _, item := range v {
-			if !isPlain(item, depth+1) {
-				return false
+			itemPure, itemNested := scanQuick(item, depth+1)
+			if itemNested {
+				return false, true
+			}
+			pure = pure && itemPure
+		}
+		return pure, false
+	}
+	return false, false
+}
+
+// scanPlain walks a value without recursion, and says whether it holds only what JSON decodes to,
+// and whether it nests deeper than maxPlainDepth. Anything else is a leaf it cannot look inside.
+func scanPlain(value any) (pure bool, deep bool) {
+	switch value.(type) {
+	case nil, string, bool, float64:
+		return true, false
+	case []any, map[string]any:
+	default:
+		return false, false
+	}
+	type level struct {
+		value any
+		depth int
+	}
+	pure = true
+	stack := []level{{value, 1}}
+	for len(stack) > 0 {
+		top := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if top.depth > maxPlainDepth {
+			return pure, true
+		}
+		push := func(item any) {
+			switch item.(type) {
+			case nil, string, bool, float64:
+			case []any, map[string]any:
+				stack = append(stack, level{item, top.depth + 1})
+			default:
+				pure = false
 			}
 		}
-		return true
+		switch v := top.value.(type) {
+		case []any:
+			for _, item := range v {
+				push(item)
+			}
+		case map[string]any:
+			for _, item := range v {
+				push(item)
+			}
+		}
 	}
-	return false
+	return pure, false
 }
 
 // numberText writes a number as JavaScript does: 2 for 2.0, 0.0001, 1e+21.

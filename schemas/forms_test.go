@@ -3,6 +3,7 @@ package schemas
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/url"
 	"reflect"
@@ -517,5 +518,107 @@ func TestSchemasThatReferenceThemselvesNeverRunOutOfStack(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestEveryMemberOfAHandleIsSafeBesideTheOthersWhileTheDatafileChanges(t *testing.T) {
+	f, s := readingInstance(t, formSchemas, nil)
+	view := s.Get("signup").WithInput(map[string]any{"kind": "business", "email": " a "})
+	var group sync.WaitGroup
+	stop := make(chan struct{})
+	group.Add(1)
+	go func() {
+		defer group.Done()
+		for round := 0; ; round++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			f.SetDatafile(testDatafile(fmt.Sprint(round+2), formSchemas))
+			f.SetContext(featurevisor.Context{"round": round})
+		}
+	}()
+	var workers sync.WaitGroup
+	for worker := 0; worker < 8; worker++ {
+		workers.Add(1)
+		go func(worker int) {
+			defer workers.Done()
+			for round := 0; round < 40; round++ {
+				switch (worker + round) % 8 {
+				case 0:
+					view.FromFormData(url.Values{"kind": {"business"}})
+				case 1:
+					view.Reads()
+				case 2:
+					view.Fields()
+				case 3:
+					view.Dependents("kind")
+				case 4:
+					view.Payload()
+					view.Progress()
+				case 5:
+					view.Field("email").Constraints()
+				case 6:
+					view.Field("email").Validate("x")
+				case 7:
+					view.Annotations()
+					view.Excluded()
+				}
+			}
+		}(worker)
+	}
+	workers.Wait()
+	close(stop)
+	group.Wait()
+}
+
+func TestAValueNestedBeyondWhatCanBeWalkedFailsClosed(t *testing.T) {
+	_, s := readingInstance(t, `{"any": {"hash": "a", "type": "object"}}`, nil)
+	var deep any = "x"
+	for index := 0; index < 1000000; index++ {
+		deep = []any{deep}
+	}
+	result := s.Validate("any", map[string]any{"a": deep})
+	if result.Valid() || result.Issues[0].Code != CodeRefineError {
+		t.Fatalf("a deep value %v", result.Issues)
+	}
+	// A value deeper than the quick walk goes, and no deeper than it allows, is still read.
+	var nested any = "x"
+	for index := 0; index < 5000; index++ {
+		nested = []any{nested}
+	}
+	if result := s.Validate("any", map[string]any{"a": nested}); len(result.Issues) != 1 || result.Issues[0].Code != CodeType {
+		t.Fatalf("a nested value %v", result.Issues)
+	}
+}
+
+func TestAHandleKeepsABoundedNumberOfFieldHandles(t *testing.T) {
+	_, s := readingInstance(t, `{"form": {"hash": "f", "type": "array", "items": {"type": "string"}}}`, nil)
+	handle := s.Get("form")
+	for index := 0; index < 5*maxFieldHandles; index++ {
+		handle.Field(fmt.Sprint(index))
+	}
+	handle.mu.Lock()
+	kept := len(handle.handles)
+	handle.mu.Unlock()
+	if kept > maxFieldHandles {
+		t.Fatalf("%d field handles kept", kept)
+	}
+}
+
+func TestTextThatIsNotUTF8MatchesNoPatternAndCountsEachByteOnce(t *testing.T) {
+	_, s := readingInstance(t, `{"text": {"hash": "t", "type": "string", "pattern": ".*", "maxLength": 3}}`, nil)
+	issues := s.Validate("text", "ab\xff\xfe").Issues
+	codes := []Code{}
+	for _, issue := range issues {
+		codes = append(codes, issue.Code)
+	}
+	sort.Slice(codes, func(i, j int) bool { return codes[i] < codes[j] })
+	if !reflect.DeepEqual(codes, []Code{CodeMaxLength, CodePattern}) {
+		t.Fatalf("issues %v", issues)
+	}
+	if !s.Validate("text", "ab\x00").Valid() {
+		t.Fatal("a NUL is a character")
 	}
 }

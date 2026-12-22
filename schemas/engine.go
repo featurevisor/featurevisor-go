@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
 )
@@ -25,6 +26,9 @@ type run struct {
 	shapes [][]any
 	// depth counts the references the walk follows at this point, which only a value nested as deep can need.
 	depth int
+	// following are the references being followed, each beside how deep in the value it was followed, so one
+	// that comes back to its schema at the same value fails at once, rather than after as many steps as its branches multiply to.
+	following []followed
 	// match answers conditions in the schema's package evaluation, with the context its modules leave.
 	match matcher
 	// facts are what the schema's rules say of it, worked out once per datafile.
@@ -39,11 +43,17 @@ type run struct {
 	scope featurevisor.PackageEvaluationScope
 }
 
+// followed is a reference being followed, and how deep in the value it was.
+type followed struct {
+	key   string
+	level int
+}
+
 // matcher answers a schema's conditions in its package evaluation, with input leaves reading the value at the node.
 type matcher func(conditions any, input featurevisor.ConditionReader) bool
 
 func (r *run) trialRun() *run {
-	return &run{schema: r.schema, sources: r.sources, translate: r.translate, trial: true, depth: r.depth, match: r.match, reading: r.reading, around: r.around, scope: r.scope, facts: r.facts}
+	return &run{schema: r.schema, sources: r.sources, translate: r.translate, trial: true, depth: r.depth, following: r.following, match: r.match, reading: r.reading, around: r.around, scope: r.scope, facts: r.facts}
 }
 
 // position is where validation is in a value: its path, its message path and the schema messages around it.
@@ -115,7 +125,8 @@ func report(r *run, at position, code Code, params map[string]any) {
 func reportOwn(r *run, at position, code Code, params map[string]any, ownMessage string) {
 	r.failed = true
 	if shapeCodes[code] {
-		r.shapes = append(r.shapes, at.path)
+		// A path can be shared with the walk that goes on, so what is kept is a copy.
+		r.shapes = append(r.shapes, append([]any{}, at.path...))
 	}
 	if r.trial || r.scope.Err() != nil {
 		return
@@ -456,7 +467,20 @@ func compileOneOf(object node, resolve resolver) validator {
 	// The kinds each branch takes are read when a branch's reference resolves to another schema, since it can after a datafile change.
 	var mu sync.Mutex
 	var cached *oneOfKinds
+	// Branches written in place lead nowhere else, so what they take is worked out once.
+	fixed := true
+	for _, branch := range branchNodes {
+		fixed = fixed && asMap(branch)["schema"] == nil
+	}
 	kindsNow := func() *oneOfKinds {
+		if fixed {
+			mu.Lock()
+			current := cached
+			mu.Unlock()
+			if current != nil {
+				return current
+			}
+		}
 		nodes := make([]node, len(branchNodes))
 		for index, branch := range branchNodes {
 			nodes[index] = resolveNode(branch, resolve)
@@ -598,7 +622,8 @@ func compileString(object node, resolve resolver) typedValidator {
 		if pattern == nil {
 			resolve.fail(failure{code: "schema_pattern_unsupported", pattern: source})
 		}
-		if pattern == nil || !pattern.MatchString(text) {
+		// Text that is not valid UTF-8 matches no pattern.
+		if pattern == nil || !utf8.ValidString(text) || !pattern.MatchString(text) {
 			report(r, at, CodePattern, map[string]any{"pattern": source})
 		}
 	}
@@ -677,9 +702,9 @@ func compileArray(object node, resolve resolver) typedValidator {
 				report(r, at, CodeUniqueItems, map[string]any{"index": repeated})
 			}
 		}
-		mpath := appendStrings(at.mpath, "[]")
+		mpath := pushStrings(at.mpath, "[]")
 		for index, item := range list {
-			itemAt := position{path: appendPath(at.path, index), lookup: lookup{mpath: mpath, scopes: at.scopes}}
+			itemAt := position{path: pushPath(at.path, index), lookup: lookup{mpath: mpath, scopes: at.scopes}}
 			if items != nil {
 				items(item, r, itemAt)
 			} else if _, isText := item.(string); !isText {
@@ -737,9 +762,14 @@ func missingParams(key string, dependentOn string, brought bool) map[string]any 
 
 func compileObject(object node, resolve resolver) validator {
 	properties := asMap(object["properties"])
-	compiled := make(map[string]validator, len(properties))
-	for key, property := range properties {
-		compiled[key] = compileNode(property, resolve)
+	// Each property's name is boxed once, since a path holds it as a value of any type.
+	type property struct {
+		validate validator
+		name     any
+	}
+	compiled := make(map[string]property, len(properties))
+	for key, node := range properties {
+		compiled[key] = property{compileNode(node, resolve), key}
 	}
 	// Without dependentRequired, what an object requires is the same for every value.
 	var required []requiredKey
@@ -778,11 +808,11 @@ func compileObject(object node, resolve resolver) validator {
 		for _, key := range sortedKeys(values) {
 			item := values[key]
 			if property, found := compiled[key]; found {
-				property(item, r, position{path: appendPath(at.path, key), lookup: lookup{mpath: appendStrings(at.mpath, key), scopes: at.scopes}})
+				property.validate(item, r, position{path: pushPath(at.path, property.name), lookup: lookup{mpath: pushStrings(at.mpath, key), scopes: at.scopes}})
 			} else if openKeys {
 				continue
 			} else if compiledAdditional != nil {
-				compiledAdditional(item, r, position{path: appendPath(at.path, key), lookup: lookup{mpath: appendStrings(at.mpath, "*"), scopes: at.scopes}})
+				compiledAdditional(item, r, position{path: pushPath(at.path, key), lookup: lookup{mpath: pushStrings(at.mpath, "*"), scopes: at.scopes}})
 			} else if properties != nil || hasAdditional {
 				// Anything but true or a schema, false included, takes no key beyond properties.
 				// An extra key has no field of its own, so the object that rejects it words its issue, without a title.
@@ -821,7 +851,13 @@ func typeMatches(kind string, value any) bool {
 func compileRules(object node, resolve resolver) validator {
 	if reference, ok := asString(object["schema"]); ok {
 		return func(value any, r *run, at position) {
-			if r.depth >= maxReferenceDepth {
+			// A walk only goes deeper into the value, so the same key at the same depth is the same value.
+			level := len(at.path)
+			loops := r.depth >= maxReferenceDepth
+			for index := len(r.following) - 1; !loops && index >= 0; index-- {
+				loops = r.following[index].key == reference && r.following[index].level == level
+			}
+			if loops {
 				resolve.fail(failure{code: "schema_reference_depth", schema: r.schema})
 				report(r, at, CodeRefineError, map[string]any{})
 				return
@@ -832,7 +868,11 @@ func compileRules(object node, resolve resolver) validator {
 				return
 			}
 			r.depth++
-			defer func() { r.depth-- }()
+			r.following = append(r.following, followed{reference, level})
+			defer func() {
+				r.depth--
+				r.following = r.following[:len(r.following)-1]
+			}()
 			resolve.compile(target)(value, r, at)
 		}
 	}
@@ -841,9 +881,9 @@ func compileRules(object node, resolve resolver) validator {
 	}
 	ofType := compileTyped(object, resolve)
 	own := func(value any, r *run, at position) { ofType(value, r, at, nil) }
-	// A listed timestamp must still be one, so its typed rules run after the value matches.
+	// A listed date, timestamp or version must still be one, so its typed rules run after the value matches.
 	var typed validator
-	if object["format"] == "date-time" {
+	if _, hasFormat := object["format"]; hasFormat {
 		typed = own
 	}
 	if constant, found := object["const"]; found {
@@ -1130,6 +1170,30 @@ func matchedOf(id string) []int {
 	return matched
 }
 
+// matchingMask gives which of a node's mutations, at most 64, match the value at it, one bit for each.
+func matchingMask(mutations []any, value any, match matcher) uint64 {
+	input := inputReader(value)
+	var mask uint64
+	for index, mutation := range mutations {
+		if match(asMap(mutation)["conditions"], input) {
+			mask |= 1 << uint(index)
+		}
+	}
+	return mask
+}
+
+// idOfMask writes the mutations a mask says match as an id such as "0,2,".
+func idOfMask(mask uint64) string {
+	var id strings.Builder
+	for index := 0; index < 64; index++ {
+		if mask&(1<<uint(index)) != 0 {
+			id.WriteString(strconv.Itoa(index))
+			id.WriteByte(',')
+		}
+	}
+	return id.String()
+}
+
 // matchingMutations gives which of a node's mutations match the value at it, as an id such as "0,2,".
 func matchingMutations(object node, value any, match matcher) string {
 	mutations, _ := asList(object["mutations"])
@@ -1257,11 +1321,27 @@ func compileMutations(object node, resolve resolver) validator {
 	mutations, _ := asList(object["mutations"])
 	var mu sync.Mutex
 	variants := map[string]*variant{}
+	// Up to 64 mutations, which match in a number a combination is found by, and its text is made only for one not seen.
+	byMask := map[uint64]*variant{}
+	small := len(mutations) <= 64
 	return func(value any, r *run, at position) {
-		id := matchingMutations(object, value, r.match)
-		mu.Lock()
-		current := variants[id]
-		mu.Unlock()
+		var current *variant
+		var mask uint64
+		var id string
+		if small {
+			mask = matchingMask(mutations, value, r.match)
+			mu.Lock()
+			current = byMask[mask]
+			mu.Unlock()
+			if current == nil {
+				id = idOfMask(mask)
+			}
+		} else {
+			id = matchingMutations(object, value, r.match)
+			mu.Lock()
+			current = variants[id]
+			mu.Unlock()
+		}
 		if current == nil {
 			current = &variant{matched: matchedOf(id)}
 			current.rules, current.err = resolve.rules(object, id)
@@ -1269,7 +1349,11 @@ func compileMutations(object node, resolve resolver) validator {
 				current.validate = compileNode(current.rules, resolve)
 			}
 			mu.Lock()
-			variants[id] = current
+			if small {
+				byMask[mask] = current
+			} else {
+				variants[id] = current
+			}
 			mu.Unlock()
 		}
 		if current.err != nil {

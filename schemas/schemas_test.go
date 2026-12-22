@@ -413,8 +413,9 @@ func TestASchemaThatReferencesItselfFollowsTheValueAndFailsALoopClosed(t *testin
 	if got := codes(s.Validate("list", []any{1})); !reflect.DeepEqual(got, []Code{CodeOneOf}) {
 		t.Fatalf("list codes %v", got)
 	}
-	if !s.IsValid("tree", "a") {
-		t.Fatal("a string is a tree")
+	// Lint refuses a branch that leads back to its own schema at the same value, and it fails closed at once.
+	if got := codes(s.Validate("tree", "a")); !reflect.DeepEqual(got, []Code{CodeOneOf}) {
+		t.Fatalf("tree codes %v", got)
 	}
 	if got := codes(s.Validate("tree", 1)); !reflect.DeepEqual(got, []Code{CodeOneOf}) {
 		t.Fatalf("tree codes %v", got)

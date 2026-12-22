@@ -220,7 +220,7 @@ func TestEveryDedupedDiagnosticIsToldAgainForANewDatafile(t *testing.T) {
 		}
 	}
 	depth := log.of("schema_reference_depth")[0]
-	if depth.Message != `Schema "loop" fails the value closed, since the value is nested more than 128 references deep.` {
+	if depth.Message != `Schema "loop" fails the value closed, since its references nest more than 128 deep in the value, or come back to it at the same value.` {
 		t.Fatalf("message %q", depth.Message)
 	}
 }

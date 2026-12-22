@@ -100,6 +100,9 @@ func readText(raw string, kind string) any {
 	return raw
 }
 
+// maxFormSteps is the most steps a form name can have.
+const maxFormSteps = 256
+
 // room is how many gaps the lists of a form may be left with, which no name can make more of.
 type room struct{ gaps int }
 
@@ -333,7 +336,7 @@ func readFormData(object any, data url.Values, resolve resolver) any {
 
 	for _, each := range entries {
 		steps := parsePath(each.name)
-		skip := len(steps) == 0 || len(steps) > maxValueDepth
+		skip := len(steps) == 0 || len(steps) > maxFormSteps
 		for _, s := range steps {
 			skip = skip || (s.kind == stepIndex && s.index >= len(entries))
 		}
