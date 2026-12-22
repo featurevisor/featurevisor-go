@@ -46,9 +46,9 @@ type view struct {
 type viewShared struct {
 	entry uintptr
 	// changes and revision are what the context and the datafile were when it was made.
-	changes  uint64
-	revision string
-	adjusted *adjusted
+	changes    uint64
+	generation uint64
+	adjusted   *adjusted
 	// read is the values as the rules read them, once a handle has asked.
 	read    any
 	hasRead bool
@@ -63,8 +63,8 @@ type compiledField struct {
 // derivedMembers are the members a handle derives from its node, kept until the datafile, or a
 // view's context, changes: the node, in a view resolved, and what was made from it.
 type derivedMembers struct {
-	version  any
-	revision string
+	version    any
+	generation uint64
 	// context is, in a view, the count of context and sticky changes the members were made at.
 	context uint64
 	// reads is whether the schema reads values, so what describes it follows the context.
@@ -390,13 +390,14 @@ func (h *Handle) locateField(value any, r *run, resolved compiledNode, found boo
 			dependentOn: field.dependentOn, around: field.around, excluded: field.excluded, value: read, input: read}, true
 	}
 	inside := h.steps[h.view.from:]
-	values := h.readView(h.view, root, place(h.view.values, inside, value), r.reading)
+	placedValues, placed := place(h.view.values, inside, value)
+	values := h.readView(h.view, root, placedValues, r.reading)
 	field, ok := locate(s, root, h.steps, lookup{}, &walk{value: values, from: h.view.from, adjust: adjusterIn(r, s)})
 	if !ok {
 		return located{}, false
 	}
 	// A path that names one place in a view has been read there. Any other is read alone.
-	placedAt := true
+	placedAt := placed
 	for _, each := range inside {
 		placedAt = placedAt && (each.kind == stepKey || each.kind == stepIndex)
 	}
@@ -514,11 +515,11 @@ func (h *Handle) valuesOf(v *view, root any, adjust adjustFunc) any {
 func (h *Handle) sharedOf(v *view) *viewShared {
 	s := h.store()
 	entry := identity(s.entry(h.key))
-	changes, revision := s.contextVersion(), s.api.GetRevision()
+	changes, generation := s.contextVersion(), s.datafiles.Load()
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.shared == nil || v.shared.entry != entry || v.shared.changes != changes || v.shared.revision != revision {
-		v.shared = &viewShared{entry: entry, changes: changes, revision: revision, adjusted: &adjusted{}}
+	if v.shared == nil || v.shared.entry != entry || v.shared.changes != changes || v.shared.generation != generation {
+		v.shared = &viewShared{entry: entry, changes: changes, generation: generation, adjusted: &adjusted{}}
 	}
 	return v.shared
 }
@@ -587,7 +588,7 @@ func (h *Handle) members() *derivedMembers {
 	if version == nil {
 		return nil
 	}
-	revision := s.api.GetRevision()
+	generation := s.datafiles.Load()
 	var changes uint64
 	reads := s.readsValues(h.key)
 	if h.view != nil || reads {
@@ -596,8 +597,8 @@ func (h *Handle) members() *derivedMembers {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	current := h.derived
-	if current == nil || current.version != version || current.revision != revision || current.context != changes {
-		current = &derivedMembers{version: version, revision: revision, context: changes, reads: reads}
+	if current == nil || current.version != version || current.generation != generation || current.context != changes {
+		current = &derivedMembers{version: version, generation: generation, context: changes, reads: reads}
 		h.derived = current
 	}
 	return current
@@ -966,6 +967,10 @@ func (h *Handle) handle(id string, more func() []step) *Handle {
 	steps := append(append([]step{}, h.steps...), more()...)
 	field := newHandle(h.schemas, h.key, h.options, steps, h.view)
 	field.formMessages = h.formMessages
+	// A path a request names can be any length, so one past the form name's bound is made and not kept.
+	if len(id) > maxFormName {
+		return field
+	}
 	// A long lived handle can be asked for any row a request names, so what it keeps is bounded.
 	if h.handles == nil || len(h.handles) >= maxFieldHandles {
 		h.handles = map[string]*Handle{}

@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 )
 
 var numberPattern = regexp.MustCompile(`^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$`)
@@ -105,6 +104,9 @@ func readText(raw string, kind string) any {
 
 // maxFormSteps is the most steps a form name can have.
 const maxFormSteps = 256
+
+// maxFormName is the longest form name, or field path, kept for the next request.
+const maxFormName = 256
 
 // room is how many gaps the lists of a form may be left with, which no name can make more of.
 type room struct{ gaps int }
@@ -316,23 +318,27 @@ func settle(object any, value any, resolve resolver, above []any, absentRow bool
 // stepsKept holds the parsed names a form posts, which are the same from one request to the next. It is
 // bounded, since a name is whatever a request says, and starts again past that. Steps are only read.
 var (
-	stepsKept  sync.Map
-	stepsCount atomic.Int64
+	stepsMu   sync.RWMutex
+	stepsKept = map[string][]step{}
 )
 
 const maxStepsKept = 1024
 
 func formSteps(name string) []step {
-	if kept, found := stepsKept.Load(name); found {
-		return kept.([]step)
+	stepsMu.RLock()
+	kept, found := stepsKept[name]
+	stepsMu.RUnlock()
+	if found {
+		return kept
 	}
 	steps := parsePath(name)
-	if len(name) <= 256 {
-		if stepsCount.Add(1) > maxStepsKept {
-			stepsKept.Range(func(key, _ any) bool { stepsKept.Delete(key); return true })
-			stepsCount.Store(1)
+	if len(name) <= maxFormName {
+		stepsMu.Lock()
+		if len(stepsKept) >= maxStepsKept {
+			stepsKept = map[string][]step{}
 		}
-		stepsKept.Store(name, steps)
+		stepsKept[name] = steps
+		stepsMu.Unlock()
 	}
 	return steps
 }

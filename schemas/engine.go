@@ -63,9 +63,13 @@ type run struct {
 // matchedRoom is how many nodes and values a run remembers the matching mutations of.
 const matchedRoom = 32
 
-// matchedMask is one remembered answer: the node, the value, and the mutations that matched it.
+// matchedMask is one remembered answer: the node, the value, and the mutations that matched it. The
+// addresses it is found by name memory only while it is alive, so the entry holds the node and the value
+// (primitive holds a map or a list as it holds a primitive), and neither can be freed and its address
+// given to another one while the entry is kept.
 type matchedMask struct {
 	node      uintptr
+	held      node
 	key       objectKey
 	isObject  bool
 	primitive any
@@ -97,7 +101,7 @@ func (r *run) maskFor(object node, mutations []any, value any) uint64 {
 	}
 	mask := matchingMask(mutations, value, r.matcherFunc())
 	if r.nMatched < matchedRoom {
-		r.matched[r.nMatched] = matchedMask{node: at, key: key, isObject: isObject, primitive: value, mask: mask}
+		r.matched[r.nMatched] = matchedMask{node: at, held: object, key: key, isObject: isObject, primitive: value, mask: mask}
 		r.nMatched++
 	}
 	return mask
@@ -541,9 +545,28 @@ type oneOfKinds struct {
 }
 
 func compileOneOf(object node, resolve resolver) validator {
+	branches, _ := asList(object["oneOf"])
+	for _, branch := range branches {
+		if _, leads := asMap(branch)["schema"]; leads {
+			// Whether every branch is a const depends on the schemas the branches reference, which a
+			// datafile can change without this node, so it is decided at each call.
+			list, general := compileConstList(object, resolve), compileOneOfBranches(object, resolve)
+			return func(value any, r *run, at position) {
+				if isConstList(object, resolve) {
+					list(value, r, at)
+				} else {
+					general(value, r, at)
+				}
+			}
+		}
+	}
 	if isConstList(object, resolve) {
 		return compileConstList(object, resolve)
 	}
+	return compileOneOfBranches(object, resolve)
+}
+
+func compileOneOfBranches(object node, resolve resolver) validator {
 	branchNodes, _ := asList(object["oneOf"])
 	branches := make([]validator, len(branchNodes))
 	for index, branch := range branchNodes {

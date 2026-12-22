@@ -457,24 +457,32 @@ func followsContext(object any, resolve resolver) bool {
 }
 
 // place copies values with a value at a path, so the fields around it read as they will. [] and *
-// name no one place. A value that is absent leaves its key out.
-func place(values any, steps []step, value any) any {
+// name no one place. A value that is absent leaves its key out. An index more than maxPlacedGap past the
+// end of its list is not placed, since a caller's number would otherwise make a list that long, and
+// false says so, for the value to be judged on its own.
+func place(values any, steps []step, value any) (any, bool) {
 	if len(steps) == 0 {
-		return value
+		return value, true
 	}
 	s := steps[0]
 	switch s.kind {
 	case stepKey:
 		copied := merged(values)
-		inside := place(fieldOf(values, s.key), steps[1:], value)
+		inside, placed := place(fieldOf(values, s.key), steps[1:], value)
+		if !placed {
+			return values, false
+		}
 		if inside == absent {
 			delete(copied, s.key)
 		} else {
 			copied[s.key] = inside
 		}
-		return copied
+		return copied, true
 	case stepIndex:
 		list, _ := asList(values)
+		if s.index > len(list)+maxPlacedGap {
+			return values, false
+		}
 		copied := append([]any{}, list...)
 		for len(copied) <= s.index {
 			copied = append(copied, nil)
@@ -483,15 +491,21 @@ func place(values any, steps []step, value any) any {
 		if s.index < len(list) {
 			at = list[s.index]
 		}
-		inside := place(at, steps[1:], value)
+		inside, placed := place(at, steps[1:], value)
+		if !placed {
+			return values, false
+		}
 		if inside == absent {
 			inside = nil
 		}
 		copied[s.index] = inside
-		return copied
+		return copied, true
 	}
-	return values
+	return values, true
 }
+
+// maxPlacedGap is how far past the end of a list a value is placed, as a form's new row would be.
+const maxPlacedGap = 1024
 
 // joinRead joins a field path as readsOf writes them: dots between keys, and [] after a list.
 func joinRead(at string, path string) string {

@@ -104,7 +104,9 @@ type store struct {
 	facts   map[string]*schemaFacts
 	// reported and revision hold what was said for the datafile of revision, dropped for a new one.
 	reported map[string]bool
-	revision string
+	// datafiles counts the datafiles set, which moves even when one keeps the revision of the last.
+	datafiles  atomic.Uint64
+	generation uint64
 	// contextChanges counts the instance's context and sticky changes, which a view's conditions read.
 	// It counts from the first view on, which is when the store starts listening.
 	contextChanges atomic.Uint64
@@ -165,6 +167,8 @@ func newStore(f *featurevisor.Featurevisor) *store {
 		s.factsMu.Lock()
 		s.facts = map[string]*schemaFacts{}
 		s.factsMu.Unlock()
+		// Last, so whoever sees the new count sees the caches already dropped.
+		s.datafiles.Add(1)
 	})
 	return s
 }
@@ -449,11 +453,11 @@ const maxReported = 1024
 
 // once reports whether an id is new for the datafile that is current, forgetting the ids of an earlier one.
 func (s *store) once(id string) bool {
-	revision := s.api.GetRevision()
+	generation := s.datafiles.Load()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.revision != revision {
-		s.revision = revision
+	if s.generation != generation {
+		s.generation = generation
 		s.reported = map[string]bool{}
 	}
 	if s.reported[id] {
