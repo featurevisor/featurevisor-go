@@ -1225,19 +1225,19 @@ body, _ := io.ReadAll(r.Body)
 form = signUp.FromFormData(string(body))
 ```
 
-| Form data                                      | Value                                          |
-| ---------------------------------------------- | ---------------------------------------------- |
-| Names such as `address.city` or `items.0.name` | Nested maps and slices                         |
-| A name given several times, or `tags[]`        | A slice, for a list field                      |
-| An empty string                                | Missing, or `nil` for a nullable field         |
-| An `integer` or `number` field                 | The number its text spells, or the text        |
-| A number too large to hold, such as an ID      | The text, which the field's type refuses       |
-| `on` or `true` in a `boolean` field            | `true`                                         |
-| `false`, or a box left unchecked               | `false`, as a checkbox sends nothing           |
-| A name the schema does not describe            | Left out, such as a submit button's            |
-| A required list with nothing chosen            | An empty slice                                 |
-| A row of objects with every input empty        | An empty map, so later rows keep their indices |
-| An index not below the number of entries       | Left out                                       |
+| Form data                                      | Value                                                  |
+| ---------------------------------------------- | ------------------------------------------------------ |
+| Names such as `address.city` or `items.0.name` | Nested maps and slices                                 |
+| A name given several times, or `tags[]`        | A slice, for a list field                              |
+| An empty string                                | Missing, or `nil` for a nullable field that is no list |
+| An `integer` or `number` field                 | The number its text spells, or the text                |
+| A number too large to hold, such as an ID      | The text, which the field's type refuses               |
+| `on` or `true` in a `boolean` field            | `true`                                                 |
+| `false`, or a box left unchecked               | `false`, as a checkbox sends nothing                   |
+| A name the schema does not describe            | Left out, such as a submit button's                    |
+| A required list with nothing chosen            | An empty slice                                         |
+| A row of objects with every input empty        | An empty map, so later rows keep their indices         |
+| An index not below the number of entries       | Left out                                               |
 
 ```go
 signUp.FromFormData(url.Values{
