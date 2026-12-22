@@ -474,7 +474,7 @@ func (h *Handle) locateField(value any, r *run, resolved compiledNode, found boo
 	}
 	// An optional object the input does not hold, or that holds no values once read, asks for none of
 	// its fields, as validating the whole input does not.
-	required := field.required && !(placedAt && len(inside) > 1 && field.around == nil)
+	required := field.required && !(placedAt && len(inside) > 1 && field.around == absent)
 	listTitle := h.itemListTitle(root, r, &walk{value: values, from: h.view.from, adjust: adjusterIn(r, s)})
 	return located{validate: s.compile(field.node), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes, listTitle: listTitle, valueKey: h.valueKey(field.mpath)}, required: required,
 		dependentOn: field.dependentOn, around: field.around, excluded: field.excluded, value: read, input: input, whole: around}, true
