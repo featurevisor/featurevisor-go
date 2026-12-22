@@ -104,7 +104,8 @@ func (issue Issue) String() string {
 
 // Result is what validating a value found.
 type Result struct {
-	// Value is the value as it was given, whether or not it passed.
+	// Value is the value as the rules read it when it passed: the value given where they read all of it
+	// as it is, and otherwise the maps and slices they work with. With issues, it is the value given.
 	Value any
 	// Issues are empty when the value passes.
 	Issues []Issue

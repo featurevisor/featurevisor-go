@@ -44,10 +44,15 @@ See the [Go example application](https://github.com/featurevisor/featurevisor-ex
   - [Get a handle](#get-a-handle)
   - [Read constraints and choices](#read-constraints-and-choices)
   - [Read annotations](#read-annotations)
+  - [Start a form](#start-a-form)
   - [Follow the values typed so far](#follow-the-values-typed-so-far)
+  - [Leave out what does not apply](#leave-out-what-does-not-apply)
+  - [Show what is left](#show-what-is-left)
+  - [Validate again at the right time](#validate-again-at-the-right-time)
   - [Choose the messages](#choose-the-messages)
   - [Check in code](#check-in-code)
   - [Options from your application](#options-from-your-application)
+  - [Read form data](#read-form-data)
   - [Validate on the server](#validate-on-the-server)
   - [Listen for changes](#listen-for-changes)
   - [Patterns](#patterns)
@@ -177,7 +182,7 @@ f.IsEnabled("checkout", context)
 
 `GetContext(nil)` returns the instance context, and `GetContext(featurevisor.Context{"country": "de"})` shows it merged with extra values without storing them.
 
-Dates compare as portable timestamp strings or `time.Time`. Offsets stay within 14 hours, years within 0001 and 9999, and fractions are truncated to milliseconds. The zero `time.Time{}` is a valid instant in the year 0001, not a missing date, so leave an unknown date out or use a nil pointer.
+Dates compare as portable timestamp strings or `time.Time`. Offsets stay within 14 hours, years within 0001 and 9999, and fractions are truncated to milliseconds. The zero `time.Time{}` is a valid instant in the year 0001, not a missing date, so leave an unknown date out or use a nil pointer. `before` and `after` also read a date alone, such as `2026-12-24`, on either side, as midnight UTC of that day. A day that does not exist, such as `2026-02-30`, never matches.
 
 ## Check a flag
 
@@ -714,6 +719,7 @@ A package, such as [schemas](#schemas), reads the datafile through the API `Setu
 - `MatchConditions(conditions, context, options)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `MatchConditionsOptions.Readers` answer leaves only the package knows, such as `input`. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `{"input": "email"}`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered does not match and reports `condition_match_error` or `evaluation_error`, and one the SDK does not know reports `condition_unsupported`.
 - `Evaluate(PackageEvaluationRequest{Type, Key, Context}, callback)` answers for the package's own entry as a getter answers for a flag, through every phase. Every module's `BeforeEvaluation` runs first, with `Type` and `Key` naming the entry, and the conditions the callback answers with `scope.MatchConditions(conditions, readers)` read the context the modules leave, in one dependency session. The callback returns a `PackageAnswer{Reason, Details}`, or an error to fail. The SDK builds an `Evaluation` named by the request's `Type` and `Key`, whatever a module's options say, runs `AfterEvaluation` on it, hands it to observers and returns it, so build the package's result from what comes back. `scope.Context` is shared with the evaluation, so never change it.
 - A panic in any phase, an error the callback returns, or a condition that cannot be answered, such as a dependency cycle, answers reason `error` with the `Error` and one `evaluation_error` [diagnostic](#diagnostics). Once a condition has failed, every later one does not match and `scope.Err()` returns the failure, so the callback can stop. The answer is `error` whatever it returns then, and so is one with no reason, or one answering `error` instead of returning the error.
+- `scope.Read(source)` gives what a condition's `valueFrom` reads, in the same session and with the entry as what asked for it: an attribute as `{"attribute": "country"}`, or a global variable, or a feature's variable with `feature`, with its `path`. It says `false` for a source with no value, which differs from a null one. A read that fails, such as a variable that reads itself, fails the whole of `Evaluate`, and only itself in `Read`, as a condition does.
 - `Read(PackageEvaluationRequest{Type, Key, Context}, body)` reads the entry without answering for it, such as describing a form field: `BeforeEvaluation` and the scope as `Evaluate` has them, but no `AfterEvaluation` and nothing observed. A condition that fails there fails only itself. `Read` is what `Evaluate` was before 4.3.0.
 
 Feature and variable leaves reach modules as dependencies, with `DependencyOf` naming the package's entry. A module with no evaluation callbacks, such as a package's, costs evaluations nothing.
@@ -752,8 +758,9 @@ It holds no copy of the schemas. Every call reads the datafile `f` has now, so a
 ```go
 value := map[string]any{
     "email":       "user-1@example.com",
-    "displayName": "A",
+    "displayName": " A ",
     "country":     "nl",
+    "accountType": "personal",
 }
 
 result := s.Validate("signUp", value)
@@ -763,14 +770,15 @@ if !result.Valid() {
 }
 ```
 
-- `s.Validate(key, value)` returns a `schemas.Result` with the value itself and its `Issues`. It never coerces, fills defaults or strips keys.
+- `s.Validate(key, value)` returns a `schemas.Result` with its `Issues` and its `Value`. It never coerces, fills defaults or strips keys the schema allows.
+- The rules [read what people enter](https://featurevisor.com/docs/schemas/#read-what-people-enter) first, so an empty field counts as missing. `Value` is the value as they read it, without what the schema [leaves out](https://featurevisor.com/docs/schemas/#send-what-was-checked) and with text trimmed. A value they read as it is comes back as it was given, a request struct included. One they change comes back as the maps and slices the package works with, and the value you gave never changes. A result with issues holds the value you gave.
 - `s.IsValid(key, value)` returns a boolean.
-- `s.Parse(key, value)` returns the value, or a `*schemas.ValidationError`, for a handler that wants a value or a stop.
+- `s.Parse(key, value)` returns that same `Value`, or a `*schemas.ValidationError`, for a handler that wants a value or a stop.
 - All three take `schemas.ValidateOptions{Context: ...}`, merged over the instance's context, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
 - A validation runs as the schema's own evaluation, through every [module](#modules) phase, with `Type` `schema` and the schema's `Key`, so context a module adds reaches every condition, as it does for flags. Its `Reason` is `valid`, `invalid` or `schema_not_found`, and its `Details` a `schemas.EvaluationDetails`: `Valid`, the schema's `Hash` and each issue by `Path`, `Code` and `Mutation`, never a value or a message. The result follows what `AfterEvaluation` returns: `valid` passes the value, and `error`, or `invalid` with no issues, fails it closed with one `refineError`, worded like any other issue. A condition that fails, such as one reading a dependency cycle, fails the value closed too.
 - `s.Keys()` lists the schemas the datafile has, and `s.Has(key)` says whether it has one.
 
-A value can be maps, slices and primitives as `encoding/json` decodes them, `json.RawMessage`, or anything `encoding/json` encodes, such as a request struct, whose `json` tags and `omitempty` apply.
+A value can be maps, slices and primitives as `encoding/json` decodes them, `json.RawMessage`, or anything `encoding/json` encodes, such as a request struct, whose `json` tags and `omitempty` apply. A number that is `NaN` reads as an empty one.
 
 A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `warn`, once per key and datafile revision. A field the schema lacks gives the same issue, with its `field`, but no diagnostic, since the schema is there. `Get` keeps no handle for a key the datafile lacks.
 
@@ -782,22 +790,36 @@ Every issue has a `Message`, a `Path` of object keys and slice indices, the `Cod
 
 Validation reports every issue it finds, so a form can mark every field at once. An issue about a field with a [title](https://featurevisor.com/docs/schemas/#title-the-fields) carries it in `Params["title"]`, and one whose rule a [mutation](https://featurevisor.com/docs/schemas/#mutations) set names it in `Mutation`.
 
-| Code                               | Raised when                                                           |
-| ---------------------------------- | --------------------------------------------------------------------- |
-| `type`                             | The value has another type                                            |
-| `const`, `enum`                    | The value is not one allowed                                          |
-| `minimum`, `maximum`               | A number is out of range                                              |
-| `minLength`, `maxLength`           | A string is too short or too long                                     |
-| `pattern`, `format`                | A string has the wrong shape                                          |
-| `minItems`, `maxItems`             | A slice has too few or too many items                                 |
-| `uniqueItems`                      | A slice repeats an item                                               |
-| `required`, `additionalProperties` | A key is missing, or there is one it does not allow                   |
-| `oneOf`                            | No branch matches, or more than one does                              |
-| `refine`                           | An `issues` entry matches, or a [check in code](#check-in-code) fails |
-| `refineError`                      | A check in code fails with an error, or the schema cannot be applied  |
-| `schemaNotFound`                   | The datafile has no such schema or field                              |
+| Code                                   | Raised when                                                               |
+| -------------------------------------- | ------------------------------------------------------------------------- |
+| `type`                                 | The value has another type                                                |
+| `const`, `enum`                        | The value is not one allowed                                              |
+| `minimum`, `maximum`                   | A number is out of range                                                  |
+| `exclusiveMinimum`, `exclusiveMaximum` | A number is at or past a limit it must stay within                        |
+| `multipleOf`                           | A number is not a whole multiple                                          |
+| `minLength`, `maxLength`               | A string is too short or too long                                         |
+| `pattern`, `format`                    | A string has the wrong shape, or is not a `date`, `date-time` or `semver` |
+| `minItems`, `maxItems`                 | A slice has too few or too many items                                     |
+| `uniqueItems`                          | A slice repeats an item                                                   |
+| `required`, `additionalProperties`     | A key is missing, or there is one it does not allow                       |
+| `oneOf`                                | No branch matches, or more than one does                                  |
+| `refine`                               | An `issues` entry matches, or a [check in code](#check-in-code) fails     |
+| `refineError`                          | A check in code fails with an error, or the schema cannot be applied      |
+| `schemaNotFound`                       | The datafile has no such schema or field                                  |
+
+A `required` issue's `Params` hold `key`, and `dependentOn` when the key is [brought by another](https://featurevisor.com/docs/schemas/#require-keys-together). Where several keys bring it, the first in name order is named, since Go does not keep the order a datafile wrote them in.
 
 Each code is a constant too, such as `schemas.CodeRequired`. `result.Flatten()` groups the messages by field, in the shape of Zod's `flattenError`, for an error response.
+
+Validation promises no order. `schemas.OrderIssues` puts issues in the order of the form, by a handle's fields in their [order](#read-annotations), for a summary at the top or for focusing the first field with one:
+
+```go
+ordered := schemas.OrderIssues(result.Issues, s.Get("signUp"))
+
+first := ordered[0].Field()
+```
+
+It returns a new list, and issues at one place keep the order they came in.
 
 ### Get a handle
 
@@ -809,22 +831,29 @@ signUp := s.Get("signUp")
 
 A handle is stable, and reads the current datafile whenever it is used, so keep one for the life of the application.
 
-| Member                                         | What it is                                                                                             |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `Validate`, `IsValid`, `Parse`                 | As on `s`, without the key                                                                             |
-| `ValidateContext`                              | Validation with your [checks in code](#check-in-code), under a `context.Context`                       |
-| `Field(path)`                                  | The handle of one field, such as `Field("displayName")`                                                |
-| `Fields()`                                     | An object's fields' handles, in [order](#read-annotations), each with its `Name()`                     |
-| `Constraints()`, `FieldConstraints()`          | HTML validation attributes, `FieldConstraints()` by field path, [below](#read-constraints-and-choices) |
-| `Options()`, `FieldOptions()`, `Option(value)` | Its choices, `FieldOptions()` by field path, and one choice by value                                   |
-| `RenderAs()`                                   | What its rules say the field renders as, such as `schemas.RenderAsSelect`                              |
-| `Annotations()`                                | Its [annotations](#read-annotations)                                                                   |
-| `WithInput(input)`                             | The same handle with an [input](#follow-the-values-typed-so-far)                                       |
-| `Reads()`                                      | The fields its rules' conditions read                                                                  |
-| `Subscribe(listener)`                          | A call when a [new datafile](#listen-for-changes) changes the schema                                   |
-| `Key()`, `Path()`, `Name()`                    | The schema's key, and the field's path and own name                                                    |
+| Member                                         | What it is                                                                                                                 |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `Validate`, `IsValid`, `Parse`                 | As on `s`, without the key                                                                                                 |
+| `ValidateContext`                              | Validation with your [checks in code](#check-in-code), under a `context.Context`                                           |
+| `Field(path)`                                  | The handle of one field, such as `Field("displayName")`                                                                    |
+| `Fields()`                                     | An object's fields' handles, in [order](#read-annotations), each with its `Name()`                                         |
+| `Constraints()`, `FieldConstraints()`          | HTML validation attributes, `FieldConstraints()` by field path, [below](#read-constraints-and-choices)                     |
+| `Options()`, `FieldOptions()`, `Option(value)` | Its choices, `FieldOptions()` by field path, and one choice by value                                                       |
+| `RenderAs()`                                   | What its rules say the field renders as, such as `schemas.RenderAsSelect`                                                  |
+| `Annotations()`                                | Its [annotations](#read-annotations)                                                                                       |
+| `StartingValues(saved)`                        | The values [a form starts with](#start-a-form)                                                                             |
+| `FromFormData(values)`                         | A value read from [form data](#read-form-data)                                                                             |
+| `WithInput(input)`                             | The same handle with an [input](#follow-the-values-typed-so-far)                                                           |
+| `Excluded()`                                   | Whether the field [does not apply](#leave-out-what-does-not-apply) now                                                     |
+| `Payload()`                                    | With an input, that input [as the rules read it](#leave-out-what-does-not-apply)                                           |
+| `Progress()`                                   | The fields required now, and those [without a value](#show-what-is-left)                                                   |
+| `Reads()`                                      | The fields its rules' conditions read                                                                                      |
+| `Dependents(path)`                             | The fields to [validate again](#validate-again-at-the-right-time) when one changes                                         |
+| `Version()`, `Hash()`                          | Text that changes when the same value could [validate otherwise](#validate-again-at-the-right-time), and the schema's hash |
+| `Subscribe(listener)`                          | A call when a [new datafile](#listen-for-changes) changes the schema                                                       |
+| `Key()`, `Path()`, `Name()`                    | The schema's key, and the field's path and own name                                                                        |
 
-`Field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
+`Field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references, and goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart). It stops at any other `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
 
 ### Read constraints and choices
 
@@ -840,8 +869,8 @@ signUp.Field("displayName").Constraints().Attributes()
 
 - `Required`, when the key is required, so an input left empty fails
 - `MinLength` and `MaxLength`, from the same rules on a string
-- `Min` and `Max`, from `minimum` and `maximum` on a number
-- `Step` of 1, for an `integer`
+- `Min` and `Max`, from a number's limits, so an `integer` with `exclusiveMinimum: 0` has `Min` of 1
+- `Step`, for an `integer`: its `multipleOf`, or 1. A `number` has none, and a number input without one takes whole steps, so write `step="any"` before the attributes
 - `Multiple`, for a slice, such as a multiple select
 
 `Options()` lists a field's choices in the order of its rules, each with what its [annotations](https://featurevisor.com/docs/schemas/#label-the-choices) say, and `Option(value)` finds one, for showing a value saved earlier:
@@ -855,7 +884,7 @@ option.Title()              // "Netherlands"
 _, found := country.Option("fr") // false
 ```
 
-A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `RenderAs()` answers the switch every generic form writes, from the field's rules alone: `RenderAsText`, `RenderAsDateTime`, `RenderAsVersion`, `RenderAsNumber`, `RenderAsBoolean`, `RenderAsSelect`, `RenderAsMultiselect`, `RenderAsObject` or `RenderAsList`. Your own annotation, such as `input: select`, still wins over it.
+A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `RenderAs()` answers the switch every generic form writes, from the field's rules alone: `RenderAsText`, `RenderAsDate`, `RenderAsDateTime`, `RenderAsVersion`, `RenderAsNumber`, `RenderAsBoolean`, `RenderAsSelect`, `RenderAsMultiselect`, `RenderAsObject` or `RenderAsList`. Your own annotation, such as `input: select`, still wins over it.
 
 ### Read annotations
 
@@ -871,6 +900,29 @@ for _, field := range signUp.Fields() {
 
 `default` is the value a form starts a field with, and a handle from `WithInput` has the one a [mutation sets](https://featurevisor.com/docs/schemas/#start-a-field-with-a-value). Fields an `order` annotation leaves out come after it, in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations. [Annotations](https://featurevisor.com/docs/schemas/#annotations) on Schemas writes them.
 
+### Start a form
+
+`StartingValues` gives the values a form starts with, each field's [`default`](https://featurevisor.com/docs/schemas/#start-a-field-with-a-value), and `StartingValues(saved)` puts a saved record's own values over them:
+
+```go
+signUp.StartingValues(nil)
+// map[country:nl]
+
+signUp.StartingValues(map[string]any{
+    "id":          7,
+    "displayName": "Ada",
+    "accountType": nil,
+})
+// map[country:nl displayName:Ada]
+```
+
+- A key the schema does not have is left out, such as the record's `id`, since it would fail the whole form.
+- A field saved as `nil` starts empty, never from its default, so nobody's cleared answer comes back.
+- A default follows the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match, in the context and for the values the form starts with. Pass `schemas.ValidateOptions{Context: ...}` second for another context.
+- `signUp.Field("invites[]").StartingValues(nil)` is what a new row of a list starts with.
+
+It checks nothing and changes nothing you give it. Before the datafile has arrived it gives an empty map.
+
 ### Follow the values typed so far
 
 A handle's constraints and choices describe the schema's own rules, which no condition changes. `WithInput(input)` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
@@ -885,7 +937,68 @@ signUp.Field("taxId").Constraints().Required                 // false
 signUp.WithInput(values).Field("taxId").Constraints().Required // true
 ```
 
-Every member follows the input, at every depth. `Reads()` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
+Every member follows the input, at every depth. Make one where you render rather than keeping one, since it answers for the input as it is now. `Reads()` lists the fields the conditions of a handle's mutations and issues read, so a form can validate again only when one of them changes.
+
+### Leave out what does not apply
+
+A field the schema [excludes](https://featurevisor.com/docs/schemas/#leave-out-what-does-not-apply) stays in `Fields()`, so your form chooses whether to hide it or keep its place. `Excluded()` says which, and `Payload()` is the input as the rules read it. Once `signUp` leaves the tax ID out of a personal account:
+
+```go
+view := signUp.WithInput(map[string]any{
+    "email":       "user-1@example.com",
+    "displayName": " Ada ",
+    "accountType": "personal",
+    "taxId":       "NL123456789",
+})
+
+for _, field := range view.Fields() {
+    if !field.Excluded() {
+        fmt.Println(field.Path()) // everything but taxId
+    }
+}
+
+view.Payload()
+// map[accountType:personal displayName:Ada email:user-1@example.com]
+```
+
+`Payload()` also leaves out what is empty and trims what the schema trims, and the fields of a variant the input has not chosen. It validates nothing, so it suits a draft. It is `nil` outside a view.
+
+To send or store a value, use what `Validate` or `Parse` returns, which leaves out the same and passed every rule. Nothing checks an excluded field, and a request can hold anything in one, so never store the body itself.
+
+### Show what is left
+
+`Progress()` lists every field required now, and those of them without a value, for "2 of 6 filled" or a list of what is missing. It follows the values, inside the objects and rows they hold, and validates nothing:
+
+```go
+progress := signUp.WithInput(map[string]any{
+    "accountType": "business",
+    "displayName": "Ada",
+}).Progress()
+
+progress.Required // [displayName email country accountType taxId]
+progress.Missing  // [email country taxId]
+```
+
+Go does not keep the order a datafile wrote an object's fields in, so within an object the fields a `required` list names come in its order, and the others in name order.
+
+### Validate again at the right time
+
+One field's change can make another wrong. `Dependents` gives the fields whose rules read a field, whether or not they match now, so a form validates those again and no others:
+
+```go
+signUp.Dependents("accountType") // [taxId]
+```
+
+The rules can change while a form is open too. `Version()` changes when the same value could validate otherwise: with a datafile that changes the schema, and with the context or the sticky values its rules read, such as a limit your application fetched late. `Hash()` is the hash the build wrote for the schema, or an empty string for one the datafile lacks. Validate again when the version changes:
+
+```go
+order := s.Get("order")
+before := order.Version()
+
+f.SetContext(featurevisor.Context{"depositLimit": 500})
+
+order.Version() == before // false
+```
 
 ### Choose the messages
 
@@ -964,9 +1077,47 @@ suggestions, err := city.Search(ctx, "am")
 - `Lookup` returns the choice for a value, as a map or a `schemas.Option` for what it says about it, `true` when it carries nothing more, or `nil` when there is none. A handle's `Lookup` returns the schema's own choice first, then the source's.
 - Validation runs `Lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `Reads` names has an issue. A value it cannot find has code `enum`, worded by `Message`.
 
+### Read form data
+
+A form posted to a server arrives as `url.Values`, all text. Validation never coerces, so read them by the schema's types first:
+
+```go
+form := signUp.FromFormData(r.PostForm)
+result := signUp.Validate(form)
+```
+
+| Form data                                      | Value                                          |
+| ---------------------------------------------- | ---------------------------------------------- |
+| Names such as `address.city` or `items.0.name` | Nested maps and slices                         |
+| A name given several times, or `tags[]`        | A slice, for a list field                      |
+| An empty string                                | Missing, or `nil` for a nullable field         |
+| An `integer` or `number` field                 | The number its text spells, or the text        |
+| A number too large to hold, such as an ID      | The text, which the field's type refuses       |
+| `on` or `true` in a `boolean` field            | `true`                                         |
+| `false`, or a box left unchecked               | `false`, as a checkbox sends nothing           |
+| A name the schema does not describe            | Left out, such as a submit button's            |
+| A required list with nothing chosen            | An empty slice                                 |
+| A row of objects with every input empty        | An empty map, so later rows keep their indices |
+| An index not below the number of entries       | Left out                                       |
+
+```go
+signUp.FromFormData(url.Values{
+    "email":          {"user-1@example.com"},
+    "accountType":    {"business"},
+    "seats":          {"10"},
+    "newsletter":     {"on"},
+    "invites.0.name": {"Grace"},
+    "invites.1.name": {""},
+    "submit":         {"Sign up"},
+})
+// map[accountType:business email:user-1@example.com invites:[map[name:Grace] map[]] newsletter:true seats:10]
+```
+
+Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. An optional object no input names is filled in only when that is all it requires, so an optional address that needs a city stays absent rather than failing. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. An index must be below the number of entries the form data holds, so one field cannot build a list of thousands. `url.Values` keeps no order across names, so they are read in name order, and the values of one name in the order they were posted.
+
 ### Validate on the server
 
-`Parse` answers a request with a value or a `*schemas.ValidationError`, whose `Flatten()` gives the issues by field:
+`Parse` answers a request with the value as the rules read it, or a `*schemas.ValidationError`, whose `Flatten()` gives the issues by field:
 
 ```go
 func signUpHandler(w http.ResponseWriter, r *http.Request) {
@@ -1004,7 +1155,7 @@ A datafile whose schema is unchanged calls nothing. `s.Close()` stops every list
 
 ### Patterns
 
-Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a value nested more than 128 references deep, with `schema_reference_depth`. A tree whose nodes each reference the tree's schema can be 128 levels deep, and the node at the 129th fails closed. A loop of references at one value, which lint rejects, reaches the limit too. These diagnostics are told once per datafile revision, and a new datafile tells them again.
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `$` is the end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. Trimming and blank text use the same white space `\s` matches, which `unicode.IsSpace` does not: it leaves out U+FEFF and takes U+0085. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a value nested more than 128 references deep, with `schema_reference_depth`. A tree whose nodes each reference the tree's schema can be 128 levels deep, and the node at the 129th fails closed. A loop of references at one value, which lint rejects, reaches the limit too. These diagnostics are told once per datafile revision, and a new datafile tells them again.
 
 ## Close
 
