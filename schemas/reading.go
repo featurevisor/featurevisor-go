@@ -1,0 +1,349 @@
+package schemas
+
+import (
+	"math"
+	"strings"
+)
+
+// isSpace reports whether a character is white space as JavaScript reads it, the set \s matches,
+// which Go's own unicode.IsSpace differs from: it takes U+0085 and leaves out U+FEFF.
+func isSpace(character rune) bool {
+	switch {
+	case character >= 0x09 && character <= 0x0D, character == 0x20, character == 0xA0, character == 0x1680,
+		character >= 0x2000 && character <= 0x200A, character == 0x2028, character == 0x2029,
+		character == 0x202F, character == 0x205F, character == 0x3000, character == 0xFEFF:
+		return true
+	}
+	return false
+}
+
+// trimmed gives text without the white space around it.
+func trimmed(text string) string { return strings.TrimFunc(text, isSpace) }
+
+// isBlank reports whether a value says nothing was entered: null, NaN, or text that is empty or all white space.
+func isBlank(value any) bool {
+	switch v := value.(type) {
+	case nil:
+		return true
+	case string:
+		return trimmed(v) == ""
+	}
+	n, isNumber := number(value)
+	return isNumber && math.IsNaN(n)
+}
+
+// isExcluded reports whether a node is left out of its object, whatever its value is.
+func isExcluded(object any) bool { return child(object, "excluded") == true }
+
+// readsDifferently reports whether a node's own keywords change how a value is read.
+func readsDifferently(object node) bool {
+	return has(object, "excluded") || object["blank"] == "absent" || object["trim"] == true
+}
+
+// readsInput reports whether a value is read otherwise than as given anywhere under a node, or can
+// be once a mutation matches, so a schema that never does costs nothing more.
+func readsInput(object any, resolve resolver) bool {
+	var holds func(value any) bool
+	holds = func(value any) bool {
+		if list, isList := asList(value); isList {
+			for _, item := range list {
+				if holds(item) {
+					return true
+				}
+			}
+			return false
+		}
+		fields := asMap(value)
+		if fields == nil {
+			return false
+		}
+		if readsDifferently(fields) {
+			return true
+		}
+		for _, field := range fields {
+			if holds(field) {
+				return true
+			}
+		}
+		return false
+	}
+	return someNode(object, resolve, func(each node) bool {
+		if readsDifferently(each) || variantsOf(each, resolve) != nil {
+			return true
+		}
+		for _, write := range writesOf(each, resolve) {
+			if holds(write.written.part) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// maxValueDepth is how deep a value is followed where the schema does not say how far it goes.
+const maxValueDepth = 1024
+
+// readKey names a value read for a schema node, so a value that nests through references is read once for each schema it meets.
+type readKey struct {
+	value  objectKey
+	target uintptr
+}
+
+type readEntry struct {
+	// value and target are kept so the addresses they are found by stay their own.
+	value  any
+	target node
+	read   any
+}
+
+// takenKey names the oneOf a branch took a value under, by the oneOf and by the value: an object by
+// identity, and any other value by what it is.
+type takenKey struct {
+	oneOf uintptr
+	value any
+}
+
+type taken struct {
+	oneOf  node
+	value  any
+	branch any
+	read   any
+}
+
+// takenKeyOf names a value: a map or a list by where it lives, anything else by itself.
+func takenKeyOf(value any) any {
+	if key, isObject := objectKeyOf(value); isObject {
+		return key
+	}
+	return value
+}
+
+// reading is how a schema whose fields can be excluded, blank or trimmed reads a value, before its
+// rules see it. One belongs to one validation or one view.
+type reading struct {
+	adjust  adjustFunc
+	resolve resolver
+	known   map[readKey]readEntry
+	taken   map[takenKey]taken
+	// differs is whether any oneOf took a value as a branch read it otherwise than as given.
+	differs  bool
+	settling bool
+}
+
+// newReading gives the reading of a validation or a view, with what applies a node's matching mutations.
+func newReading(adjust adjustFunc, resolve resolver) *reading {
+	return &reading{adjust: adjust, resolve: resolve, known: map[readKey]readEntry{}, taken: map[takenKey]taken{}}
+}
+
+// read gives a value as a node's rules see it, which reads a value as a schema's rules see it, and
+// is also what a form sends:
+//
+//   - a field that is excluded is not there,
+//   - a field whose node says blank: absent is not there when it holds null, NaN, or text that is
+//     empty or all white space,
+//   - text whose node says trim: true has no white space around it,
+//   - a field of a variant that the value does not say it is is not there.
+//
+// Only a field can be absent, so the value itself and a list's items never are. What nothing
+// changes is shared with the value given, which is never changed. Under a oneOf, a value is read as
+// the one branch that takes its kind says, and is left as given where several take it, until judging
+// it says which one did, for settled.
+//
+// A node's mutations match the value as it is read, and can change how it is read, so the two are
+// settled together: each round reads the value given under the mutations that matched the round
+// before, until the same ones match. Lint refuses a field whose exclusion depends on itself, which
+// is all that could keep them from settling, and one round per mutation is then enough.
+func (g *reading) read(object any, value any) any { return g.readAt(object, value, 0) }
+
+func (g *reading) readAt(object any, value any, depth int) any {
+	if value == nil {
+		return value
+	}
+	// It was read before it was judged, so the mutations that match it now are those that did.
+	if g.settling {
+		return g.under(g.adjust(object, value), value, depth)
+	}
+	rounds := 0
+	if list, isList := asList(child(object, "mutations")); isList {
+		rounds = len(list)
+	}
+	rules := g.adjust(object, value)
+	for round := 0; round < rounds; round++ {
+		found := g.under(rules, value, depth)
+		if identical(found, value) {
+			return found
+		}
+		next := g.adjust(object, found)
+		if identical(next, rules) {
+			return found
+		}
+		rules = next
+	}
+	return g.under(rules, value, depth)
+}
+
+func (g *reading) follow(reference node, value any, depth int) any {
+	target := referenceOf(reference, g.resolve)
+	// Validating fails closed at the same depth, so nothing past it needs reading.
+	if target == nil || depth >= maxReferenceDepth {
+		return value
+	}
+	key, isObject := objectKeyOf(value)
+	if !isObject {
+		return g.readAt(target, value, depth+1)
+	}
+	entryKey := readKey{value: key, target: identity(target)}
+	if entry, found := g.known[entryKey]; found {
+		return entry.read
+	}
+	found := g.readAt(target, value, depth+1)
+	g.known[entryKey] = readEntry{value: value, target: target, read: found}
+	return found
+}
+
+func (g *reading) fieldsOf(object node, value map[string]any, depth int) any {
+	properties := asMap(object["properties"])
+	additional := object["additionalProperties"]
+	var copied map[string]any
+	for _, key := range sortedKeys(value) {
+		given := value[key]
+		field, listed := properties[key]
+		if !listed {
+			field = additional
+		}
+		if asMap(field) == nil {
+			continue
+		}
+		absent := isExcluded(field) || (isBlank(given) && child(resolveNode(field, g.resolve), "blank") == "absent")
+		var found any
+		if !absent {
+			found = g.readAt(field, given, depth)
+			if identical(found, given) {
+				continue
+			}
+		}
+		if copied == nil {
+			copied = merged(value)
+		}
+		if absent {
+			delete(copied, key)
+		} else {
+			copied[key] = found
+		}
+	}
+	if copied != nil {
+		return copied
+	}
+	return value
+}
+
+func (g *reading) under(rules any, value any, depth int) any {
+	object := asMap(rules)
+	if object == nil {
+		return value
+	}
+	if _, isReference := object["schema"].(string); isReference {
+		return g.follow(object, value, depth)
+	}
+	if variant := variantFor(object, value, g.resolve); variant != nil {
+		// Fields of a variant the value is not are left over from another choice, as an excluded one is.
+		own := value
+		if stray := strayFields(object, value, g.resolve); len(stray) > 0 {
+			copied := merged(value)
+			for _, key := range stray {
+				delete(copied, key)
+			}
+			own = copied
+		}
+		return g.readAt(variant, own, depth)
+	}
+	if _, isOneOf := asList(object["oneOf"]); isOneOf {
+		if branch := soleBranch(object, value, g.resolve); branch != nil {
+			return g.readAt(branch, value, depth)
+		}
+		if g.settling {
+			if entry, found := g.taken[takenKey{oneOf: identity(object), value: takenKeyOf(value)}]; found {
+				return g.readAt(entry.branch, entry.read, depth)
+			}
+		}
+		return value
+	}
+	switch v := value.(type) {
+	case string:
+		if object["trim"] == true {
+			return trimmed(v)
+		}
+		return v
+	case []any:
+		items := asMap(object["items"])
+		if items == nil {
+			return value
+		}
+		var read []any
+		for index, item := range v {
+			found := g.readAt(items, item, depth)
+			if read == nil && !identical(found, item) {
+				read = make([]any, len(v))
+				copy(read, v[:index])
+			}
+			if read != nil {
+				read[index] = found
+			}
+		}
+		if read != nil {
+			return read
+		}
+		return value
+	case map[string]any:
+		return g.fieldsOf(object, v, depth)
+	}
+	return value
+}
+
+// excludes reports whether the field at a path from a node, or one it sits in, is excluded, for a value already read.
+func (g *reading) excludes(object any, path []string, value any) bool {
+	current := object
+	at := value
+	for _, part := range path {
+		rules := g.adjust(current, at)
+		for depth := 0; depth < maxReferenceDepth; depth++ {
+			reference := asMap(rules)
+			if _, isReference := reference["schema"].(string); !isReference {
+				break
+			}
+			rules = g.adjust(referenceOf(reference, g.resolve), at)
+		}
+		properties := child(resolveNodeAt(rules, g.resolve, at), "properties")
+		current = child(properties, part)
+		// Neither an excluded field applies, nor one of a variant the value does not say it is.
+		if isExcluded(current) {
+			return true
+		}
+		if current == nil {
+			if object := asMap(rules); object != nil && ofVariant(object, part, g.resolve) {
+				return true
+			}
+		}
+		at = child(at, part)
+	}
+	return false
+}
+
+// took notes the branch that took a value under a oneOf its kind could not choose from, and the value as that branch read it.
+func (g *reading) took(object node, value any, branch any, read any) {
+	g.taken[takenKey{oneOf: identity(object), value: takenKeyOf(value)}] = taken{oneOf: object, value: value, branch: branch, read: read}
+	g.differs = g.differs || !identical(read, value)
+}
+
+// settled gives what validating answers with: a value already read and judged, with each branch noted reading its part.
+func (g *reading) settled(object any, value any) any {
+	if !g.differs {
+		return value
+	}
+	g.known = map[readKey]readEntry{}
+	g.settling = true
+	found := g.readAt(object, value, 0)
+	g.settling = false
+	g.known = map[readKey]readEntry{}
+	return found
+}

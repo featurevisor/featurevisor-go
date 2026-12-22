@@ -3,6 +3,8 @@ package schemas
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +27,10 @@ type run struct {
 	depth int
 	// match answers conditions in the schema's package evaluation, with the context its modules leave.
 	match matcher
+	// facts are what the schema's rules say of it, worked out once per datafile.
+	facts *schemaFacts
+	// reading is how the value is read, for a schema that does not read every value as given.
+	reading *reading
 	// scope is the evaluation a validation answers in, whose Err says a condition failed it: the value
 	// then fails closed whatever the rules find, so no issue is kept or worded, and no application code
 	// runs for one. Its zero value, in a read, never fails.
@@ -35,34 +41,62 @@ type run struct {
 type matcher func(conditions any, input featurevisor.ConditionReader) bool
 
 func (r *run) trialRun() *run {
-	return &run{schema: r.schema, sources: r.sources, translate: r.translate, trial: true, depth: r.depth, match: r.match}
+	return &run{schema: r.schema, sources: r.sources, translate: r.translate, trial: true, depth: r.depth, match: r.match, reading: r.reading, scope: r.scope, facts: r.facts}
 }
 
 // position is where validation is in a value: its path, its message path and the schema messages around it.
 type position struct {
 	path []any
 	lookup
+	// around is the object the field sits in, whose fields a lookup's key can read.
+	around any
 }
 
 // validator is a compiled schema node.
 type validator func(value any, r *run, at position)
 
+// typedValidator is a type's rules. rules is nil for the node itself, or a copy whose keywords hold what they read.
+type typedValidator func(value any, r *run, at position, rules node)
+
 func noValidator(any, *run, position) {}
 
-// resolver gives the schemas of the current datafile by key, compiled.
+// failure is why a schema fails values closed, reported once per datafile by the store as a diagnostic.
+type failure struct {
+	code   string
+	schema string
+	// pattern is the pattern that does not compile.
+	pattern string
+	// check and path name a check in code or an option source's lookup that threw or rejected.
+	check string
+	path  string
+	// keyword and format name what a newer release reads, and read where a keyword's value comes from.
+	keyword string
+	format  string
+	read    string
+	err     error
+}
+
+// resolver gives the schemas of the current datafile by key, compiled, and what compiling a node reads.
 type resolver interface {
 	resolve(key string) (node, validator, bool)
 	// node gives a schema's node without compiling it, for what reads a node: references, annotations and messages.
 	node(key string) node
-	referenceTooDeep(schema string)
-	unsupportedPattern(pattern string)
-	mutationFailed(schema string, err error)
+	// compile gives a node's validator, compiled once for the node.
+	compile(object any) validator
+	// rules gives a node's rules with the mutations an id names applied, the same map for the same node and id.
+	rules(object node, id string) (node, error)
+	// use gives what a reference with overrides leads to, made once while it leads to the same schema.
+	use(reference node, target node, build func() node) node
+	// variants gives what a oneOf's branches came to, made again once a branch leads to another schema.
+	variants(object node, valid func(*knownVariants) bool, build func() *knownVariants) *knownVariants
+	fail(failed failure)
+	pattern(source string) *regexp.Regexp
 }
 
-// maxReferenceDepth is the most references a validation follows inside one another, which limits how
-// deep a value can nest through them: a tree whose nodes each reference the tree's schema can be 128
-// levels deep. A loop of references at one value, which lint rejects, reaches the limit too. Past it,
-// the walk fails closed.
+// maxReferenceDepth is the most references a validation follows inside one another, which limits
+// how deep a value can nest through them: a tree whose nodes each reference the tree's schema can be
+// 128 levels deep. A loop of references at one value, which lint rejects, reaches the limit too. Past
+// it, the walk fails closed.
 const maxReferenceDepth = 128
 
 // shapeCodes are issues after which an object's issues could not trust the values they compare,
@@ -112,6 +146,80 @@ func translateIssues(r *run, from int) {
 	}
 }
 
+// missingField is where a missing field's issue sits: at the field, worded by the messages for that field, with its title.
+func missingField(path []any, mpath []string, scopes []scope, field any, resolve resolver) position {
+	return position{path: path, lookup: lookup{mpath: mpath, scopes: ownScopes(field, len(mpath), resolve, append([]scope{}, scopes...), nil), title: titleOf(field, resolve)}}
+}
+
+// untitled is where a key an object has no field for sits, worded by the object's messages, without a title of its own.
+func untitled(at position, key string) position {
+	return position{path: appendPath(at.path, key), lookup: lookup{mpath: at.mpath, scopes: at.scopes}}
+}
+
+// overridesKey is where a reference keeps what mutations of the nodes around it change for this use of
+// the schema. A mutated node alone has it, never a datafile.
+const overridesKey = "\x00overrides"
+
+// referenceOf gives the schema a reference leads to, as this use of it has it: after the schema's own
+// mutations come the changes that mutations around the reference make, so the use has the last word,
+// and every other use stays as it is.
+func referenceOf(reference node, resolve resolver) node {
+	key, _ := reference["schema"].(string)
+	target := resolve.node(key)
+	overrides, isList := asList(reference[overridesKey])
+	if target == nil || !isList {
+		return target
+	}
+	return resolve.use(reference, target, func() node {
+		mutations := append(append([]any{}, listed(target["mutations"], nil)...), overrides...)
+		return merged(target, map[string]any{"mutations": mutations})
+	})
+}
+
+// besideReference is what sits beside a reference and belongs to the use, so a path to it stays there.
+var besideReference = []any{"schema", "messages", "annotations", "excluded"}
+
+// pastReference gives how much of an operation's path leads to a reference that the rest goes on
+// past, and false when it does not.
+func pastReference(rules any, path []any) ([]any, bool) {
+	current := rules
+	for index := 0; index < len(path); {
+		part := path[index]
+		if _, isReference := child(current, "schema").(string); isReference {
+			beside := false
+			for _, each := range besideReference {
+				beside = beside || part == each
+			}
+			if !beside {
+				return path[:index], true
+			}
+		}
+		var next any
+		if index+1 < len(path) {
+			next = path[index+1]
+		}
+		switch part {
+		case "properties":
+			name, _ := next.(string)
+			current = child(child(current, "properties"), name)
+			index += 2
+		case "items", "additionalProperties":
+			current = child(current, part.(string))
+			index++
+		case "oneOf":
+			branches, _ := asList(child(current, "oneOf"))
+			current = nil
+			if position, ok := number(next); ok && position >= 0 && position == math.Trunc(position) && int(position) < len(branches) {
+				current = branches[int(position)]
+			}
+			index += 2
+		default:
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
 // annotationsOf gives a node's annotations, over those of the schema it references, so the reference's own win.
 func annotationsOf(value any, resolve resolver, seen map[string]bool) map[string]any {
 	object := asMap(value)
@@ -127,16 +235,9 @@ func annotationsOf(value any, resolve resolver, seen map[string]bool) map[string
 		seen = map[string]bool{}
 	}
 	seen[schema] = true
-	referenced := annotationsOf(resolve.node(schema), resolve, seen)
+	referenced := annotationsOf(referenceOf(object, resolve), resolve, seen)
 	if referenced != nil && own != nil {
-		merged := make(map[string]any, len(referenced)+len(own))
-		for key, item := range referenced {
-			merged[key] = item
-		}
-		for key, item := range own {
-			merged[key] = item
-		}
-		return merged
+		return merged(referenced, own)
 	}
 	if own != nil {
 		return own
@@ -190,41 +291,59 @@ func ownScopes(value any, base int, resolve resolver, scopes []scope, seen map[s
 			seen = map[string]bool{}
 		}
 		seen[schema] = true
-		scopes = ownScopes(resolve.node(schema), base, resolve, scopes, seen)
+		scopes = ownScopes(referenceOf(object, resolve), base, resolve, scopes, seen)
 	}
 	return scopes
 }
 
-// resolveNode gives the node a reference resolves to, through any chain of references.
+// resolveNode gives what a node says without a value: the node a reference leads to, through any
+// chain of references, and for one with variants its shared fields.
 func resolveNode(value any, resolve resolver) node {
-	// The set of references followed, made only for a node that is one.
-	var seen map[string]bool
-	current := value
+	return resolveNodeAt(value, resolve, nil)
+}
+
+// resolveNodeAt gives what a node says of a value: the node a reference leads to, and for one with
+// variants, its shared fields with those of the variant the value says it is.
+func resolveNodeAt(value any, resolve resolver, at any) node {
+	resolved := followNode(value, resolve, nil)
+	// A variant can have variants of its own.
+	for resolved != nil {
+		variant := variantFor(resolved, at, resolve)
+		if variant == nil {
+			break
+		}
+		resolved = variant
+	}
+	return resolved
+}
+
+// followNode gives the node a reference leads to, through any chain of references, or nil for a loop.
+func followNode(value any, resolve resolver, seen map[string]bool) node {
 	for {
-		object := asMap(current)
+		object := asMap(value)
 		if object == nil {
 			return nil
 		}
-		schema, isReference := asString(object["schema"])
+		key, isReference := asString(object["schema"])
 		if !isReference {
 			return object
 		}
+		// The set of references followed, made only for a node that is one.
 		if seen == nil {
 			seen = map[string]bool{}
-		} else if seen[schema] {
+		} else if seen[key] {
 			return nil
 		}
-		seen[schema] = true
-		target := resolve.node(schema)
-		if target == nil {
-			return nil
-		}
-		current = target
+		seen[key] = true
+		value = referenceOf(object, resolve)
 	}
 }
 
 // branchKinds gives the kinds of value a branch takes, or nil when the branch alone cannot say.
 func branchKinds(resolved node) map[string]bool {
+	if resolved == nil {
+		return nil
+	}
 	if _, isList := asList(resolved["oneOf"]); isList {
 		return nil
 	}
@@ -265,6 +384,7 @@ func isConstList(object node, resolve resolver) bool {
 	return true
 }
 
+// compileConstList compiles a oneOf of consts, which reports enum with its values, as an enum does.
 func compileConstList(object node, resolve resolver) validator {
 	branches, _ := asList(object["oneOf"])
 	return func(value any, r *run, at position) {
@@ -285,6 +405,28 @@ func compileConstList(object node, resolve resolver) validator {
 		putTitles(params, entries)
 		report(r, at, CodeEnum, params)
 	}
+}
+
+// soleBranch gives the one branch of a oneOf that takes a value's kind, or nil when several do, none
+// does, or a branch cannot say what it takes.
+func soleBranch(object node, value any, resolve resolver) any {
+	kind := kindOf(value)
+	branches, _ := asList(object["oneOf"])
+	var sole any
+	for _, branch := range branches {
+		kinds := branchKinds(resolveNode(branch, resolve))
+		if kinds == nil {
+			return nil
+		}
+		if !kinds[kind] {
+			continue
+		}
+		if sole != nil {
+			return nil
+		}
+		sole = branch
+	}
+	return sole
 }
 
 // oneOfKinds is what a oneOf's branches resolve to now, and the branch that takes each kind of value when no two take the same.
@@ -314,14 +456,8 @@ func compileOneOf(object node, resolve resolver) validator {
 		mu.Lock()
 		current := cached
 		mu.Unlock()
-		if current != nil {
-			unchanged := true
-			for index, resolved := range nodes {
-				unchanged = unchanged && sameMap(current.nodes[index], resolved)
-			}
-			if unchanged {
-				return current
-			}
+		if current != nil && sameNodes(current.nodes, nodes) {
+			return current
 		}
 		// Disjoint when every branch can say what it takes and no kind repeats across them.
 		current = &oneOfKinds{nodes: nodes, selected: map[string]int{}, disjoint: true}
@@ -343,6 +479,11 @@ func compileOneOf(object node, resolve resolver) validator {
 		return current
 	}
 	return func(value any, r *run, at position) {
+		// Objects told apart by a field: the one the value names judges it, with the shared fields.
+		if variant := variantFor(object, value, resolve); variant != nil {
+			resolve.compile(variant)(value, r, at)
+			return
+		}
 		if now := kindsNow(); now.disjoint {
 			// The value's type selects a branch, whose own issues are the ones reported.
 			if selected, found := now.selected[kindOf(value)]; found {
@@ -353,108 +494,176 @@ func compileOneOf(object node, resolve resolver) validator {
 			return
 		}
 		matches := 0
-		for _, branch := range branches {
+		var tookBranch, tookRead any
+		reading := r.reading
+		for index, branch := range branches {
 			trial := r.trialRun()
-			branch(value, trial, at)
-			if !trial.failed {
-				matches++
+			// Each branch can exclude, trim or leave blank other fields than the next.
+			read := value
+			if reading != nil {
+				read = reading.read(branchNodes[index], value)
 			}
+			branch(read, trial, at)
+			if trial.failed {
+				continue
+			}
+			matches++
+			tookBranch, tookRead = branchNodes[index], read
 		}
 		if matches != 1 {
 			report(r, at, CodeOneOf, map[string]any{"matches": matches})
+		} else if reading != nil {
+			reading.took(object, value, tookBranch, tookRead)
 		}
 	}
 }
 
-func numberKeyword(object node, key string) (any, bool) {
+// numberKeyword gives a keyword that holds a number, and false without one.
+func numberKeyword(object node, key string) (float64, bool) {
 	value, found := object[key]
 	if !found {
-		return nil, false
+		return 0, false
 	}
-	_, isNumber := number(value)
-	return value, isNumber
+	return number(value)
 }
 
-func compileString(object node, resolve resolver) validator {
-	minLength, hasMin := numberKeyword(object, "minLength")
-	maxLength, hasMax := numberKeyword(object, "maxLength")
-	format, _ := asString(object["format"])
+// ofRules gives what a type's rules take from a node, worked out once for the node itself, which is
+// asked for with no rules, and again for a copy that holds what it read.
+func ofRules[T any](object node, take func(rules node) T) func(rules node) T {
+	own := take(object)
+	return func(rules node) T {
+		if rules == nil {
+			return own
+		}
+		return take(rules)
+	}
+}
+
+type optional struct {
+	value float64
+	set   bool
+}
+
+func optionalNumber(object node, key string) optional {
+	value, set := numberKeyword(object, key)
+	return optional{value, set}
+}
+
+func compileString(object node, resolve resolver) typedValidator {
+	type lengths struct{ minLength, maxLength optional }
+	limits := ofRules(object, func(rules node) lengths {
+		return lengths{optionalNumber(rules, "minLength"), optionalNumber(rules, "maxLength")}
+	})
+	format, hasFormat := object["format"]
 	source, hasPattern := asString(object["pattern"])
-	var pattern = compilePatternIf(hasPattern, source)
-	return func(value any, r *run, at position) {
+	var pattern *regexp.Regexp
+	if hasPattern {
+		pattern = resolve.pattern(source)
+	}
+	return func(value any, r *run, at position, rules node) {
 		text := value.(string)
-		if format == "date-time" {
-			if _, ok := featurevisor.ParsePortableTimestamp(text); !ok {
-				report(r, at, CodeFormat, map[string]any{"format": format})
-			}
-		} else if format == "semver" && !featurevisor.IsValidVersion(text) {
+		limit := limits(rules)
+		if hasFormat && !matchesFormat(format, text) {
 			report(r, at, CodeFormat, map[string]any{"format": format})
 		}
-		if hasMin || hasMax {
+		if limit.minLength.set || limit.maxLength.set {
 			length := codePointLength(text)
-			if limit, _ := number(minLength); hasMin && float64(length) < limit {
-				report(r, at, CodeMinLength, map[string]any{"minLength": minLength, "length": length})
+			if limit.minLength.set && float64(length) < limit.minLength.value {
+				report(r, at, CodeMinLength, map[string]any{"minLength": limit.minLength.value, "length": length})
 			}
-			if limit, _ := number(maxLength); hasMax && float64(length) > limit {
-				report(r, at, CodeMaxLength, map[string]any{"maxLength": maxLength, "length": length})
+			if limit.maxLength.set && float64(length) > limit.maxLength.value {
+				report(r, at, CodeMaxLength, map[string]any{"maxLength": limit.maxLength.value, "length": length})
 			}
 		}
-		if hasPattern {
-			if pattern == nil {
-				// A pattern RE2 cannot compile fails closed, since no value can be shown to match it.
-				resolve.unsupportedPattern(source)
-				report(r, at, CodePattern, map[string]any{"pattern": source})
-			} else if !pattern.MatchString(text) {
-				report(r, at, CodePattern, map[string]any{"pattern": source})
-			}
+		if !hasPattern {
+			return
+		}
+		// A pattern RE2 cannot compile fails closed, since no value can be shown to match it.
+		if pattern == nil {
+			resolve.fail(failure{code: "schema_pattern_unsupported", pattern: source})
+		}
+		if pattern == nil || !pattern.MatchString(text) {
+			report(r, at, CodePattern, map[string]any{"pattern": source})
 		}
 	}
 }
 
-func compileNumber(object node) validator {
-	minimum, hasMin := numberKeyword(object, "minimum")
-	maximum, hasMax := numberKeyword(object, "maximum")
-	return func(value any, r *run, at position) {
+// numbers are the keywords a number's rules hold, each only when it is a number.
+type numbers struct {
+	minimum, maximum, exclusiveMinimum, exclusiveMaximum, multipleOf optional
+}
+
+func numbersOf(object node) numbers {
+	return numbers{
+		optionalNumber(object, "minimum"), optionalNumber(object, "maximum"),
+		optionalNumber(object, "exclusiveMinimum"), optionalNumber(object, "exclusiveMaximum"),
+		optionalNumber(object, "multipleOf"),
+	}
+}
+
+func compileNumber(object node) typedValidator {
+	limits := ofRules(object, numbersOf)
+	return func(value any, r *run, at position, rules node) {
+		bounds := limits(rules)
 		n, _ := number(value)
-		if limit, _ := number(minimum); hasMin && n < limit {
-			report(r, at, CodeMinimum, map[string]any{"minimum": minimum, "value": value})
+		if bounds.minimum.set && n < bounds.minimum.value {
+			report(r, at, CodeMinimum, map[string]any{"minimum": bounds.minimum.value, "value": n})
 		}
-		if limit, _ := number(maximum); hasMax && n > limit {
-			report(r, at, CodeMaximum, map[string]any{"maximum": maximum, "value": value})
+		if bounds.maximum.set && n > bounds.maximum.value {
+			report(r, at, CodeMaximum, map[string]any{"maximum": bounds.maximum.value, "value": n})
+		}
+		if bounds.exclusiveMinimum.set && n <= bounds.exclusiveMinimum.value {
+			report(r, at, CodeExclusiveMinimum, map[string]any{"exclusiveMinimum": bounds.exclusiveMinimum.value, "value": n})
+		}
+		if bounds.exclusiveMaximum.set && n >= bounds.exclusiveMaximum.value {
+			report(r, at, CodeExclusiveMaximum, map[string]any{"exclusiveMaximum": bounds.exclusiveMaximum.value, "value": n})
+		}
+		if bounds.multipleOf.set && math.Mod(n, bounds.multipleOf.value) != 0 {
+			report(r, at, CodeMultipleOf, map[string]any{"multipleOf": bounds.multipleOf.value, "value": n})
 		}
 	}
 }
 
-func compileArray(object node, resolve resolver) validator {
-	minItems, hasMin := numberKeyword(object, "minItems")
-	maxItems, hasMax := numberKeyword(object, "maxItems")
+// repeatedAt gives the index of the first item that repeats an earlier one, or -1, in one pass.
+func repeatedAt(list []any) int {
+	seen := make(map[string]struct{}, len(list))
+	for index, item := range list {
+		text := textOf(item)
+		if _, repeated := seen[text]; repeated {
+			return index
+		}
+		seen[text] = struct{}{}
+	}
+	return -1
+}
+
+func compileArray(object node, resolve resolver) typedValidator {
+	type counts struct{ minItems, maxItems optional }
+	limits := ofRules(object, func(rules node) counts {
+		return counts{optionalNumber(rules, "minItems"), optionalNumber(rules, "maxItems")}
+	})
 	var items validator
 	if itemsNode, found := object["items"]; found {
 		items = compileNode(itemsNode, resolve)
 	}
 	unique := object["uniqueItems"] == true
-	return func(value any, r *run, at position) {
+	return func(value any, r *run, at position, rules node) {
 		list := value.([]any)
-		if limit, _ := number(minItems); hasMin && float64(len(list)) < limit {
-			report(r, at, CodeMinItems, map[string]any{"minItems": minItems, "count": len(list)})
+		limit := limits(rules)
+		if limit.minItems.set && float64(len(list)) < limit.minItems.value {
+			report(r, at, CodeMinItems, map[string]any{"minItems": limit.minItems.value, "count": len(list)})
 		}
-		if limit, _ := number(maxItems); hasMax && float64(len(list)) > limit {
-			report(r, at, CodeMaxItems, map[string]any{"maxItems": maxItems, "count": len(list)})
+		if limit.maxItems.set && float64(len(list)) > limit.maxItems.value {
+			report(r, at, CodeMaxItems, map[string]any{"maxItems": limit.maxItems.value, "count": len(list)})
 		}
 		if unique {
-		outer:
-			for index := 1; index < len(list); index++ {
-				for earlier := 0; earlier < index; earlier++ {
-					if same(list[earlier], list[index]) {
-						report(r, at, CodeUniqueItems, map[string]any{"index": index})
-						break outer
-					}
-				}
+			if repeated := repeatedAt(list); repeated != -1 {
+				report(r, at, CodeUniqueItems, map[string]any{"index": repeated})
 			}
 		}
 		mpath := appendStrings(at.mpath, "[]")
 		for index, item := range list {
-			itemAt := position{path: appendPath(at.path, index), lookup: lookup{mpath: mpath, scopes: at.scopes}}
+			itemAt := position{path: appendPath(at.path, index), lookup: lookup{mpath: mpath, scopes: at.scopes}, around: at.around}
 			if items != nil {
 				items(item, r, itemAt)
 			} else if _, isText := item.(string); !isText {
@@ -465,14 +674,49 @@ func compileArray(object node, resolve resolver) validator {
 	}
 }
 
-// missingField is where a missing field's issue sits: at the field, worded by the messages for that field, with its title.
-func missingField(path []any, mpath []string, scopes []scope, field any, resolve resolver) position {
-	return position{path: path, lookup: lookup{mpath: mpath, scopes: ownScopes(field, len(mpath), resolve, append([]scope{}, scopes...), nil), title: titleOf(field, resolve)}}
+// requiredKey is a key an object requires for a value, with the key that asks for it when it is not the list.
+type requiredKey struct {
+	key       string
+	dependent string
+	brought   bool
 }
 
-// untitled is where a key an object has no field for sits, worded by the object's messages, without a title of its own.
-func untitled(at position, key string) position {
-	return position{path: appendPath(at.path, key), lookup: lookup{mpath: at.mpath, scopes: at.scopes}}
+// requiredKeys gives the keys an object requires for a value, in order, each with the key that
+// asks for it, or none for one required lists: those, then for each key of dependentRequired the
+// value has, the ones it brings. Each comes once, and a key whose value is absent is not there.
+func requiredKeys(object node, value any) []requiredKey {
+	keys := []requiredKey{}
+	listedKeys := map[string]bool{}
+	if list, ok := asList(object["required"]); ok {
+		for _, item := range list {
+			if key, isText := item.(string); isText && !listedKeys[key] {
+				listedKeys[key] = true
+				keys = append(keys, requiredKey{key: key})
+			}
+		}
+	}
+	dependent := asMap(object["dependentRequired"])
+	for _, trigger := range sortedKeys(dependent) {
+		brings, isList := asList(dependent[trigger])
+		if !isList || !has(value, trigger) {
+			continue
+		}
+		for _, item := range brings {
+			if key, isText := item.(string); isText && !listedKeys[key] {
+				listedKeys[key] = true
+				keys = append(keys, requiredKey{key: key, dependent: trigger, brought: true})
+			}
+		}
+	}
+	return keys
+}
+
+// missingParams gives the params of a missing key's issue, naming the key that asks for it when another does.
+func missingParams(key string, dependentOn string, brought bool) map[string]any {
+	if !brought {
+		return map[string]any{"key": key}
+	}
+	return map[string]any{"key": key, "dependentOn": dependentOn}
 }
 
 func compileObject(object node, resolve resolver) validator {
@@ -481,13 +725,11 @@ func compileObject(object node, resolve resolver) validator {
 	for key, property := range properties {
 		compiled[key] = compileNode(property, resolve)
 	}
-	required := []string{}
-	if list, ok := asList(object["required"]); ok {
-		for _, key := range list {
-			if text, isText := key.(string); isText {
-				required = append(required, text)
-			}
-		}
+	// Without dependentRequired, what an object requires is the same for every value.
+	var required []requiredKey
+	fixed := asMap(object["dependentRequired"]) == nil
+	if fixed {
+		required = requiredKeys(object, nil)
 	}
 	additional, hasAdditional := object["additionalProperties"]
 	openKeys := hasAdditional && additional == true
@@ -497,29 +739,38 @@ func compileObject(object node, resolve resolver) validator {
 	}
 	return func(value any, r *run, at position) {
 		values := value.(map[string]any)
-		// Each key required lists must be there, whatever properties holds.
-		for _, key := range required {
-			if _, found := values[key]; found {
+		// Each key the object requires must be there, whatever properties holds.
+		needs := required
+		if !fixed {
+			needs = requiredKeys(object, values)
+		}
+		for _, need := range needs {
+			if _, found := values[need.key]; found {
 				continue
 			}
-			report(r, missingField(appendPath(at.path, key), appendStrings(at.mpath, key), at.scopes, properties[key], resolve), CodeRequired, map[string]any{"key": key})
+			field := properties[need.key]
+			// What does not apply is never asked for.
+			if child(field, "excluded") == true {
+				continue
+			}
+			report(r, missingField(appendPath(at.path, need.key), appendStrings(at.mpath, need.key), at.scopes, field, resolve), CodeRequired, missingParams(need.key, need.dependent, need.brought))
 		}
 		// Keys in a stable order, since Go's maps have none.
 		for _, key := range sortedKeys(values) {
-			child := values[key]
+			item := values[key]
 			if property, found := compiled[key]; found {
-				property(child, r, position{path: appendPath(at.path, key), lookup: lookup{mpath: appendStrings(at.mpath, key), scopes: at.scopes}})
+				property(item, r, position{path: appendPath(at.path, key), lookup: lookup{mpath: appendStrings(at.mpath, key), scopes: at.scopes}, around: values})
 			} else if openKeys {
 				continue
 			} else if compiledAdditional != nil {
-				compiledAdditional(child, r, position{path: appendPath(at.path, key), lookup: lookup{mpath: appendStrings(at.mpath, "*"), scopes: at.scopes}})
+				compiledAdditional(item, r, position{path: appendPath(at.path, key), lookup: lookup{mpath: appendStrings(at.mpath, "*"), scopes: at.scopes}, around: values})
 			} else if properties != nil || hasAdditional {
 				// Anything but true or a schema, false included, takes no key beyond properties.
 				// An extra key has no field of its own, so the object that rejects it words its issue, without a title.
 				report(r, untitled(at, key), CodeAdditionalProperties, map[string]any{"key": key})
-			} else if !isPrimitive(child) {
+			} else if !isPrimitive(item) {
 				// Without properties or additionalProperties, an object is flat.
-				report(r, untitled(at, key), CodeType, map[string]any{"type": "primitive", "received": kindOf(child)})
+				report(r, untitled(at, key), CodeType, map[string]any{"type": "primitive", "received": kindOf(item)})
 			}
 		}
 	}
@@ -551,27 +802,29 @@ func compileRules(object node, resolve resolver) validator {
 	if reference, ok := asString(object["schema"]); ok {
 		return func(value any, r *run, at position) {
 			if r.depth >= maxReferenceDepth {
-				resolve.referenceTooDeep(r.schema)
+				resolve.fail(failure{code: "schema_reference_depth", schema: r.schema})
 				report(r, at, CodeRefineError, map[string]any{})
 				return
 			}
-			_, target, found := resolve.resolve(reference)
-			if !found {
+			target := referenceOf(object, resolve)
+			if target == nil {
 				report(r, at, CodeSchemaNotFound, map[string]any{"schema": reference})
 				return
 			}
 			r.depth++
 			defer func() { r.depth-- }()
-			target(value, r, at)
+			resolve.compile(target)(value, r, at)
 		}
 	}
 	if _, isList := asList(object["oneOf"]); isList {
 		return compileOneOf(object, resolve)
 	}
+	ofType := compileTyped(object, resolve)
+	own := func(value any, r *run, at position) { ofType(value, r, at, nil) }
 	// A listed timestamp must still be one, so its typed rules run after the value matches.
 	var typed validator
 	if object["format"] == "date-time" {
-		typed = compileTyped(object, resolve)
+		typed = own
 	}
 	if constant, found := object["const"]; found {
 		return func(value any, r *run, at position) {
@@ -582,36 +835,56 @@ func compileRules(object node, resolve resolver) validator {
 			}
 		}
 	}
-	if options, ok := asList(object["enum"]); ok {
-		return func(value any, r *run, at position) {
-			for _, option := range options {
-				if same(value, option) {
-					if typed != nil {
-						typed(value, r, at)
-					}
-					return
+	listedValue := func(options []any, value any, r *run, at position) {
+		for _, option := range options {
+			if same(value, option) {
+				if typed != nil {
+					typed(value, r, at)
 				}
+				return
 			}
-			entries := make([]map[string]any, len(options))
-			for index, option := range options {
-				entries[index] = optionEntry(object, option)
+		}
+		entries := make([]map[string]any, len(options))
+		for index, option := range options {
+			entries[index] = optionEntry(object, option)
+		}
+		params := map[string]any{"options": options}
+		putTitles(params, entries)
+		report(r, at, CodeEnum, params)
+	}
+	if names := readKeywords(object); len(names) > 0 {
+		return func(value any, r *run, at position) {
+			found := resolveKeywords(object, names, r.scope.Read, at.around)
+			if found.problem != nil {
+				resolve.fail(failure{code: found.problem.code, schema: r.schema, keyword: found.problem.keyword, read: found.problem.read})
+				report(r, at, CodeRefineError, map[string]any{})
+				return
 			}
-			params := map[string]any{"options": options}
-			putTitles(params, entries)
-			report(r, at, CodeEnum, params)
+			for _, skipped := range found.skipped {
+				resolve.fail(failure{code: "schema_read_skipped", schema: r.schema, keyword: skipped.keyword, read: skipped.read})
+			}
+			if options, isList := asList(found.rules["enum"]); isList {
+				listedValue(options, value, r, at)
+			} else {
+				ofType(value, r, at, found.rules)
+			}
 		}
 	}
-	return compileTyped(object, resolve)
+	if options, ok := asList(object["enum"]); ok {
+		return func(value any, r *run, at position) { listedValue(options, value, r, at) }
+	}
+	return own
 }
 
 // compileTyped compiles a node's rules by its type: the type itself, then the keywords that type takes.
-func compileTyped(object node, resolve resolver) validator {
+func compileTyped(object node, resolve resolver) typedValidator {
 	declared, hasType := object["type"]
 	kind, _ := asString(declared)
 	known := kind == "string" || kind == "integer" || kind == "number" || kind == "boolean" || kind == "array" || kind == "object"
 	// A type it does not know, such as "null" or one that is not text, fails every value.
 	// With a type, only its own keywords can apply, so only they are compiled.
-	var text, numeric, list, keyed validator
+	var text, numeric, list typedValidator
+	var keyed validator
 	if kind == "" || kind == "string" {
 		text = compileString(object, resolve)
 	}
@@ -624,7 +897,7 @@ func compileTyped(object node, resolve resolver) validator {
 	if kind == "" || kind == "object" {
 		keyed = compileObject(object, resolve)
 	}
-	return func(value any, r *run, at position) {
+	return func(value any, r *run, at position, rules node) {
 		if hasType && (!known || !typeMatches(kind, value)) {
 			report(r, at, CodeType, map[string]any{"type": declared, "received": kindOf(value)})
 			return
@@ -632,11 +905,11 @@ func compileTyped(object node, resolve resolver) validator {
 		switch value.(type) {
 		case string:
 			if text != nil {
-				text(value, r, at)
+				text(value, r, at, rules)
 			}
 		case []any:
 			if list != nil {
-				list(value, r, at)
+				list(value, r, at, rules)
 			}
 		case map[string]any:
 			if keyed != nil {
@@ -644,13 +917,14 @@ func compileTyped(object node, resolve resolver) validator {
 			}
 		default:
 			if _, isNumber := number(value); isNumber && numeric != nil {
-				numeric(value, r, at)
+				numeric(value, r, at, rules)
 			}
 		}
 	}
 }
 
-// readInput gives the value at a dot path inside a value, for input leaves, and whether there is one.
+// readInput gives the value at a dot path inside a value, through its own keys, for input leaves and
+// reads, and whether there is one.
 func readInput(value any, path string) (any, bool) {
 	current := value
 	for _, part := range strings.Split(path, ".") {
@@ -683,12 +957,25 @@ func inputReader(value any) featurevisor.ConditionReader {
 	return func(path string) (any, bool) { return readInput(value, path) }
 }
 
+// anyBranch stands for a branch of a oneOf in a rule's path, since a value says which one it is, and a path does not.
+const anyBranch = -1
+
+// branchWith gives the first branch of a node's oneOf written in place that passes a test.
+func branchWith(object node, test func(branch any) bool) node {
+	branches, _ := asList(object["oneOf"])
+	for _, branch := range branches {
+		if test(branch) {
+			return asMap(branch)
+		}
+	}
+	return nil
+}
+
 // ruleOf gives where the rule an issue reports sits in a node's rules, such as
-// properties.taxId.pattern, and whether the walk reached it, which it does not
-// through a reference or a oneOf.
-func ruleOf(rules any, path []any, code Code) ([]any, bool) {
+// properties.taxId.pattern, and whether the walk reached it, which it does not through a reference.
+func ruleOf(rules any, path []any, issue Issue, resolve resolver) ([]any, bool) {
 	// A missing or an extra key is a rule of the object around it.
-	parent := code == CodeRequired || code == CodeAdditionalProperties
+	parent := issue.Code == CodeRequired || issue.Code == CodeAdditionalProperties
 	steps := path
 	if parent && len(steps) > 0 {
 		steps = steps[:len(steps)-1]
@@ -709,18 +996,84 @@ func ruleOf(rules any, path []any, code Code) ([]any, bool) {
 			at = append(at, "additionalProperties")
 			current = object["additionalProperties"]
 		} else {
+			name := partText(s)
+			branch := branchWith(object, func(each any) bool { _, found := asMap(child(each, "properties"))[name]; return found })
+			if branch == nil {
+				return at, false
+			}
+			at = append(at, "oneOf", anyBranch, "properties", s)
+			current = asMap(branch["properties"])[name]
+		}
+	}
+	// A reference's rules are the schema's it leads to, where a change to this use names itself.
+	if object := asMap(current); object != nil {
+		if _, isReference := object["schema"].(string); isReference {
 			return at, false
 		}
 	}
-	switch code {
+	switch issue.Code {
 	case CodeRequired:
-		at = append(at, "required")
+		key, _ := issue.Params["key"].(string)
+		trigger, hasTrigger := issue.Params["dependentOn"].(string)
+		list := []any{"required"}
+		if hasTrigger {
+			list = []any{"dependentRequired", trigger}
+		}
+		asks := func(each any) bool {
+			var keys any = each
+			for _, part := range list {
+				keys = child(keys, part.(string))
+			}
+			items, _ := asList(keys)
+			for _, item := range items {
+				if item == key {
+					return true
+				}
+			}
+			return false
+		}
+		object := asMap(current)
+		if object == nil {
+			object = node{}
+		}
+		// Which variant it is, is always asked for, and a variant can ask for its own fields.
+		if found := variantsOf(object, resolve); found != nil && found.key == key {
+			at = append(at, "oneOf")
+		} else if !asks(object) && branchWith(object, asks) != nil {
+			at = append(append(at, "oneOf", anyBranch), list...)
+		} else {
+			at = append(at, list...)
+		}
 	case CodeAdditionalProperties:
 		at = append(at, "properties", path[len(path)-1])
 	default:
-		at = append(at, string(code))
+		at = append(at, string(issue.Code))
 	}
 	return at, true
+}
+
+// asksFor reports whether an operation that reaches what an object requires has to do with the key
+// an issue is about: one that adds a key to the list, or takes one out, is about that key alone,
+// while one that sets the list is about all of it.
+func asksFor(operation node, rule []any, issue Issue) bool {
+	if issue.Code != CodeRequired {
+		return true
+	}
+	if own, isList := asList(operation["own"]); isList {
+		wanted, found := issue.Params["dependentOn"]
+		if !found || wanted == nil {
+			wanted = issue.Params["key"]
+		}
+		for _, item := range own {
+			if identical(item, wanted) {
+				return true
+			}
+		}
+		return false
+	}
+	path, _ := asList(operation["path"])
+	key, _ := issue.Params["key"].(string)
+	return len(path) < len(rule) || operation["op"] == "set" || operation["value"] == key
 }
 
 // reaches reports whether an operation's path reaches a rule, as a prefix of it or, when the rule was reached, beyond it.
@@ -729,6 +1082,9 @@ func reaches(operation []any, rule []any, whole bool) bool {
 		part := operation[index]
 		// A selector picks an item by its fields, as any item can.
 		if _, isSelector := part.(map[string]any); isSelector {
+			continue
+		}
+		if rule[index] == anyBranch {
 			continue
 		}
 		if kindOf(part) != kindOf(rule[index]) || !same(part, rule[index]) {
@@ -769,6 +1125,85 @@ func matchingMutations(object node, value any, match matcher) string {
 	return id.String()
 }
 
+// applyOperations applies operations as the SDK does, without changing the rules.
+func applyOperations(rules node, operations []any) (node, error) {
+	data, err := json.Marshal(operations)
+	if err != nil {
+		return nil, err
+	}
+	var parsed []featurevisor.VariableMutationOperation
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return nil, err
+	}
+	applied, err := featurevisor.ApplyVariableOperations(rules, parsed)
+	if err != nil {
+		return nil, err
+	}
+	result := asMap(applied)
+	if result == nil {
+		return nil, fmt.Errorf("mutations of a schema node must keep it an object")
+	}
+	return result, nil
+}
+
+// valueAt gives the value a path of keys and indexes leads to in a node's rules.
+func valueAt(rules any, path []any) any {
+	current := rules
+	for _, part := range path {
+		if list, isList := asList(current); isList {
+			index, ok := number(part)
+			if !ok || index < 0 || int(index) >= len(list) {
+				return nil
+			}
+			current = list[int(index)]
+		} else if key, isText := part.(string); isText {
+			current = child(current, key)
+		} else {
+			return nil
+		}
+	}
+	return current
+}
+
+// applyMutation applies one mutation's operations, as the SDK does. A change past a reference stays
+// with the reference instead, since the schema it leads to belongs to every other use too, and can
+// change on its own.
+func applyMutation(rules node, mutation map[string]any) (node, error) {
+	operations, _ := asList(mutation["operations"])
+	past := false
+	for _, operation := range operations {
+		path, _ := asList(asMap(operation)["path"])
+		if _, found := pastReference(rules, path); found {
+			past = true
+		}
+	}
+	if !past {
+		return applyOperations(rules, operations)
+	}
+	for _, item := range operations {
+		operation := asMap(item)
+		path, _ := asList(operation["path"])
+		applied := any(operation)
+		if length, found := pastReference(rules, path); found {
+			reference := asMap(valueAt(rules, length))
+			change := merged(operation, map[string]any{"path": path[len(length):]})
+			override := map[string]any{"key": mutation["key"], "conditions": "*", "operations": []any{change}}
+			value := merged(reference, map[string]any{overridesKey: append(listed(reference[overridesKey], nil), override)})
+			if len(length) == 0 {
+				rules = value
+				continue
+			}
+			applied = map[string]any{"op": "set", "path": length, "value": value}
+		}
+		next, err := applyOperations(rules, []any{applied})
+		if err != nil {
+			return nil, err
+		}
+		rules = next
+	}
+	return rules, nil
+}
+
 // mutatedRules gives a node's rules with the mutations an id names applied in order, without mutations.
 func mutatedRules(object node, id string) (node, error) {
 	mutations, _ := asList(object["mutations"])
@@ -778,26 +1213,13 @@ func mutatedRules(object node, id string) (node, error) {
 			rules[key] = value
 		}
 	}
-	var current featurevisor.VariableValue = rules
 	for _, index := range matchedOf(id) {
-		data, err := json.Marshal(asMap(mutations[index])["operations"])
-		if err != nil {
-			return nil, err
-		}
-		var operations []featurevisor.VariableMutationOperation
-		if err := json.Unmarshal(data, &operations); err != nil {
-			return nil, err
-		}
-		current, err = featurevisor.ApplyVariableOperations(current, operations)
-		if err != nil {
+		var err error
+		if rules, err = applyMutation(rules, asMap(mutations[index])); err != nil {
 			return nil, err
 		}
 	}
-	result := asMap(current)
-	if result == nil {
-		return nil, fmt.Errorf("mutations of a schema node must keep it an object")
-	}
-	return result, nil
+	return rules, nil
 }
 
 type variant struct {
@@ -807,11 +1229,10 @@ type variant struct {
 	err      error
 }
 
-// compileMutations compiles a node whose rules change under conditions: each
-// value is validated against the node with every mutation whose conditions
-// match applied, in order. Each combination of matches compiles once and is
-// kept for the node. An issue whose rule a matching mutation set or changed
-// names the last such mutation.
+// compileMutations compiles a node whose rules change under conditions: each value is validated
+// against the node with every mutation whose conditions match applied, in order. Each combination of
+// matches compiles once and is kept for the node. An issue whose rule a matching mutation set or
+// changed names the last such mutation.
 func compileMutations(object node, resolve resolver) validator {
 	mutations, _ := asList(object["mutations"])
 	var mu sync.Mutex
@@ -823,7 +1244,7 @@ func compileMutations(object node, resolve resolver) validator {
 		mu.Unlock()
 		if current == nil {
 			current = &variant{matched: matchedOf(id)}
-			current.rules, current.err = mutatedRules(object, id)
+			current.rules, current.err = resolve.rules(object, id)
 			if current.err == nil {
 				current.validate = compileNode(current.rules, resolve)
 			}
@@ -833,12 +1254,13 @@ func compileMutations(object node, resolve resolver) validator {
 		}
 		if current.err != nil {
 			// Operations the interpreter refuses fail closed: no value can be shown to meet rules nobody can read.
-			resolve.mutationFailed(r.schema, current.err)
+			resolve.fail(failure{code: "schema_mutation_error", schema: r.schema, err: current.err})
 			report(r, at, CodeRefineError, map[string]any{})
 			return
 		}
 		start := len(r.issues)
 		current.validate(value, r, at)
+		// Without a matching mutation, no issue names one.
 		if len(current.matched) == 0 {
 			return
 		}
@@ -852,7 +1274,7 @@ func compileMutations(object node, resolve resolver) validator {
 			var rule []any
 			var whole bool
 			if issue.Code != CodeRefine {
-				rule, whole = ruleOf(current.rules, issue.Path[min(len(at.path), len(issue.Path)):], issue.Code)
+				rule, whole = ruleOf(current.rules, issue.Path[min(len(at.path), len(issue.Path)):], issue, resolve)
 			}
 			for matched := len(current.matched) - 1; matched >= 0; matched-- {
 				mutation := asMap(mutations[current.matched[matched]])
@@ -867,11 +1289,13 @@ func compileMutations(object node, resolve resolver) validator {
 	}
 }
 
-// setsRule reports whether a mutation set or changed the rule an issue reports, or, for an issue entry, the node's issues.
+// setsRule reports whether a mutation set or changed the rule an issue reports, or, for an issue
+// entry, the node's issues.
 func setsRule(mutation map[string]any, issue Issue, rule []any, whole bool) bool {
 	operations, _ := asList(mutation["operations"])
-	for _, operation := range operations {
-		path, ok := asList(asMap(operation)["path"])
+	for _, item := range operations {
+		operation := asMap(item)
+		path, ok := asList(operation["path"])
 		if !ok {
 			continue
 		}
@@ -881,7 +1305,7 @@ func setsRule(mutation map[string]any, issue Issue, rule []any, whole bool) bool
 					return true
 				}
 			}
-		} else if reaches(path, rule, whole) {
+		} else if reaches(path, rule, whole) && asksFor(operation, rule, issue) {
 			return true
 		}
 	}
@@ -901,11 +1325,105 @@ func atOrInside(inner []any, outer []string) bool {
 	return true
 }
 
-// compileIssues compiles an object's issues: after its own rules, each entry
-// whose conditions match reports its issue at its path, with that field's title
-// and the messages around it. An entry waits while an issue of shape sits at or
-// inside its path, or anywhere in the object for an entry without one, as a
-// check in code does, or at or inside a field its conditions read.
+// conditionTree gives conditions as a tree, since datafiles can carry them as JSON text, as features' are.
+func conditionTree(conditions any) any {
+	text, isText := conditions.(string)
+	if !isText || text == "" || !strings.ContainsRune("{[\"", rune(text[0])) {
+		return conditions
+	}
+	var parsed any
+	if json.Unmarshal([]byte(text), &parsed) != nil {
+		return nil
+	}
+	return parsed
+}
+
+// readsOutside reports whether conditions read anything but the value validated: a segment, an
+// attribute, a variable or a feature.
+func readsOutside(conditions any) bool {
+	tree := conditionTree(conditions)
+	if list, isList := asList(tree); isList {
+		for _, item := range list {
+			if readsOutside(item) {
+				return true
+			}
+		}
+		return false
+	}
+	object := asMap(tree)
+	if object == nil {
+		text, isText := tree.(string)
+		return isText && text != "*"
+	}
+	grouped := false
+	for _, group := range []string{"and", "or", "not"} {
+		if value, found := object[group]; found {
+			grouped = true
+			if readsOutside(value) {
+				return true
+			}
+		}
+	}
+	if grouped {
+		return false
+	}
+	valueFrom := asMap(object["valueFrom"])
+	return object["input"] == nil || (valueFrom != nil && valueFrom["input"] == nil)
+}
+
+// inputsOf calls back with the input paths conditions read, in input and valueFrom, through every group.
+func inputsOf(conditions any, found func(path string)) {
+	conditions = conditionTree(conditions)
+	if list, isList := asList(conditions); isList {
+		for _, item := range list {
+			inputsOf(item, found)
+		}
+		return
+	}
+	object := asMap(conditions)
+	if object == nil {
+		return
+	}
+	if input, isText := object["input"].(string); isText {
+		found(input)
+	}
+	if from := asMap(object["valueFrom"]); from != nil {
+		if input, isText := from["input"].(string); isText {
+			found(input)
+		}
+	}
+	for _, group := range []string{"and", "or", "not"} {
+		inputsOf(object[group], found)
+	}
+}
+
+// entryParams gives an entry's params for its message: each literal as written, and each read
+// answered, an input from the value at the entry's node. One with no value is left out, so the message fills it with nothing.
+func entryParams(params map[string]any, value any, read reader) map[string]any {
+	resolved := map[string]any{}
+	if read == nil {
+		read = func(map[string]any) (any, bool) { return nil, false }
+	}
+	for _, name := range sortedKeys(params) {
+		if name == "refine" || name == "title" {
+			continue
+		}
+		param := params[name]
+		if source := asMap(param); source != nil {
+			if found, ok := readSource(source, read, value); ok {
+				resolved[name] = found
+			}
+		} else {
+			resolved[name] = param
+		}
+	}
+	return resolved
+}
+
+// compileIssues compiles an object's issues: after its own rules, each entry whose conditions match
+// reports its issue at its path, with that field's title and the messages around it. An entry waits
+// while an issue of shape sits at or inside its path, or anywhere in the object for an entry without
+// one, as a check in code does, or at or inside a field its conditions read.
 func compileIssues(object node, rules validator, resolve resolver) validator {
 	entries, _ := asList(object["issues"])
 	waits := make([][][]string, len(entries))
@@ -938,10 +1456,15 @@ func compileIssues(object node, rules validator, resolve resolver) validator {
 			}
 			// The entry's own path, read once with the fields it waits for.
 			parts := waits[index][0]
+			if r.reading != nil && r.reading.excludes(object, parts, value) {
+				continue
+			}
 			scopes := append([]scope{}, at.scopes...)
 			var field any = object
+			var held any = value
 			for depth, part := range parts {
-				field = asMap(resolveNode(field, resolve)["properties"])[part]
+				field = asMap(resolveNodeAt(field, resolve, held)["properties"])[part]
+				held = child(held, part)
 				scopes = ownScopes(field, len(at.mpath)+depth+1, resolve, scopes, nil)
 			}
 			title := at.title
@@ -953,8 +1476,13 @@ func compileIssues(object node, rules validator, resolve resolver) validator {
 				path = append(path, part)
 			}
 			own, _ := entry["message"].(string)
-			report(r, position{path: path, lookup: lookup{mpath: appendStrings(at.mpath, parts...), scopes: scopes, title: title, own: own}},
-				CodeRefine, map[string]any{"refine": entry["key"]})
+			// The entry's own params, read only now that it reports, never over refine or title.
+			params := map[string]any{}
+			if given := asMap(entry["params"]); given != nil {
+				params = entryParams(given, value, r.scope.Read)
+			}
+			params["refine"] = entry["key"]
+			report(r, position{path: path, lookup: lookup{mpath: appendStrings(at.mpath, parts...), scopes: scopes, title: title, own: own}}, CodeRefine, params)
 		}
 	}
 }
@@ -971,11 +1499,98 @@ func waitsFor(found [][]any, waits [][]string) bool {
 	return false
 }
 
+// knownKeys are the keys a delivered node may hold in this release: the keywords this package reads,
+// and what sits beside them. Datafiles carry no authoring keys, so any other key is a keyword from a
+// newer release.
+var knownKeys = []string{
+	"type", "schema", "oneOf", "format", "enum", "const", "minimum", "maximum", "exclusiveMinimum",
+	"exclusiveMaximum", "multipleOf", "minLength", "maxLength", "pattern", "items", "minItems",
+	"maxItems", "uniqueItems", "properties", "required", "dependentRequired", "additionalProperties",
+	"excluded", "blank", "trim", "messages", "annotations", "mutations", "issues", "hash", overridesKey,
+}
+
+// listKeywords hold a list, so anything else in one is from a newer release, such as a read.
+var listKeywords = []string{"required", "oneOf", "mutations", "issues"}
+
+// readingKeywords are the keywords that say how a field is read, with the values each can hold.
+var readingKeywords = map[string][]any{
+	"excluded": {true, false},
+	"trim":     {true, false},
+	"blank":    {"absent", "value"},
+}
+
+// unknownShape gives a keyword that holds a list, dependentRequired, whose fields each do, or one
+// that says how a field is read, when it holds anything else.
+func unknownShape(object node) (string, bool) {
+	for _, keyword := range listKeywords {
+		if value, found := object[keyword]; found {
+			if _, isList := asList(value); !isList {
+				return keyword, true
+			}
+		}
+	}
+	for _, keyword := range []string{"excluded", "trim", "blank"} {
+		if value, found := object[keyword]; found {
+			allowed := false
+			for _, option := range readingKeywords[keyword] {
+				allowed = allowed || option == value
+			}
+			if !allowed {
+				return keyword, true
+			}
+		}
+	}
+	dependent, found := object["dependentRequired"]
+	if !found {
+		return "", false
+	}
+	fields := asMap(dependent)
+	if fields == nil {
+		return "dependentRequired", true
+	}
+	for _, key := range sortedKeys(fields) {
+		if _, isList := asList(fields[key]); !isList {
+			return "dependentRequired." + key, true
+		}
+	}
+	return "", false
+}
+
+// unsupportedKeyword gives what a node holds that this release cannot read, a key or a format.
+// Keys under annotations and messages are not keywords, so a newer annotation never fails a schema.
+func unsupportedKeyword(object node) (failure, bool) {
+	for _, key := range sortedKeys(object) {
+		if !contains(knownKeys, key) {
+			return failure{code: "schema_keyword_unsupported", keyword: key}, true
+		}
+	}
+	if shape, found := unknownShape(object); found {
+		return failure{code: "schema_keyword_unsupported", keyword: shape}, true
+	}
+	if read, found := unsupportedRead(object); found {
+		return failure{code: "schema_keyword_unsupported", keyword: read}, true
+	}
+	if format, found := object["format"]; found && !isFormatName(format) {
+		return failure{code: "schema_keyword_unsupported", keyword: "format", format: fmt.Sprint(format)}, true
+	}
+	return failure{}, false
+}
+
 // compileNode compiles a schema node into a validator, with its messages and title in scope.
 func compileNode(value any, resolve resolver) validator {
 	object := asMap(value)
 	if object == nil {
 		return noValidator
+	}
+	// A keyword from a newer release fails the node closed, rather than letting
+	// through what its rule would refuse.
+	if unsupported, found := unsupportedKeyword(object); found {
+		return func(_ any, r *run, at position) {
+			failed := unsupported
+			failed.schema = r.schema
+			resolve.fail(failed)
+			report(r, at, CodeRefineError, map[string]any{})
+		}
 	}
 	if hasMutations(object) {
 		return compileMutations(object, resolve)
@@ -1000,14 +1615,4 @@ func compileNode(value any, resolve resolver) validator {
 		}
 		rules(input, r, next)
 	}
-}
-
-func compilePatternIf(has bool, source string) interface{ MatchString(string) bool } {
-	if !has {
-		return nil
-	}
-	if regex := compilePattern(source); regex != nil {
-		return regex
-	}
-	return nil
 }

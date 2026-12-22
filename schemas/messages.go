@@ -145,6 +145,13 @@ func items(count any) string {
 	return "items"
 }
 
+func characters(count any) string {
+	if n, ok := number(count); ok && n == 1 {
+		return "character"
+	}
+	return "characters"
+}
+
 func param(params map[string]any, name string) string {
 	value, found := params[name]
 	if !found {
@@ -153,8 +160,111 @@ func param(params map[string]any, name string) string {
 	return formatParam(value)
 }
 
-// defaultMessage is the default wording of each issue, in lint's English.
-func defaultMessage(code Code, params map[string]any, path []any) string {
+// choices gives the choices an enum names, as for an option source or a list read from a table with
+// no entry: their titles when every one has one, since those are what a person picks from.
+func choices(params map[string]any) (string, bool) {
+	listed, ok := params["titles"].([]any)
+	if !ok {
+		listed, ok = params["options"].([]any)
+	}
+	if !ok || len(listed) == 0 {
+		return "", false
+	}
+	names := make([]string, len(listed))
+	for index, option := range listed {
+		if text, isText := option.(string); isText {
+			names[index] = text
+		} else {
+			names[index] = stringify(option)
+		}
+	}
+	return strings.Join(names, ", "), true
+}
+
+// kindNames say what a value of each type is to someone filling in a form.
+var kindNames = map[string]string{
+	"string": "text", "integer": "a whole number", "number": "a number", "boolean": "yes or no",
+}
+
+var formatNames = map[string]string{
+	"date":      "a date such as 2026-01-31",
+	"date-time": "a timestamp such as 2026-01-31T09:00:00Z",
+	"semver":    "a version such as 1.2.3",
+}
+
+func formatName(params map[string]any) string {
+	name, _ := params["format"].(string)
+	if text, found := formatNames[name]; found {
+		return text
+	}
+	return "undefined"
+}
+
+// titledMessage gives the default wording for a field that has a title: what is wrong, in the words
+// of the form it is in. What was found stays in the issue's params, since whoever typed it can see
+// it. It says false for a code it has no wording for.
+func titledMessage(title string, code Code, params map[string]any) (string, bool) {
+	switch code {
+	case CodeType:
+		kind, _ := params["type"].(string)
+		if text, found := kindNames[kind]; found {
+			return title + " must be " + text + ".", true
+		}
+		return title + " is not valid.", true
+	case CodeConst:
+		// A box that has to be ticked.
+		if params["const"] == true {
+			return title + " is required.", true
+		}
+		return title + " must be " + param(params, "const") + ".", true
+	case CodeEnum:
+		if names, ok := choices(params); ok {
+			return title + " must be one of " + names + ".", true
+		}
+		return title + " is not one of its choices.", true
+	case CodeMinimum:
+		return title + " must be at least " + param(params, "minimum") + ".", true
+	case CodeMaximum:
+		return title + " must be at most " + param(params, "maximum") + ".", true
+	case CodeExclusiveMinimum:
+		return title + " must be more than " + param(params, "exclusiveMinimum") + ".", true
+	case CodeExclusiveMaximum:
+		return title + " must be less than " + param(params, "exclusiveMaximum") + ".", true
+	case CodeMultipleOf:
+		return title + " must be a multiple of " + param(params, "multipleOf") + ".", true
+	case CodeMinLength:
+		return title + " must be at least " + param(params, "minLength") + " " + characters(params["minLength"]) + " long.", true
+	case CodeMaxLength:
+		return title + " must be at most " + param(params, "maxLength") + " " + characters(params["maxLength"]) + " long.", true
+	case CodePattern:
+		return title + " is not in the expected format.", true
+	case CodeFormat:
+		return title + " must be " + formatName(params) + ".", true
+	case CodeMinItems:
+		return title + " must have at least " + param(params, "minItems") + " " + items(params["minItems"]) + ".", true
+	case CodeMaxItems:
+		return title + " must have at most " + param(params, "maxItems") + " " + items(params["maxItems"]) + ".", true
+	case CodeUniqueItems:
+		return title + " must not have the same item twice.", true
+	case CodeRequired:
+		return title + " is required.", true
+	case CodeOneOf, CodeRefine:
+		return title + " is not valid.", true
+	case CodeRefineError:
+		return title + " could not be checked.", true
+	}
+	return "", false
+}
+
+// defaultMessage is the default wording of each issue: a titled field's own, or else lint's English,
+// which names the path and what was found for whoever wrote the code.
+func defaultMessage(code Code, params map[string]any, path []any, mpath []string) string {
+	// A schema's own title names the whole form, not a field in it.
+	if title, isText := params["title"].(string); isText && len(mpath) > 0 && trimmed(title) != "" {
+		if titled, found := titledMessage(title, code, params); found {
+			return titled
+		}
+	}
 	at := subject(path)
 	switch code {
 	case CodeType:
@@ -162,38 +272,29 @@ func defaultMessage(code Code, params map[string]any, path []any) string {
 	case CodeConst:
 		return at + " must equal " + stringify(params["const"]) + "."
 	case CodeEnum:
-		listed, ok := params["titles"].([]any)
-		if !ok {
-			listed, ok = params["options"].([]any)
+		if names, ok := choices(params); ok {
+			return at + " must be one of " + names + "."
 		}
 		// An option source's lookup knows no list to name.
-		if !ok {
-			return at + " is not one of its choices."
-		}
-		names := make([]string, len(listed))
-		for index, option := range listed {
-			if text, isText := option.(string); isText {
-				names[index] = text
-			} else {
-				names[index] = stringify(option)
-			}
-		}
-		return at + " must be one of " + strings.Join(names, ", ") + "."
+		return at + " is not one of its choices."
 	case CodeMinimum:
 		return at + " must be at least " + param(params, "minimum") + " (got " + param(params, "value") + ")."
 	case CodeMaximum:
 		return at + " must be at most " + param(params, "maximum") + " (got " + param(params, "value") + ")."
+	case CodeExclusiveMinimum:
+		return at + " must be more than " + param(params, "exclusiveMinimum") + " (got " + param(params, "value") + ")."
+	case CodeExclusiveMaximum:
+		return at + " must be less than " + param(params, "exclusiveMaximum") + " (got " + param(params, "value") + ")."
+	case CodeMultipleOf:
+		return at + " must be a multiple of " + param(params, "multipleOf") + " (got " + param(params, "value") + ")."
 	case CodeMinLength:
-		return at + " must be at least " + param(params, "minLength") + " characters long (got " + param(params, "length") + ")."
+		return at + " must be at least " + param(params, "minLength") + " " + characters(params["minLength"]) + " long (got " + param(params, "length") + ")."
 	case CodeMaxLength:
-		return at + " must be at most " + param(params, "maxLength") + " characters long (got " + param(params, "length") + ")."
+		return at + " must be at most " + param(params, "maxLength") + " " + characters(params["maxLength"]) + " long (got " + param(params, "length") + ")."
 	case CodePattern:
 		return at + " does not match the expected pattern."
 	case CodeFormat:
-		if params["format"] == "date-time" {
-			return at + " must be a timestamp such as 2026-01-31T09:00:00Z."
-		}
-		return at + " must be a version such as 1.2.3."
+		return at + " must be " + formatName(params) + "."
 	case CodeMinItems:
 		return at + " must have at least " + param(params, "minItems") + " " + items(params["minItems"]) + " (got " + param(params, "count") + ")."
 	case CodeMaxItems:
@@ -269,5 +370,5 @@ func chooseMessage(code Code, params map[string]any, at position, from sources, 
 	if app := from.app[code]; usable(app) && fits(app, listless) {
 		return applyMessage(app, params, from.info)
 	}
-	return defaultMessage(code, params, at.path)
+	return defaultMessage(code, params, at.path, at.mpath)
 }

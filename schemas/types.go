@@ -19,6 +19,9 @@ const (
 	CodeEnum                 Code = "enum"
 	CodeMinimum              Code = "minimum"
 	CodeMaximum              Code = "maximum"
+	CodeExclusiveMinimum     Code = "exclusiveMinimum"
+	CodeExclusiveMaximum     Code = "exclusiveMaximum"
+	CodeMultipleOf           Code = "multipleOf"
 	CodeMinLength            Code = "minLength"
 	CodeMaxLength            Code = "maxLength"
 	CodePattern              Code = "pattern"
@@ -65,6 +68,8 @@ type EvaluationIssue struct {
 	// Path is the issue's own path, keys as strings and list indexes as ints.
 	Path []any `json:"path"`
 	Code Code  `json:"code"`
+	// Refine is the key of the issues entry that reported it, or empty for any other issue.
+	Refine string `json:"refine,omitempty"`
 	// Mutation is the key of the mutation that set or changed the rule, or empty when none did.
 	Mutation string `json:"mutation,omitempty"`
 }
@@ -107,29 +112,6 @@ type Result struct {
 
 // Valid reports whether the value passed.
 func (result Result) Valid() bool { return len(result.Issues) == 0 }
-
-// Flatten groups the issues by field, for showing them next to inputs or in an error response.
-func (result Result) Flatten() FlattenedIssues { return flatten(result.Issues) }
-
-// FlattenedIssues are issues' messages grouped by field, in the shape of Zod's flattenError.
-type FlattenedIssues struct {
-	// FormErrors are messages about the value as a whole.
-	FormErrors []string `json:"formErrors"`
-	// FieldErrors are messages by field name with dots, such as "displayName" or "items.0.name".
-	FieldErrors map[string][]string `json:"fieldErrors"`
-}
-
-func flatten(issues []Issue) FlattenedIssues {
-	flattened := FlattenedIssues{FormErrors: []string{}, FieldErrors: map[string][]string{}}
-	for _, issue := range issues {
-		if len(issue.Path) == 0 {
-			flattened.FormErrors = append(flattened.FormErrors, issue.Message)
-		} else {
-			flattened.FieldErrors[issue.Field()] = append(flattened.FieldErrors[issue.Field()], issue.Message)
-		}
-	}
-	return flattened
-}
 
 // ValidationError is what Parse returns when a value fails, with the issues found.
 type ValidationError struct {
@@ -338,6 +320,7 @@ type RenderAs string
 
 const (
 	RenderAsText        RenderAs = "text"
+	RenderAsDate        RenderAs = "date"
 	RenderAsDateTime    RenderAs = "date-time"
 	RenderAsVersion     RenderAs = "version"
 	RenderAsNumber      RenderAs = "number"

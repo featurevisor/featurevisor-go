@@ -182,10 +182,10 @@ func TestParseReturnsAValidationErrorThatFlattens(t *testing.T) {
 	if !errors.As(err, &failure) || failure.Schema != "signUp" {
 		t.Fatalf("parse error %v", err)
 	}
-	if err.Error() != `signUp: 2 issues. Value at "username" is required.` {
+	if err.Error() != `signUp: 2 issues. Username is required.` {
 		t.Fatalf("message %q", err.Error())
 	}
-	if messages := failure.Flatten().FieldErrors["username"]; !reflect.DeepEqual(messages, []string{`Value at "username" is required.`}) {
+	if messages := failure.Flatten().FieldErrors["username"]; !reflect.DeepEqual(messages, []string{`Username is required.`}) {
 		t.Fatalf("flattened %v", messages)
 	}
 }
@@ -477,12 +477,12 @@ func TestAnApplicationMessageThatIsNotThereIsPassedOverAsAFormsIs(t *testing.T) 
 		got = append(got, issue.Message)
 	}
 	sort.Strings(got)
-	want := []string{`Value at "password" must be at least 8 characters long (got 1).`, `Value at "username" is required.`}
+	want := []string{`Username is required.`, `Value at "password" must be at least 8 characters long (got 1).`}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("messages %v", got)
 	}
 	form := s.Get("signUp", HandleOptions{Messages: map[string]map[Code]Message{"": {CodeRequired: nothing}}})
-	if issues := form.Validate(map[string]any{"password": "long enough"}).Issues; len(issues) != 1 || issues[0].Message != `Value at "username" is required.` {
+	if issues := form.Validate(map[string]any{"password": "long enough"}).Issues; len(issues) != 1 || issues[0].Message != `Username is required.` {
 		t.Fatalf("form %v", issues)
 	}
 }
@@ -524,7 +524,7 @@ func TestACompiledNodeIsKeptForEveryHandleUntilTheDatafileChanges(t *testing.T) 
 	compiled := func() int {
 		s.store.mu.Lock()
 		defer s.store.mu.Unlock()
-		return len(s.store.compiled)
+		return len(s.store.compiled.current)
 	}
 	validate := func(name string) {
 		view := s.Get("signUp").WithInput(map[string]any{"name": name})

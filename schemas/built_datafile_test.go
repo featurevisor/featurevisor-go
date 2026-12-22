@@ -2,6 +2,7 @@ package schemas
 
 import (
 	"encoding/json"
+	"net/url"
 	"os"
 	"sort"
 	"testing"
@@ -24,6 +25,17 @@ type builtExpectations struct {
 		Issues  []map[string]any     `json:"issues"`
 	} `json:"cases"`
 	Members map[string]map[string]any `json:"members"`
+	Starts  []struct {
+		Schema         string               `json:"schema"`
+		Saved          any                  `json:"saved"`
+		Context        featurevisor.Context `json:"context"`
+		StartingValues any                  `json:"startingValues"`
+	} `json:"starts"`
+	Forms []struct {
+		Schema string      `json:"schema"`
+		Data   [][2]string `json:"data"`
+		Value  any         `json:"value"`
+	} `json:"forms"`
 }
 
 func readBuiltExpectations(t *testing.T) builtExpectations {
@@ -111,11 +123,38 @@ func TestBuiltDatafileDescribesFieldsAsJavaScriptDoes(t *testing.T) {
 	s := New(builtInstance(t, nil))
 	signUp := s.Get("signUp")
 	business := signUp.WithInput(map[string]any{"accountType": "business"})
+	bank := s.Get("payment").WithInput(map[string]any{"method": "bank", "amount": 5000, "cardToken": "a"})
+	moving := s.Get("household").WithInput(map[string]any{"moving": true})
+	membership := s.Get("membership").WithInput(map[string]any{
+		"accountType": "personal", "companyName": "Acme", "nickname": "", "seats": nil, "password": "",
+		"billing": map[string]any{"city": 5}, "guests": []any{map[string]any{"email": " "}},
+	})
+	memberBusiness := s.Get("membership").WithInput(map[string]any{
+		"accountType": "business", "companyName": " Acme ", "nickname": "  ",
+		"billing": map[string]any{"country": "nl"}, "guests": []any{map[string]any{"email": " "}},
+	})
+	booking := s.Get("booking")
+	bookingStreet := booking.WithInput(map[string]any{"street": "Markt", "guests": []any{map[string]any{"idType": "passport"}, map[string]any{}}})
+	order := s.Get("order")
+	dutchOrder := order.WithInput(map[string]any{"country": "nl", "payment": "giftCard"}, ValidateOptions{Context: featurevisor.Context{"country": "nl", "depositLimit": 500}})
 	handles := map[string]*Handle{
 		"signUp": signUp, "accountType": signUp.Field("accountType"), "displayName": signUp.Field("displayName"),
 		"taxId": signUp.Field("taxId"), "businessTaxId": business.Field("taxId"), "business": business,
 		"newsletter": signUp.Field("newsletter"), "businessNewsletter": business.Field("newsletter"),
 		"checkout": s.Get("checkout"), "register": s.Get("register"), "profile": s.Get("profile"),
+		"delivery": s.Get("delivery"), "deliveryExpress": s.Get("delivery").WithInput(map[string]any{"country": "nl", "express": true}),
+		"payment": s.Get("payment"), "paymentIban": s.Get("payment").Field("iban"), "paymentBank": bank, "paymentBankMethod": bank.Field("method"),
+		"household": s.Get("household"), "householdHoliday": s.Get("household").Field("holiday"), "householdMoving": moving,
+		"membership": membership, "membershipCompany": membership.Field("companyName"), "membershipBusiness": memberBusiness,
+		"membershipBusinessCompany": memberBusiness.Field("companyName"), "membershipGuest": memberBusiness.Field("guests.0"),
+		"booking": booking, "bookingCheckIn": booking.Field("checkIn"), "bookingStreet": bookingStreet,
+		"bookingStreetCity": bookingStreet.Field("city"), "bookingStreetGuest": bookingStreet.Field("guests.0"),
+		"subscription": s.Get("subscription"), "subscriptionReader": s.Get("subscription").Field("readers[]"),
+		"subscriptionNotify": s.Get("subscription").Field("notify"),
+		"order":              order, "dutchOrder": dutchOrder, "dutchOrderKind": dutchOrder.Field("documentKind"),
+	}
+	if len(handles) != len(members) {
+		t.Fatalf("the fixture describes %d handles, and the test builds %d", len(members), len(handles))
 	}
 	for name, handle := range handles {
 		wanted := members[name]
@@ -165,6 +204,76 @@ func TestBuiltDatafileDescribesFieldsAsJavaScriptDoes(t *testing.T) {
 		}
 		if canonical(options) != canonical(wanted["options"]) {
 			t.Fatalf("%s options %v, expected %v", name, canonical(options), canonical(wanted["options"]))
+		}
+		var hash any
+		if handle.Hash() != "" {
+			hash = handle.Hash()
+		}
+		if canonical(hash) != canonical(wanted["hash"]) {
+			t.Fatalf("%s hash %v, expected %v", name, hash, wanted["hash"])
+		}
+		dependents := map[string]any{}
+		for _, read := range handle.Reads() {
+			dependents[read] = sortedTexts(append([]string{}, handle.Dependents(read)...))
+		}
+		wantedDependents := map[string]any{}
+		for read, list := range wanted["dependents"].(map[string]any) {
+			texts := []string{}
+			for _, item := range list.([]any) {
+				texts = append(texts, item.(string))
+			}
+			wantedDependents[read] = sortedTexts(texts)
+		}
+		if canonical(dependents) != canonical(wantedDependents) {
+			t.Fatalf("%s dependents %v, expected %v", name, canonical(dependents), canonical(wantedDependents))
+		}
+		progress := handle.Progress()
+		if canonical(map[string]any{"required": progress.Required, "missing": progress.Missing}) != canonical(wanted["progress"]) {
+			t.Fatalf("%s progress %v, expected %v", name, progress, wanted["progress"])
+		}
+		if handle.Excluded() != wanted["excluded"] {
+			t.Fatalf("%s excluded %v, expected %v", name, handle.Excluded(), wanted["excluded"])
+		}
+		if canonical(handle.StartingValues(nil)) != canonical(wanted["startingValues"]) {
+			t.Fatalf("%s starting values %v, expected %v", name, canonical(handle.StartingValues(nil)), canonical(wanted["startingValues"]))
+		}
+		if canonical(handle.Payload()) != canonical(wanted["payload"]) {
+			t.Fatalf("%s payload %v, expected %v", name, canonical(handle.Payload()), canonical(wanted["payload"]))
+		}
+	}
+}
+
+func TestBuiltDatafileStartsFormsAsJavaScriptDoes(t *testing.T) {
+	expected := readBuiltExpectations(t)
+	for _, testCase := range expected.Starts {
+		s := New(builtInstance(t, nil))
+		var saved any
+		var before string
+		if testCase.Saved != nil {
+			saved = testCase.Saved
+			before = canonical(saved)
+		}
+		actual := s.Get(testCase.Schema).StartingValues(saved, ValidateOptions{Context: testCase.Context})
+		if canonical(actual) != canonical(testCase.StartingValues) {
+			t.Fatalf("%s %v starts with\nactual:   %v\nexpected: %v", testCase.Schema, before, canonical(actual), canonical(testCase.StartingValues))
+		}
+		if saved != nil && canonical(saved) != before {
+			t.Fatalf("%s changed the saved value to %v", testCase.Schema, canonical(saved))
+		}
+	}
+}
+
+func TestBuiltDatafileReadsFormDataAsJavaScriptDoes(t *testing.T) {
+	expected := readBuiltExpectations(t)
+	for _, testCase := range expected.Forms {
+		s := New(builtInstance(t, nil))
+		data := url.Values{}
+		for _, pair := range testCase.Data {
+			data.Add(pair[0], pair[1])
+		}
+		actual := s.Get(testCase.Schema).FromFormData(data)
+		if canonical(actual) != canonical(testCase.Value) {
+			t.Fatalf("%s %v reads as\nactual:   %v\nexpected: %v", testCase.Schema, testCase.Data, canonical(actual), canonical(testCase.Value))
 		}
 	}
 }

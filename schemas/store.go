@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"regexp"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"sync"
+	"sync/atomic"
 
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
 )
@@ -20,6 +23,62 @@ const moduleName = "@featurevisor/schemas"
 // a reused address only registers without the name.
 var named sync.Map
 
+// memo keeps what was made for a key, in two generations: a new datafile makes the current map the
+// previous one, and a hit there moves back, so what a datafile leaves alone survives it, and what two
+// datafiles leave unused goes. Go has no weak maps to let go of the nodes of a datafile nobody holds,
+// and an entry keeps the node its address names, so that address stays its own. A store's lock guards it.
+type memo[K comparable, V any] struct {
+	current  map[K]V
+	previous map[K]V
+}
+
+func (m *memo[K, V]) get(key K) (V, bool) {
+	if value, found := m.current[key]; found {
+		return value, true
+	}
+	value, found := m.previous[key]
+	if found {
+		m.put(key, value)
+	}
+	return value, found
+}
+
+func (m *memo[K, V]) put(key K, value V) {
+	if m.current == nil {
+		m.current = map[K]V{}
+	}
+	m.current[key] = value
+}
+
+func (m *memo[K, V]) rotate() {
+	m.previous, m.current = m.current, nil
+}
+
+// nodeMemo keeps a value for each node object, by the node's identity.
+type nodeMemo[V any] struct{ memo[uintptr, V] }
+
+type mutationKey struct {
+	node uintptr
+	id   string
+}
+
+// mutatedNode is a node's rules under the mutations an id names, or why they cannot be had.
+type mutatedNode struct {
+	source node
+	rules  node
+	err    error
+}
+
+// mutatedMemo keeps a node's rules for each id of matching mutations.
+type mutatedMemo struct{ memo[mutationKey, mutatedNode] }
+
+// useNode is the schema a reference with overrides leads to, as the reference has it.
+type useNode struct {
+	reference node
+	target    node
+	node      node
+}
+
 // store is what a Schemas instance reads through its Featurevisor instance: the
 // module API, and schemas compiled by the entry the datafile holds, so a
 // datafile that changes one compiles it again and references resolve at call time.
@@ -32,17 +91,16 @@ type store struct {
 	forget featurevisor.Unsubscribe
 
 	mu sync.Mutex
-	// compiled holds each node's validator, for every handle of the instance, by the node's identity.
-	// The node is kept beside it, so the address it is found by stays its own, and a new datafile drops
-	// them after two datafiles, since Go has no weak maps to let go of the nodes of a datafile nobody holds.
-	compiled map[uintptr]compiledNode
+	// compiled holds each node's validator, for every handle of the instance.
+	compiled nodeMemo[compiledNode]
 	// mutated holds a node's rules under the mutations an id names, so a view's nodes are the same maps
 	// from one call to the next, and their validators are found again.
-	mutated map[mutationKey]mutatedNode
-	// previousCompiled and previousMutated are the generation before the last datafile. A hit there moves
-	// to the current maps, so what a datafile leaves alone survives it, and what two datafiles leave unused goes.
-	previousCompiled map[uintptr]compiledNode
-	previousMutated  map[mutationKey]mutatedNode
+	mutated mutatedMemo
+	// uses holds what each reference with overrides leads to, and known what each oneOf's branches came to.
+	uses  nodeMemo[useNode]
+	known nodeMemo[*knownVariants]
+	// facts are what each schema's rules say of it, worked out once per datafile.
+	facts map[string]*schemaFacts
 	// reported and revision hold what was said for the datafile of revision, dropped for a new one.
 	reported map[string]bool
 	revision string
@@ -61,21 +119,11 @@ type compiledNode struct {
 	valid any
 }
 
-type mutatedNode struct {
-	source node
-	rules  node
-}
-
-type mutationKey struct {
-	node uintptr
-	id   string
-}
-
 func newStore(f *featurevisor.Featurevisor) *store {
 	if f == nil {
 		panic("schemas need a Featurevisor instance")
 	}
-	s := &store{f: f, compiled: map[uintptr]compiledNode{}, mutated: map[mutationKey]mutatedNode{}, reported: map[string]bool{}}
+	s := &store{f: f, reported: map[string]bool{}, facts: map[string]*schemaFacts{}}
 	address := reflect.ValueOf(f).Pointer()
 	_, taken := named.LoadOrStore(address, true)
 	name := ""
@@ -106,9 +154,11 @@ func newStore(f *featurevisor.Featurevisor) *store {
 	s.api = *api
 	s.forget = f.On(featurevisor.EventNameDatafileSet, func(featurevisor.EventDetails) {
 		s.mu.Lock()
-		s.previousCompiled, s.previousMutated = s.compiled, s.mutated
-		s.compiled = map[uintptr]compiledNode{}
-		s.mutated = map[mutationKey]mutatedNode{}
+		s.compiled.rotate()
+		s.mutated.rotate()
+		s.uses.rotate()
+		s.known.rotate()
+		s.facts = map[string]*schemaFacts{}
 		s.mu.Unlock()
 	})
 	return s
@@ -186,12 +236,7 @@ func (s *store) compiledNode(value any) compiledNode {
 	}
 	address := identity(object)
 	s.mu.Lock()
-	cached, found := s.compiled[address]
-	if !found {
-		if cached, found = s.previousCompiled[address]; found {
-			s.compiled[address] = cached
-		}
-	}
+	cached, found := s.compiled.get(address)
 	s.mu.Unlock()
 	if found {
 		return cached
@@ -201,7 +246,7 @@ func (s *store) compiledNode(value any) compiledNode {
 		compiled.valid = EvaluationDetails{Valid: true, Hash: hash, Issues: noIssues}
 	}
 	s.mu.Lock()
-	s.compiled[address] = compiled
+	s.compiled.put(address, compiled)
 	s.mu.Unlock()
 	return compiled
 }
@@ -210,25 +255,52 @@ func (s *store) compiledNode(value any) compiledNode {
 func (s *store) rules(object node, id string) (node, error) {
 	key := mutationKey{node: identity(object), id: id}
 	s.mu.Lock()
-	cached, found := s.mutated[key]
-	if !found {
-		if cached, found = s.previousMutated[key]; found {
-			s.mutated[key] = cached
-		}
-	}
+	cached, found := s.mutated.get(key)
 	s.mu.Unlock()
 	if found {
-		return cached.rules, nil
+		return cached.rules, cached.err
 	}
 	rules, err := mutatedRules(object, id)
-	if err != nil {
-		return nil, err
-	}
 	s.mu.Lock()
-	s.mutated[key] = mutatedNode{source: object, rules: rules}
+	s.mutated.put(key, mutatedNode{source: object, rules: rules, err: err})
 	s.mu.Unlock()
-	return rules, nil
+	return rules, err
 }
+
+// use gives the schema a reference with overrides leads to, made once while it leads to the same schema.
+func (s *store) use(reference node, target node, build func() node) node {
+	address := identity(reference)
+	s.mu.Lock()
+	cached, found := s.uses.get(address)
+	s.mu.Unlock()
+	if found && identity(cached.target) == identity(target) {
+		return cached.node
+	}
+	made := useNode{reference: reference, target: target, node: build()}
+	s.mu.Lock()
+	s.uses.put(address, made)
+	s.mu.Unlock()
+	return made.node
+}
+
+// variants gives what a oneOf's branches came to, made again once a branch leads to another schema.
+func (s *store) variants(object node, valid func(*knownVariants) bool, build func() *knownVariants) *knownVariants {
+	address := identity(object)
+	s.mu.Lock()
+	cached, found := s.known.get(address)
+	s.mu.Unlock()
+	if found && valid(cached) {
+		return cached
+	}
+	made := build()
+	s.mu.Lock()
+	s.known.put(address, made)
+	s.mu.Unlock()
+	return made
+}
+
+// pattern gives a pattern compiled once, or nil when it does not compile.
+func (s *store) pattern(source string) *regexp.Regexp { return compilePattern(source) }
 
 // resolve gives the schema's node and validator, compiled once per entry. Compiling reads only the
 // nodes of the schemas it references, so a schema that references itself compiles.
@@ -250,10 +322,22 @@ func (s *store) resolveRoot(key string) (compiledNode, bool) {
 // and its conditions read the context they leave. Conditions read through the SDK, so a segment means in
 // a schema what it means in a flag. Nothing is observed, for what answers nothing on its own, such as a
 // field's description.
-func (s *store) read(schema string, context featurevisor.Context, body func(context featurevisor.Context, match matcher)) {
+func (s *store) read(schema string, context featurevisor.Context, body func(given access)) {
 	s.api.Read(featurevisor.PackageEvaluationRequest{Type: "schema", Key: schema, Context: context}, func(scope featurevisor.PackageEvaluationScope) {
-		body(scope.Context, matcherOf(scope))
+		body(accessOf(scope))
 	})
+}
+
+// access is what a schema's package evaluation gives: the context its modules leave, a matcher for its
+// conditions and a reader for what keywords read, all answering in the evaluation's one session.
+type access struct {
+	context featurevisor.Context
+	match   matcher
+	scope   featurevisor.PackageEvaluationScope
+}
+
+func accessOf(scope featurevisor.PackageEvaluationScope) access {
+	return access{context: scope.Context, match: matcherOf(scope), scope: scope}
 }
 
 // evaluate runs the body in the schema's evaluation, through every module phase, as read does and then
@@ -262,7 +346,7 @@ func (s *store) read(schema string, context featurevisor.Context, body func(cont
 // dependency cycle, makes the answer error, and the scope's Err tells the body so, which stops wording
 // issues then. A panic of the application's own code in the body, such as a translator's, fails the
 // evaluation and reaches the caller once modules have seen it fail, unless a condition had already failed it.
-func (s *store) evaluate(schema string, context featurevisor.Context, body func(scope featurevisor.PackageEvaluationScope, match matcher) featurevisor.PackageAnswer) featurevisor.EvaluationReason {
+func (s *store) evaluate(schema string, context featurevisor.Context, body func(given access) featurevisor.PackageAnswer) featurevisor.EvaluationReason {
 	// thrown is the application's own panic, if one is to reach the caller: one variable, so the
 	// callback captures no more than it must.
 	var thrown *applicationPanic
@@ -280,7 +364,7 @@ func (s *store) evaluate(schema string, context featurevisor.Context, body func(
 			}
 			err = failure
 		}()
-		answer = body(scope, matcherOf(scope))
+		answer = body(accessOf(scope))
 		completed = true
 		return answer, nil
 	})
@@ -368,58 +452,56 @@ func (s *store) once(id string) bool {
 	return true
 }
 
-func (s *store) unsupportedPattern(pattern string) {
-	if !s.once("pattern " + pattern) {
+// fail says once per datafile why a schema fails values closed, as an error diagnostic. A limit left out
+// by ifMissing is the exception: every validation that runs without one says so at debug, for
+// telemetry that counts them.
+func (s *store) fail(failed failure) {
+	name := quote(failed.schema)
+	if failed.code == "schema_read_skipped" {
+		s.api.ReportDiagnostic(featurevisor.FeaturevisorDiagnostic{
+			Level:   featurevisor.LogLevelDebug,
+			Code:    failed.code,
+			Message: fmt.Sprintf("Schema %s validated without %s, since %s has no value.", name, failed.keyword, failed.read),
+			Details: map[string]interface{}{"schemaKey": failed.schema, "keyword": failed.keyword, "read": failed.read},
+		})
 		return
 	}
-	s.api.ReportDiagnostic(featurevisor.FeaturevisorDiagnostic{
-		Level:   featurevisor.LogLevelError,
-		Code:    "schema_pattern_unsupported",
-		Message: "Pattern " + quote(pattern) + " does not compile in Go, so it fails every value.",
-		Details: map[string]interface{}{"pattern": pattern},
-	})
-}
-
-func (s *store) mutationFailed(schema string, err error) {
-	if !s.once("mutation " + schema) {
-		return
-	}
-	s.api.ReportDiagnostic(featurevisor.FeaturevisorDiagnostic{
-		Level:         featurevisor.LogLevelError,
-		Code:          "schema_mutation_error",
-		Message:       fmt.Sprintf("A mutation of schema %s cannot be applied, so the rules it changes fail every value.", quote(schema)),
-		OriginalError: err,
-		Details:       map[string]interface{}{"schemaKey": schema},
-	})
-}
-
-// referenceTooDeep reports, once per datafile, a value nested more references deep than the limit.
-func (s *store) referenceTooDeep(schema string) {
-	if !s.once("depth " + schema) {
-		return
-	}
-	s.api.ReportDiagnostic(featurevisor.FeaturevisorDiagnostic{
-		Level:   featurevisor.LogLevelError,
-		Code:    "schema_reference_depth",
-		Message: fmt.Sprintf("Schema %s fails the value closed, since the value is nested more than %d references deep.", quote(schema), maxReferenceDepth),
-		Details: map[string]interface{}{"schemaKey": schema},
-	})
-}
-
-// checkFailed reports, once per schema and check key and datafile, a check in code or an option
-// source's lookup that panicked or returned an error, which fails the value it checks closed.
-func (s *store) checkFailed(schema string, check string, path string, err error) {
-	id, _ := json.Marshal([]string{"check", schema, check})
+	// A pattern fails alike in every schema, so it is reported once whichever carries it.
+	id, _ := json.Marshal([]string{failed.code, failed.schema, failed.pattern, failed.check, failed.keyword, failed.format, failed.read})
 	if !s.once(string(id)) {
 		return
 	}
-	s.api.ReportDiagnostic(featurevisor.FeaturevisorDiagnostic{
-		Level:         featurevisor.LogLevelError,
-		Code:          "schema_check_error",
-		Message:       fmt.Sprintf("Check %s of schema %s threw or rejected, so the value it checks fails closed.", quote(check), quote(schema)),
-		OriginalError: err,
-		Details:       map[string]interface{}{"schemaKey": schema, "check": check, "path": path},
-	})
+	diagnostic := featurevisor.FeaturevisorDiagnostic{Level: featurevisor.LogLevelError, Code: failed.code, OriginalError: failed.err}
+	switch failed.code {
+	case "schema_pattern_unsupported":
+		diagnostic.Message = "Pattern " + quote(failed.pattern) + " does not compile in Go, so it fails every value."
+		diagnostic.Details = map[string]interface{}{"pattern": failed.pattern}
+	case "schema_mutation_error":
+		diagnostic.Message = fmt.Sprintf("A mutation of schema %s cannot be applied, so the rules it changes fail every value.", name)
+		diagnostic.Details = map[string]interface{}{"schemaKey": failed.schema}
+	case "schema_check_error":
+		diagnostic.Message = fmt.Sprintf("Check %s of schema %s threw or rejected, so the value it checks fails closed.", quote(failed.check), name)
+		diagnostic.Details = map[string]interface{}{"schemaKey": failed.schema, "check": failed.check, "path": failed.path}
+	case "schema_keyword_unsupported":
+		what := "keyword " + quote(failed.keyword)
+		details := map[string]interface{}{"schemaKey": failed.schema, "keyword": failed.keyword}
+		if failed.format != "" {
+			what = "format " + quote(failed.format)
+			details["format"] = failed.format
+		}
+		diagnostic.Message = fmt.Sprintf("Schema %s uses %s, which this release of the schemas package does not read, so the values it applies to fail closed. Upgrade the package, or keep the keyword out of what this application's target delivers.", name, what)
+		diagnostic.Details = details
+	case "schema_read_missing":
+		diagnostic.Message = fmt.Sprintf("Keyword %s of schema %s reads %s, which has no value, so the values it applies to fail closed. Give it one, or say what the keyword does without it with ifMissing.", failed.keyword, name, failed.read)
+		diagnostic.Details = map[string]interface{}{"schemaKey": failed.schema, "keyword": failed.keyword, "read": failed.read}
+	case "schema_read_invalid":
+		diagnostic.Message = fmt.Sprintf("Keyword %s of schema %s reads %s, whose value it cannot use, so the values it applies to fail closed.", failed.keyword, name, failed.read)
+		diagnostic.Details = map[string]interface{}{"schemaKey": failed.schema, "keyword": failed.keyword, "read": failed.read}
+	default:
+		diagnostic.Message = fmt.Sprintf("Schema %s fails the value closed, since the value is nested more than %d references deep.", name, maxReferenceDepth)
+		diagnostic.Details = map[string]interface{}{"schemaKey": failed.schema}
+	}
+	s.api.ReportDiagnostic(diagnostic)
 }
 
 // reportMissing reports schema_not_found once per key and datafile.
@@ -435,6 +517,69 @@ func (s *store) reportMissing(key string) {
 	})
 }
 
+// schemaFacts are what a schema's rules say of it, each worked out once per datafile and read without a lock.
+type schemaFacts struct {
+	values, input, always, context fact
+}
+
+// fact is one answer: unknown, or no or yes.
+type fact struct{ state atomic.Int32 }
+
+func (f *fact) get(work func() bool) bool {
+	if state := f.state.Load(); state != 0 {
+		return state == 2
+	}
+	found := work()
+	if found {
+		f.state.Store(2)
+	} else {
+		f.state.Store(1)
+	}
+	return found
+}
+
+// factsOf gives what a schema's rules say of it, which a new datafile makes again.
+func (s *store) factsOf(key string) *schemaFacts {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	facts := s.facts[key]
+	if facts == nil {
+		facts = &schemaFacts{}
+		s.facts[key] = facts
+	}
+	return facts
+}
+
+// readsValues reports whether a schema's keywords read values, at any node and through references, so its description follows the context.
+func (s *store) readsValues(key string) bool {
+	return s.factsOf(key).values.get(func() bool { return readsValues(s.entry(key), s) })
+}
+
+// readsInput reports whether a schema can read a value otherwise than as given: an excluded field, a blank one or trimmed text.
+func (s *store) readsInput(key string) bool {
+	return s.factsOf(key).input.get(func() bool { return readsInput(s.entry(key), s) })
+}
+
+// alwaysChanges reports whether a schema has mutations that always apply, which a handle outside a view describes it with.
+func (s *store) alwaysChanges(key string) bool {
+	return s.factsOf(key).always.get(func() bool { return alwaysChanges(s.entry(key), s) })
+}
+
+// followsContext reports whether what a schema says or accepts follows the context, through what its rules read.
+func (s *store) followsContext(key string) bool {
+	return s.factsOf(key).context.get(func() bool { return followsContext(s.entry(key), s) })
+}
+
+// contextualVersion is version, and with the context for a schema whose rules read it, for what renders with the schema.
+func (s *store) contextualVersion(key string) any {
+	version := s.version(key)
+	text, isText := version.(string)
+	if !isText || !s.followsContext(key) {
+		return version
+	}
+	return text + " " + strconv.FormatUint(s.contextVersion(), 10)
+}
+
 // stringItems are the items of an array without items, which are strings, as one node, so its validator is kept.
 var stringItems = node{"type": "string"}
 
@@ -443,10 +588,18 @@ type location struct {
 	node   any
 	mpath  []string
 	scopes []scope
-	// value is the field's value in a view's values.
+	// value is the field's value in a view's values, or absent where there is none.
 	value any
 	// required is whether the object the field sits in requires it, after that object's mutations in a view.
 	required bool
+	// dependentOn is the key beside the field, in a view's values, that brings it along through dependentRequired.
+	dependentOn string
+	// around is the object the field sits in, in a view's values.
+	around any
+	// excluded is whether the field, or one it sits in, is excluded.
+	excluded bool
+	// open is whether the path names no one value, outside a view or past [] or *, so any variant can be there.
+	open bool
 }
 
 type adjustFunc func(node any, value any) any
@@ -456,22 +609,33 @@ type walk struct {
 	value  any
 	from   int
 	adjust adjustFunc
+	// open is whether it has no values, and only applies the mutations that always do.
+	open bool
 }
 
-// locate follows a path from a node, through references, properties, array
-// items and the values an open object allows. It stops at oneOf, and gives
-// false for a path the schema does not describe. In a view, each node on the
-// way, and each schema it references, has its matching mutations applied for
+// hasField reports whether an object lists a field.
+func hasField(object node, key string) bool {
+	_, found := asMap(object["properties"])[key]
+	return found
+}
+
+// locate follows a path from a node, through references, properties, array items and the values an
+// open object allows. It stops at oneOf, and gives false for a path the schema does not describe. In a
+// view, each node on the way, and each schema it references, has its matching mutations applied for
 // the value there.
-func locate(resolve resolver, root any, steps []step, mpathStart []string, scopesStart []scope, w *walk) (location, bool) {
+func locate(resolve resolver, root any, steps []step, start lookup, w *walk) (location, bool) {
 	current := root
-	var value any
+	var value any = absent
 	if w != nil {
 		value = w.value
 	}
 	required := false
-	mpath := append([]string{}, mpathStart...)
-	scopes := append([]scope{}, scopesStart...)
+	dependentOn := ""
+	var around any
+	excluded := false
+	open := w == nil || w.open
+	mpath := append([]string{}, start.mpath...)
+	scopes := append([]scope{}, start.scopes...)
 
 	for index, s := range steps {
 		inView := w != nil && index >= w.from
@@ -480,6 +644,7 @@ func locate(resolve resolver, root any, steps []step, mpathStart []string, scope
 			adjust = w.adjust
 		}
 		required = false
+		dependentOn = ""
 		// The node's messages, then those of each schema it references, at the same depth.
 		seen := map[string]bool{}
 		resolved := current
@@ -487,15 +652,45 @@ func locate(resolve resolver, root any, steps []step, mpathStart []string, scope
 			resolved = adjust(current, value)
 		}
 		var object node
-		for {
+		for turns := 0; ; turns++ {
 			object = asMap(resolved)
-			if object == nil {
+			if object == nil || turns > 4*maxReferenceDepth {
 				return location{}, false
 			}
 			if messages := asMap(object["messages"]); messages != nil {
 				scopes = append(scopes, scope{messages: messages, base: len(mpath)})
 			}
 			key, isReference := asString(object["schema"])
+			var variant node
+			if !isReference {
+				variant = variantFor(object, value, resolve)
+			}
+			if variant != nil && s.kind == stepKey && !hasField(variant, s.key) {
+				if other := variantWith(object, s.key, resolve); other != nil && hasField(other, s.key) {
+					variant = other
+					// In a view, a field of a variant the value does not say it is does not apply.
+					excluded = excluded || (inView && !open)
+				}
+			}
+			// An object that can be null has the fields of its other branch.
+			var inner any
+			if variant != nil {
+				inner = variant
+			} else if !isReference {
+				if branch := nullableOf(object, resolve); branch != nil {
+					inner = branch
+				}
+			}
+			if inner != nil {
+				resolved = inner
+				if adjust != nil {
+					resolved = adjust(inner, value)
+				}
+				continue
+			}
+			if _, isOneOf := asList(object["oneOf"]); isOneOf {
+				return location{}, false
+			}
 			if !isReference {
 				break
 			}
@@ -503,14 +698,14 @@ func locate(resolve resolver, root any, steps []step, mpathStart []string, scope
 				return location{}, false
 			}
 			seen[key] = true
-			target := resolve.node(key)
+			target := referenceOf(object, resolve)
+			if target == nil {
+				return location{}, false
+			}
 			resolved = target
 			if adjust != nil {
 				resolved = adjust(target, value)
 			}
-		}
-		if _, isList := asList(object["oneOf"]); isList {
-			return location{}, false
 		}
 
 		switch s.kind {
@@ -524,8 +719,19 @@ func locate(resolve resolver, root any, steps []step, mpathStart []string, scope
 					}
 				}
 			}
+			if !required && asMap(object["dependentRequired"]) != nil {
+				for _, need := range requiredKeys(object, value) {
+					if need.key == s.key {
+						required = true
+						if need.brought {
+							dependentOn = need.dependent
+						}
+					}
+				}
+			}
 			if property, found := properties[s.key]; found {
 				current = property
+				excluded = excluded || isExcluded(property)
 				mpath = append(mpath, s.key)
 			} else if additional := asMap(object["additionalProperties"]); additional != nil {
 				current = additional
@@ -534,7 +740,8 @@ func locate(resolve resolver, root any, steps []step, mpathStart []string, scope
 				return location{}, false
 			}
 			if inView {
-				value = asMap(value)[s.key]
+				around = value
+				value = valueAt1(value, s.key)
 			}
 		case stepValues:
 			additional := asMap(object["additionalProperties"])
@@ -544,8 +751,10 @@ func locate(resolve resolver, root any, steps []step, mpathStart []string, scope
 			current = additional
 			mpath = append(mpath, "*")
 			// * names no one value.
+			open = true
 			if inView {
-				value = nil
+				around = value
+				value = absent
 			}
 		default:
 			// An index or []: every item of an array is described alike.
@@ -558,15 +767,24 @@ func locate(resolve resolver, root any, steps []step, mpathStart []string, scope
 				current = stringItems
 			}
 			mpath = append(mpath, "[]")
+			open = open || s.kind == stepItems
 			if inView {
 				list, _ := asList(value)
 				if s.kind == stepIndex && s.index < len(list) {
 					value = list[s.index]
 				} else {
-					value = nil
+					value = absent
 				}
 			}
 		}
 	}
-	return location{node: current, mpath: mpath, scopes: scopes, value: value, required: required}, true
+	return location{node: current, mpath: mpath, scopes: scopes, value: value, required: required, dependentOn: dependentOn, around: around, excluded: excluded, open: open}, true
+}
+
+// valueAt1 gives a map's value for a key, or absent where it has none, which differs from null.
+func valueAt1(value any, key string) any {
+	if found, ok := asMap(value)[key]; ok {
+		return found
+	}
+	return absent
 }

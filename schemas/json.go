@@ -3,10 +3,12 @@ package schemas
 import (
 	"encoding/json"
 	"math"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // node is a schema node as the datafile holds it.
@@ -333,4 +335,126 @@ func sortedKeys(object map[string]any) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// objectKey names a map or a list by where it lives, so a value nobody changes is found again by
+// identity, as a map keyed by an object would in JavaScript. Whoever keeps one keeps the value too,
+// so the address stays its own.
+type objectKey struct {
+	pointer uintptr
+	length  int
+}
+
+// objectKeyOf gives the key of a map or a list, and false for any other value.
+func objectKeyOf(value any) (objectKey, bool) {
+	switch v := value.(type) {
+	case map[string]any:
+		return objectKey{pointer: reflect.ValueOf(v).Pointer()}, true
+	case []any:
+		if len(v) == 0 {
+			// Every empty list is the same one, and reads the same.
+			return objectKey{}, true
+		}
+		return objectKey{pointer: uintptr(unsafe.Pointer(&v[0])), length: len(v)}, true
+	}
+	return objectKey{}, false
+}
+
+// identical reports whether two values are one and the same: a map or a list by identity, and any
+// other value by what it is, as Object.is says.
+func identical(first any, second any) bool {
+	if key, isObject := objectKeyOf(first); isObject {
+		other, otherIsObject := objectKeyOf(second)
+		if !otherIsObject {
+			return false
+		}
+		_, firstIsMap := first.(map[string]any)
+		_, secondIsMap := second.(map[string]any)
+		return key == other && firstIsMap == secondIsMap
+	}
+	if _, isObject := objectKeyOf(second); isObject {
+		return false
+	}
+	if a, ok := first.(float64); ok {
+		b, ok := second.(float64)
+		return ok && (a == b || (a != a && b != b))
+	}
+	if first == nil || second == nil {
+		return first == nil && second == nil
+	}
+	if !reflect.TypeOf(first).Comparable() || !reflect.TypeOf(second).Comparable() {
+		return false
+	}
+	return first == second
+}
+
+// child gives a map's value for a key, or nil for anything else.
+func child(value any, key string) any {
+	return asMap(value)[key]
+}
+
+// has reports whether a value is a map with the key, a null value included.
+func has(value any, key string) bool {
+	_, found := asMap(value)[key]
+	return found
+}
+
+// merged copies each map's keys onto a new map, in order, so a later one wins. Anything that is not a map is passed over.
+func merged(sources ...any) map[string]any {
+	result := map[string]any{}
+	for _, source := range sources {
+		for key, value := range asMap(source) {
+			result[key] = value
+		}
+	}
+	return result
+}
+
+// textOf gives a value as text that two values share when same calls them the same, so a repeat in
+// a long list is found in one pass over it. A value nested deeper than maxValueDepth is written as
+// "deep" from there, so two such values count as the same: a repeat is reported rather than missed,
+// and no value, however it was built, can make the walk run out of stack.
+func textOf(value any) string {
+	var out strings.Builder
+	writeText(&out, value, 0)
+	return out.String()
+}
+
+func writeText(out *strings.Builder, value any, depth int) {
+	if depth > maxValueDepth {
+		out.WriteString("deep")
+		return
+	}
+	switch v := value.(type) {
+	case []any:
+		out.WriteByte('[')
+		for index, item := range v {
+			if index > 0 {
+				out.WriteByte(',')
+			}
+			writeText(out, item, depth+1)
+		}
+		out.WriteByte(']')
+	case map[string]any:
+		out.WriteByte('{')
+		for index, key := range sortedKeys(v) {
+			if index > 0 {
+				out.WriteByte(',')
+			}
+			out.WriteString(quote(key))
+			out.WriteByte(':')
+			writeText(out, v[key], depth+1)
+		}
+		out.WriteByte('}')
+	case string:
+		out.WriteString(quote(v))
+	case nil:
+		out.WriteString("null")
+	default:
+		if n, ok := number(value); ok {
+			out.WriteString(numberText(n))
+			return
+		}
+		out.WriteString(stringify(value))
+	}
 }

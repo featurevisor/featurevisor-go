@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"reflect"
+	"strconv"
 	"sync"
 
 	featurevisor "github.com/featurevisor/featurevisor-go/v4"
@@ -25,7 +27,7 @@ type Handle struct {
 	mu       sync.Mutex
 	handles  map[string]*Handle
 	compiled *compiledField
-	memo     *memo
+	derived  *derivedMembers
 }
 
 // view is a view's input and context, and the depth of the handle WithInput was called on, where the input sits.
@@ -33,22 +35,49 @@ type view struct {
 	values  any
 	context featurevisor.Context
 	from    int
+
+	mu sync.Mutex
+	// shared is what every handle of the view shares, until the datafile or the context changes.
+	shared *viewShared
+}
+
+type viewShared struct {
+	entry    uintptr
+	version  string
+	adjusted *adjusted
+	// read is the values as the rules read them, once a handle has asked.
+	read    any
+	hasRead bool
 }
 
 type compiledField struct {
 	version  any
 	validate validator
-	node     any
-	lookup   lookup
-	required bool
+	location location
 }
 
-type memo struct {
+// derivedMembers are the members a handle derives from its node, kept until the datafile, or a
+// view's context, changes: the node, in a view resolved, and what was made from it.
+type derivedMembers struct {
 	version  any
 	revision string
-	// context is, in a view, the count of context and sticky changes the memo was made at.
+	// context is, in a view, the count of context and sticky changes the members were made at.
 	context uint64
-	made    map[string]any
+
+	once      sync.Once
+	described described
+	found     bool
+	mu        sync.Mutex
+	made      map[string]any
+}
+
+// described is what a handle describes: its node, in a view resolved, and where its field stands.
+type described struct {
+	node     any
+	required bool
+	excluded bool
+	// value is the field's value in a view, as the rules read it, or absent.
+	value any
 }
 
 func newHandle(schemas *Schemas, key string, options *HandleOptions, steps []step, v *view) *Handle {
@@ -84,7 +113,10 @@ func contextOf(options []ValidateOptions) featurevisor.Context {
 
 // Validate validates a value: maps, slices and primitives as encoding/json
 // decodes them, or anything encoding/json can encode, such as a request struct.
-// Checks in code are waited for, without a deadline.
+// Checks in code are waited for, without a deadline. The result's Value is the
+// value as the rules read it: one they read as it is comes back as it was given,
+// a request struct included, and one they change comes back as the maps and
+// lists the package works with, since the value given never changes.
 func (h *Handle) Validate(value any, options ...ValidateOptions) Result {
 	result, _ := h.ValidateContext(context.Background(), value, options...)
 	return result
@@ -95,16 +127,36 @@ func (h *Handle) Validate(value any, options ...ValidateOptions) Result {
 func (h *Handle) ValidateContext(ctx context.Context, value any, options ...ValidateOptions) (Result, error) {
 	input := plain(value)
 	given := contextOf(options)
+	// A field validated alone, as form libraries' field validators do, is absent without a value.
+	if value == nil && len(h.steps) > 0 {
+		input = absent
+	}
 	// The rules run in the schema's evaluation, and checks in code after it.
-	r, at, found := h.answered(given, input)
+	r, at, found, read := h.answered(given, input)
 	if !found {
 		return Result{Value: value, Issues: r.issues}, nil
 	}
+	answer := h.given(value, input, read)
 	checks := h.checks()
 	if len(checks) == 0 {
+		if len(r.issues) == 0 {
+			return Result{Value: answer}, nil
+		}
 		return Result{Value: value, Issues: r.issues}, nil
 	}
-	return h.runChecks(ctx, value, input, given, r, at, checks)
+	return h.runChecks(ctx, value, answer, given, r, at, checks)
+}
+
+// given gives what a value that passed answers with: the value as it was given where the rules read
+// all of it as it is, and otherwise what they read.
+func (h *Handle) given(value any, input any, read any) any {
+	if read == absent {
+		return nil
+	}
+	if identical(read, input) {
+		return value
+	}
+	return read
 }
 
 // IsValid reports whether a value passes.
@@ -112,13 +164,13 @@ func (h *Handle) IsValid(value any, options ...ValidateOptions) bool {
 	return h.Validate(value, options...).Valid()
 }
 
-// Parse returns the value, or a *ValidationError with the issues found.
+// Parse returns the value as the rules read it, or a *ValidationError with the issues found.
 func (h *Handle) Parse(value any, options ...ValidateOptions) (any, error) {
 	result := h.Validate(value, options...)
 	if !result.Valid() {
 		return nil, &ValidationError{Schema: h.key, Issues: result.Issues}
 	}
-	return value, nil
+	return result.Value, nil
 }
 
 // contextFor gives the context a call evaluates with: a view's, with one given to the call merged over it.
@@ -137,22 +189,30 @@ func (h *Handle) contextFor(given featurevisor.Context) featurevisor.Context {
 }
 
 // run gives a run that reports with the handle's messages and the application's, and answers conditions with match.
-func (h *Handle) run(context featurevisor.Context, match matcher) *run {
+func (h *Handle) run(given access) *run {
+	s := h.store()
+	context := given.context
 	info := &MessageInfo{make: func() featurevisor.Context { return context }}
-	return &run{
+	r := &run{
 		schema:    h.key,
 		sources:   sources{form: h.formMessages, app: h.schemas.options.Messages, info: info},
 		translate: h.schemas.options.Translate,
-		match:     match,
+		match:     given.match,
+		scope:     given.scope,
+		facts:     s.factsOf(h.key),
 	}
+	if r.facts.input.get(func() bool { return readsInput(s.entry(h.key), s) }) {
+		r.reading = newReading(s.adjuster(given.match), s)
+	}
+	return r
 }
 
 // evaluated runs the body with a run in a read of the schema, so modules see it
 // and its conditions read the context they leave, for what answers nothing on
 // its own, such as the issues a whole input has for checks in code.
 func (h *Handle) evaluated(given featurevisor.Context, body func(r *run)) {
-	h.store().read(h.key, h.contextFor(given), func(context featurevisor.Context, match matcher) {
-		body(h.run(context, match))
+	h.store().read(h.key, h.contextFor(given), func(given access) {
+		body(h.run(given))
 	})
 }
 
@@ -162,37 +222,48 @@ func (h *Handle) evaluated(given featurevisor.Context, body func(r *run)) {
 // rules' issues, and an evaluation that failed, or invalid with no issue to
 // show, fails the value closed with one refineError at the root, worded like
 // every other issue, since no value can be shown to meet rules that could not be
-// read. Once a condition failed the evaluation, nothing is worded for it.
-func (h *Handle) answered(given featurevisor.Context, value any) (*run, located, bool) {
+// read. Once a condition failed the evaluation, nothing is worded for it. read
+// is the value as the rules judged it, which is what a valid one answers with:
+// a field that does not apply is never judged, so it is never handed on either.
+func (h *Handle) answered(given featurevisor.Context, value any) (*run, located, bool, any) {
 	s := h.store()
 	context := h.contextFor(given)
-	var r *run
-	var at located
-	var found bool
-	reason := s.evaluate(h.key, context, func(scope featurevisor.PackageEvaluationScope, match matcher) featurevisor.PackageAnswer {
+	// What the evaluation's body finds, kept together so a call allocates it once.
+	var found struct {
+		r       *run
+		at      located
+		located bool
+		read    any
+	}
+	found.read = value
+	reason := s.evaluate(h.key, context, func(given access) featurevisor.PackageAnswer {
 		root, rootFound := s.resolveRoot(h.key)
-		r = h.run(scope.Context, match)
-		r.scope = scope
-		at, found = h.applyRules(value, r, root, rootFound)
-		if scope.Err() != nil {
+		found.r = h.run(given)
+		found.r.scope = given.scope
+		found.at, found.located = h.applyRules(value, found.r, root, rootFound)
+		if found.located && found.r.reading != nil {
+			found.read = found.r.reading.settled(found.at.node, found.at.value)
+		}
+		if given.scope.Err() != nil {
 			// The answer is error whatever is answered.
 			return featurevisor.PackageAnswer{}
 		}
-		return validationAnswer(r, root, rootFound)
+		return validationAnswer(found.r, root, rootFound)
 	})
+	r := found.r
 	if r == nil {
-		r = h.run(context, func(any, featurevisor.ConditionReader) bool { return false })
+		r = h.run(access{context: context, match: func(any, featurevisor.ConditionReader) bool { return false }})
 	}
 	r.scope = featurevisor.PackageEvaluationScope{}
 	if reason == ReasonValid {
 		r.issues = nil
 	} else if reason == featurevisor.EvaluationReasonError || len(r.issues) == 0 {
 		r.issues = nil
-		found = false
+		found.located = false
 		report(r, position{path: []any{}}, CodeRefineError, map[string]any{})
 		translateIssues(r, 0)
 	}
-	return r, at, found
+	return r, found.at, found.located, found.read
 }
 
 // validationAnswer is what a validation of the schema's rules answers modules:
@@ -209,6 +280,10 @@ func validationAnswer(r *run, root compiledNode, rootFound bool) featurevisor.Pa
 	issues := make([]EvaluationIssue, len(r.issues))
 	for index, issue := range r.issues {
 		issues[index] = EvaluationIssue{Path: issue.Path, Code: issue.Code, Mutation: issue.Mutation}
+		// An entry's key tells apart entries that report at one path. It is authored text, never a value.
+		if refine, isText := issue.Params["refine"].(string); isText && issue.Code == CodeRefine {
+			issues[index].Refine = refine
+		}
 	}
 	reason := ReasonInvalid
 	if !rootFound {
@@ -217,60 +292,146 @@ func validationAnswer(r *run, root compiledNode, rootFound bool) featurevisor.Pa
 	return featurevisor.PackageAnswer{Reason: reason, Details: EvaluationDetails{Valid: false, Hash: hash, Issues: issues}}
 }
 
+// located is where a field sits, and how its value is read there.
 type located struct {
 	validate validator
 	node     any
-	lookup   lookup
-	// required is whether the object the field sits in requires it.
-	required bool
+	lookup
+	required    bool
+	dependentOn string
+	around      any
+	// excluded is whether the field, or one it sits in, is excluded, so nothing about it is judged.
+	excluded bool
+	// value is the value as the rules read it, or absent.
+	value any
+	// input is the whole input as the rules read it, in a view from the schema's root, or the value.
+	input any
 }
 
-// locate finds where this handle's field sits in its schema, resolved once for
-// the validation, or false when the datafile lacks it. In a view, the fields
-// around it read the view's values, with the value being validated in the
-// field's place.
-func (h *Handle) locate(value any, r *run, resolved compiledNode, found bool) (located, bool) {
+// plainWalk is how a handle outside a view walks: with the mutations that always apply, for a schema that has any.
+func (h *Handle) plainWalk() *walk {
+	if h.store().alwaysChanges(h.key) {
+		return &walk{value: absent, from: 0, adjust: h.store().adjuster(alwaysMatch), open: true}
+	}
+	return nil
+}
+
+// readView gives a view's values as the rules read them, from the handle WithInput was called on.
+func (h *Handle) readView(v *view, root any, values any, reading *reading) any {
+	if reading == nil {
+		return values
+	}
+	if v.from == 0 {
+		return reading.read(root, values)
+	}
+	if start, found := locate(h.store(), root, h.steps[:v.from], lookup{}, nil); found {
+		return reading.read(start.node, values)
+	}
+	return values
+}
+
+// readAlone gives a value read outside a view: as a field, which can be absent, or as a schema's own value or a list's item.
+func readAlone(object any, value any, steps []step, reading *reading) any {
+	if len(steps) == 0 || steps[len(steps)-1].kind == stepIndex || steps[len(steps)-1].kind == stepItems {
+		return reading.read(object, value)
+	}
+	if value == absent {
+		return absent
+	}
+	return fieldOf(reading.read(node{"properties": node{"field": object}}, map[string]any{"field": value}), "field")
+}
+
+// locateField says where this handle's field sits in its schema, or false when the datafile lacks it. In a view,
+// the fields around it read the view's values, with the value being validated in the field's place.
+func (h *Handle) locateField(value any, r *run, resolved compiledNode, found bool) (located, bool) {
 	s := h.store()
 	if !found {
 		return located{}, false
 	}
-	root, validate := resolved.node, resolved.validate
-	if len(h.steps) == 0 && h.view == nil {
-		return located{validate: validate, node: root}, true
-	}
+	root := resolved.node
 	if h.view == nil {
 		// A field's node is kept until its schema changes.
-		version := s.version(h.key)
-		h.mu.Lock()
-		cached := h.compiled
-		h.mu.Unlock()
-		if cached != nil && cached.version == version {
-			return located{validate: cached.validate, node: cached.node, lookup: cached.lookup, required: cached.required}, true
-		}
-		field, ok := locate(s, root, h.steps, nil, nil, nil)
+		field, ok := h.plainLocation(resolved, r.facts)
 		if !ok {
 			return located{}, false
 		}
-		compiled := &compiledField{version: version, validate: s.compile(field.node), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes}, required: field.required}
-		h.mu.Lock()
-		h.compiled = compiled
-		h.mu.Unlock()
-		return located{validate: compiled.validate, node: compiled.node, lookup: compiled.lookup, required: compiled.required}, true
+		read := value
+		if r.reading != nil {
+			read = readAlone(field.node, value, h.steps, r.reading)
+		}
+		return located{validate: field.validate, node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes}, required: field.required,
+			dependentOn: field.dependentOn, around: field.around, excluded: field.excluded, value: read, input: read}, true
 	}
-	w := &walk{
-		value:  place(h.view.values, h.steps[h.view.from:], value),
-		from:   h.view.from,
-		adjust: s.adjuster(r.match),
-	}
-	field, ok := locate(s, root, h.steps, nil, nil, w)
+	inside := h.steps[h.view.from:]
+	values := h.readView(h.view, root, place(h.view.values, inside, value), r.reading)
+	field, ok := locate(s, root, h.steps, lookup{}, &walk{value: values, from: h.view.from, adjust: s.adjuster(r.match)})
 	if !ok {
 		return located{}, false
 	}
-	return located{validate: s.compile(field.node), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes}, required: field.required}, true
+	// A path that names one place in a view has been read there. Any other is read alone.
+	placedAt := true
+	for _, each := range inside {
+		placedAt = placedAt && (each.kind == stepKey || each.kind == stepIndex)
+	}
+	read := value
+	if r.reading != nil {
+		if placedAt {
+			read = field.value
+		} else {
+			read = readAlone(field.node, value, h.steps, r.reading)
+		}
+	}
+	input := read
+	if h.inRootView() {
+		input = values
+	}
+	return located{validate: s.compile(field.node), node: field.node, lookup: lookup{mpath: field.mpath, scopes: field.scopes}, required: field.required,
+		dependentOn: field.dependentOn, around: field.around, excluded: field.excluded, value: read, input: input}, true
+}
+
+// plainLocation gives where this handle's field sits outside a view, kept until its schema changes.
+func (h *Handle) plainLocation(resolved compiledNode, facts *schemaFacts) (plainField, bool) {
+	s := h.store()
+	if len(h.steps) == 0 && !facts.always.get(func() bool { return alwaysChanges(s.entry(h.key), s) }) {
+		return plainField{validate: resolved.validate, node: resolved.node}, true
+	}
+	version := s.version(h.key)
+	h.mu.Lock()
+	cached := h.compiled
+	h.mu.Unlock()
+	if cached != nil && cached.version == version {
+		return plainFieldOf(cached.location, cached.validate), true
+	}
+	field, ok := locate(s, resolved.node, h.steps, lookup{}, h.plainWalk())
+	if !ok {
+		return plainField{}, false
+	}
+	compiled := &compiledField{version: version, validate: s.compile(field.node), location: field}
+	h.mu.Lock()
+	h.compiled = compiled
+	h.mu.Unlock()
+	return plainFieldOf(field, compiled.validate), true
+}
+
+// plainField is where a field sits outside a view.
+type plainField struct {
+	validate    validator
+	node        any
+	mpath       []string
+	scopes      []scope
+	required    bool
+	dependentOn string
+	around      any
+	excluded    bool
+}
+
+func plainFieldOf(field location, validate validator) plainField {
+	return plainField{validate: validate, node: field.node, mpath: field.mpath, scopes: field.scopes, required: field.required,
+		dependentOn: field.dependentOn, around: field.around, excluded: field.excluded}
 }
 
 func (h *Handle) applyRules(value any, r *run, root compiledNode, rootFound bool) (located, bool) {
-	found, ok := h.locate(value, r, root, rootFound)
+	found, ok := h.locateField(value, r, root, rootFound)
 	if !ok {
 		// A field the schema lacks is not a schema the datafile lacks.
 		if !rootFound {
@@ -281,17 +442,167 @@ func (h *Handle) applyRules(value any, r *run, root compiledNode, rootFound bool
 			params["field"] = h.path
 		}
 		report(r, position{path: []any{}}, CodeSchemaNotFound, params)
-	} else if value == nil && len(h.steps) > 0 {
+	} else if found.excluded {
+		// Whatever it holds, what does not apply is not judged.
+	} else if found.value == absent && len(h.steps) > 0 {
 		// A field validated alone, as form libraries' field validators do, is absent, and fails only if required.
 		if found.required {
-			report(r, missingField([]any{}, found.lookup.mpath, found.lookup.scopes, found.node, h.store()), CodeRequired, map[string]any{"key": h.Name()})
+			report(r, missingField([]any{}, found.lookup.mpath, found.lookup.scopes, found.node, h.store()), CodeRequired, missingParams(h.Name(), found.dependentOn, found.dependentOn != ""))
 		}
 	} else {
-		found.validate(value, r, position{path: []any{}, lookup: found.lookup})
+		found.validate(found.value, r, position{path: []any{}, lookup: found.lookup, around: found.around})
 	}
 	// Last, once mutations have named their issues.
 	translateIssues(r, 0)
 	return found, ok
+}
+
+// valuesOf gives a view's values as its rules read them, read once for all its handles.
+func (h *Handle) valuesOf(v *view, root any, adjust adjustFunc) any {
+	s := h.store()
+	if !s.readsInput(h.key) {
+		return v.values
+	}
+	shared := h.sharedOf(v)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if !shared.hasRead {
+		shared.read, shared.hasRead = h.readView(v, root, v.values, newReading(adjust, s)), true
+	}
+	return shared.read
+}
+
+// sharedOf gives what a view's handles share, made again once the datafile or the context has changed.
+func (h *Handle) sharedOf(v *view) *viewShared {
+	s := h.store()
+	entry := identity(s.entry(h.key))
+	version := strconv.FormatUint(s.contextVersion(), 10) + " " + s.api.GetRevision()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.shared == nil || v.shared.entry != entry || v.shared.version != version {
+		v.shared = &viewShared{entry: entry, version: version, adjusted: &adjusted{}}
+	}
+	return v.shared
+}
+
+// describe gives the node this handle describes, in a view with the matching mutations applied at
+// every depth, and whether the object it sits in requires it. With open, it keeps every variant,
+// whichever one the view's values say.
+func (h *Handle) describe(v *view, reads bool, open bool) (described, bool) {
+	s := h.store()
+	root, _, found := s.resolve(h.key)
+	if !found {
+		return described{}, false
+	}
+	if v == nil {
+		walk := h.plainWalk()
+		field, ok := locate(s, root, h.steps, lookup{}, walk)
+		if !ok {
+			return described{}, false
+		}
+		if !reads && walk == nil {
+			return described{node: field.node, required: field.required, excluded: field.excluded, value: absent}, true
+		}
+		describeWith := func(read reader) described {
+			adjust := adjustFunc(func(value any, _ any) any { return value })
+			if walk != nil {
+				adjust = walk.adjust
+			}
+			return described{node: resolveTree(field.node, absent, adjust, s, read, nil, true, nil), required: field.required, excluded: field.excluded, value: absent}
+		}
+		if !reads {
+			return describeWith(nil), true
+		}
+		// What its keywords read follows the context around it, with no condition matched.
+		var result described
+		s.read(h.key, nil, func(given access) {
+			result = describeWith(given.scope.Read)
+		})
+		return result, true
+	}
+	// A view's mutations match in the schema's evaluation, with the view's context.
+	var result described
+	var ok bool
+	s.read(h.key, v.context, func(given access) {
+		adjust := adjustOnce(s.adjuster(given.match), h.sharedOf(v).adjusted)
+		field, found := locate(s, root, h.steps, lookup{}, &walk{value: h.valuesOf(v, root, adjust), from: v.from, adjust: adjust})
+		if !found {
+			return
+		}
+		var read reader
+		if reads {
+			read = given.scope.Read
+		}
+		result = described{node: resolveTree(field.node, field.value, adjust, s, read, field.around, open || field.open, nil), required: field.required, excluded: field.excluded, value: field.value}
+		ok = true
+	})
+	return result, ok
+}
+
+// members gives what this handle has derived from its node, made again once the datafile changes,
+// since a field's can come from a referenced schema. A view's is made again when the context or
+// sticky values change too, since its mutations' conditions read them, and so is that of a schema
+// whose keywords do.
+func (h *Handle) members() *derivedMembers {
+	s := h.store()
+	version := s.version(h.key)
+	if version == nil {
+		return nil
+	}
+	revision := s.api.GetRevision()
+	var changes uint64
+	if h.view != nil || s.readsValues(h.key) {
+		changes = s.contextVersion()
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	current := h.derived
+	if current == nil || current.version != version || current.revision != revision || current.context != changes {
+		current = &derivedMembers{version: version, revision: revision, context: changes, made: map[string]any{}}
+		h.derived = current
+	}
+	return current
+}
+
+// derive gives what a member derives from the node, kept until the datafile changes. It gives nil for a schema the datafile lacks.
+func (h *Handle) derive(kind string, needsNode bool, make func(d described, resolve resolver) any) any {
+	current := h.members()
+	if current == nil {
+		return nil
+	}
+	s := h.store()
+	if needsNode {
+		current.once.Do(func() {
+			current.described, current.found = h.describe(h.view, s.readsValues(h.key), false)
+			if !current.found {
+				current.described = described{value: absent}
+			}
+		})
+	}
+	current.mu.Lock()
+	made, found := current.made[kind]
+	current.mu.Unlock()
+	if found {
+		return made
+	}
+	made = make(current.described, s)
+	current.mu.Lock()
+	current.made[kind] = made
+	current.mu.Unlock()
+	return made
+}
+
+// written gives the node as the datafile holds it, whose every mutation and issue says what its rules read.
+func (h *Handle) written() any {
+	s := h.store()
+	root, _, found := s.resolve(h.key)
+	if !found {
+		return nil
+	}
+	if field, ok := locate(s, root, h.steps, lookup{}, nil); ok {
+		return field.node
+	}
+	return nil
 }
 
 type checkKind int
@@ -385,6 +696,9 @@ type target struct {
 
 // expand gives the concrete paths a check's steps reach in a value, with the value at each.
 func expand(value any, steps []step, path []any, found []target) []target {
+	if value == absent {
+		return found
+	}
 	if len(steps) == 0 {
 		return append(found, target{path: path, value: value})
 	}
@@ -419,15 +733,17 @@ func foundChoice(answer any) bool {
 	return answer != nil && answer != false
 }
 
-func (h *Handle) runChecks(ctx context.Context, original any, value any, given featurevisor.Context, r *run, at located, checks []check) (Result, error) {
+func (h *Handle) runChecks(ctx context.Context, original any, answer any, given featurevisor.Context, r *run, at located, checks []check) (Result, error) {
 	ruleIssues := append([]Issue{}, r.issues...)
 	// In a view from the root, a field's checks see the whole input with the value in its place,
 	// as they would validating the schema, and the issues of the fields they read hold them back.
-	input := value
+	input := at.input
 	readIssues := ruleIssues
 	if h.inRootView() {
-		input = place(h.view.values, h.steps, value)
 		readIssues = h.rootRuleIssues(input, given)
+	}
+	if input == absent {
+		input = nil
 	}
 	info := CheckInfo{Input: input, Context: r.sources.info.Context()}
 
@@ -441,7 +757,11 @@ func (h *Handle) runChecks(ctx context.Context, original any, value any, given f
 		if readsBlocked(c, readIssues) {
 			continue
 		}
-		for _, t := range expand(value, c.steps, []any{}, nil) {
+		// A check sees what the rules do, so none runs for a field that is excluded or blank.
+		if at.excluded {
+			continue
+		}
+		for _, t := range expand(at.value, c.steps, []any{}, nil) {
 			if ruleBlocked(t, ruleIssues) {
 				continue
 			}
@@ -480,11 +800,11 @@ func (h *Handle) runChecks(ctx context.Context, original any, value any, given f
 					outcomes[index] = CodeRefine
 				}
 			} else {
-				answer, err := current.check.source.Lookup(ctx, current.target.value, info)
+				found, err := current.check.source.Lookup(ctx, current.target.value, info)
 				if err != nil {
 					outcomes[index] = CodeRefineError
 					failures[index] = err
-				} else if !foundChoice(answer) {
+				} else if !foundChoice(found) {
 					outcomes[index] = CodeEnum
 				}
 			}
@@ -499,10 +819,13 @@ func (h *Handle) runChecks(ctx context.Context, original any, value any, given f
 	for index, outcome := range outcomes {
 		if outcome != "" {
 			if failures[index] != nil {
-				h.store().checkFailed(h.key, jobs[index].check.key, jobs[index].check.path, failures[index])
+				h.store().fail(failure{code: "schema_check_error", schema: h.key, check: jobs[index].check.key, path: jobs[index].check.path, err: failures[index]})
 			}
 			issues = append(issues, h.reportCheck(r, at, outcome, jobs[index].check, jobs[index].target.path)...)
 		}
+	}
+	if len(issues) == 0 {
+		return Result{Value: answer}, nil
 	}
 	return Result{Value: original, Issues: issues}, nil
 }
@@ -537,7 +860,6 @@ func (h *Handle) rootRuleIssues(input any, given featurevisor.Context) []Issue {
 	}
 	var issues []Issue
 	h.evaluated(given, func(r *run) {
-		r.translate = nil
 		validate(input, r, position{path: []any{}})
 		issues = r.issues
 	})
@@ -547,7 +869,7 @@ func (h *Handle) rootRuleIssues(input any, given featurevisor.Context) []Issue {
 func (h *Handle) reportCheck(r *run, at located, code Code, c check, path []any) []Issue {
 	s := h.store()
 	var found lookup
-	if field, ok := locate(s, at.node, stepsOf(path), at.lookup.mpath, at.lookup.scopes, nil); ok {
+	if field, ok := locate(s, at.node, stepsOf(path), at.lookup, nil); ok {
 		found = lookup{mpath: field.mpath, scopes: field.scopes, title: titleOf(field.node, s)}
 	} else {
 		mpath := append([]string{}, at.lookup.mpath...)
@@ -600,76 +922,26 @@ func (h *Handle) handle(id string, more func() []step) *Handle {
 
 // WithInput gives the same handle with an input, such as the values a form has
 // so far: its members describe the rules with every mutation whose conditions
-// match that input, and the context, applied at every depth.
+// match that input, and the context, applied at every depth. It answers for the
+// input as it is now, so make another when a value changes rather than changing
+// the input it was given. One made from a view keeps that view's context, under the one given.
 func (h *Handle) WithInput(input any, options ...ValidateOptions) *Handle {
-	field := newHandle(h.schemas, h.key, h.options, h.steps, &view{values: plain(input), context: contextOf(options), from: len(h.steps)})
+	context := contextOf(options)
+	if h.view != nil && h.view.context != nil {
+		context = h.contextFor(context)
+	}
+	if input != absent {
+		input = plain(input)
+	}
+	field := newHandle(h.schemas, h.key, h.options, h.steps, &view{values: input, context: context, from: len(h.steps)})
 	field.formMessages = h.formMessages
 	return field
 }
 
-// describe gives the node this handle describes, in a view with the matching mutations applied at every depth.
-func (h *Handle) describe(v *view) (any, bool, bool) {
-	s := h.store()
-	root, _, found := s.resolve(h.key)
-	if !found {
-		return nil, false, false
-	}
-	if v == nil {
-		field, ok := locate(s, root, h.steps, nil, nil, nil)
-		return field.node, field.required, ok
-	}
-	// A view's mutations match in the schema's evaluation, with the view's context.
-	var described any
-	var required, ok bool
-	s.read(h.key, v.context, func(_ featurevisor.Context, match matcher) {
-		adjust := s.adjuster(match)
-		var field location
-		field, ok = locate(s, root, h.steps, nil, nil, &walk{value: v.values, from: v.from, adjust: adjust})
-		if ok {
-			described, required = resolveTree(field.node, field.value, adjust, s, nil), field.required
-		}
-	})
-	return described, required, ok
-}
-
-// derive gives what a member derives from the node, kept until the datafile changes.
-func (h *Handle) derive(kind string, make func(node any, required bool) any) any {
-	s := h.store()
-	if s.entry(h.key) == nil {
-		return nil
-	}
-	version := s.version(h.key)
-	revision := s.api.GetRevision()
-	// A view's mutations read the context and sticky values, so its members are made again when they change.
-	var changes uint64
-	if h.view != nil {
-		changes = s.contextVersion()
-	}
-	h.mu.Lock()
-	current := h.memo
-	if current != nil && reflect.DeepEqual(current.version, version) && current.revision == revision && current.context == changes {
-		if made, found := current.made[kind]; found {
-			h.mu.Unlock()
-			return made
-		}
-	}
-	h.mu.Unlock()
-	node, required, _ := h.describe(h.view)
-	made := make(node, required)
-	h.mu.Lock()
-	if h.memo == nil || !reflect.DeepEqual(h.memo.version, version) || h.memo.revision != revision || h.memo.context != changes {
-		h.memo = &memo{version: version, revision: revision, context: changes, made: map[string]any{}}
-	}
-	h.memo.made[kind] = made
-	h.mu.Unlock()
-	return made
-}
-
 // Reads gives the fields, relative to this handle, that its mutations' and issues' conditions read.
 func (h *Handle) Reads() []string {
-	reads, _ := h.derive("reads", func(any, bool) any {
-		node, _, _ := h.describe(nil)
-		return readsOf(node, h.store())
+	reads, _ := h.derive("reads", false, func(described, resolver) any {
+		return readsOf(h.written(), h.store())
 	}).([]string)
 	if reads == nil {
 		return []string{}
@@ -677,14 +949,263 @@ func (h *Handle) Reads() []string {
 	return reads
 }
 
-// Annotations gives its annotations, over those of a schema its field references.
-func (h *Handle) Annotations() map[string]any {
-	annotations, _ := h.derive("annotations", func(node any, _ bool) any {
-		found := annotationsOf(node, h.store(), nil)
-		if found == nil {
+// Hash gives the hash the build wrote for the schema, which names the rules that answer, or empty
+// when the datafile has no such schema. A field's handle gives its schema's.
+func (h *Handle) Hash() string {
+	hash, _ := h.store().entry(h.key)["hash"].(string)
+	return hash
+}
+
+// Version gives text that changes whenever the same value could validate otherwise: with a datafile
+// that changes the schema, and with the context or the sticky values its rules read. A form that
+// validates again when it does refuses an amount typed before its limit arrived.
+func (h *Handle) Version() string {
+	s := h.store()
+	text, isText := s.contextualVersion(h.key).(string)
+	if !isText {
+		return s.api.GetRevision()
+	}
+	if h.view != nil && h.view.context != nil && s.followsContext(h.key) {
+		return text + " " + textOf(map[string]any(h.view.context))
+	}
+	return text
+}
+
+// Dependents gives the fields, relative to this handle, whose rules read the field at path, so a form
+// validates them again when it changes: where a mutation's or an issue entry's conditions read it,
+// the fields that mutation changes and the field that entry reports at, matching now or not. A row's
+// path, such as items.2.room, gives that row's fields, items.2.price.
+func (h *Handle) Dependents(path string) []string {
+	index, _ := h.derive("dependents", false, func(described, resolver) any {
+		return dependentsOf(h.written(), h.store())
+	}).(map[string][]string)
+	read, indexes := canonicalRead(parsePath(path))
+	dependents := []string{}
+	for _, dependent := range index[read] {
+		dependents = append(dependents, placeIndexes(dependent, read, indexes))
+	}
+	return dependents
+}
+
+// Progress gives every field required now, relative to this handle, under the mutations that match
+// its input and context, inside the objects and rows the input holds, by dots with each row's index,
+// and those of them without a value. It describes, and validates nothing. Without an input, the
+// fields the value itself requires, all missing.
+func (h *Handle) Progress() Progress {
+	progress, _ := h.derive("progress", false, func(described, resolver) any {
+		s := h.store()
+		root, _, found := s.resolve(h.key)
+		if !found {
+			return Progress{Required: []string{}, Missing: []string{}}
+		}
+		var context featurevisor.Context
+		if h.view != nil {
+			context = h.view.context
+		}
+		result := Progress{Required: []string{}, Missing: []string{}}
+		s.read(h.key, context, func(given access) {
+			matching := s.adjuster(given.match)
+			adjust := matching
+			var w *walk
+			if h.view != nil {
+				adjust = adjustOnce(matching, h.sharedOf(h.view).adjusted)
+				w = &walk{value: h.valuesOf(h.view, root, adjust), from: h.view.from, adjust: adjust}
+			}
+			field, ok := locate(s, root, h.steps, lookup{}, w)
+			if !ok {
+				return
+			}
+			var value any = map[string]any{}
+			if h.view != nil {
+				value = field.value
+			}
+			result = progressOf(field.node, value, adjust, s)
+		})
+		return result
+	}).(Progress)
+	if progress.Required == nil {
+		return Progress{Required: []string{}, Missing: []string{}}
+	}
+	return progress
+}
+
+// Excluded reports whether the field does not apply now, itself or with one it sits in: not judged,
+// and not sent.
+func (h *Handle) Excluded() bool {
+	excluded, _ := h.derive("excluded", true, func(d described, _ resolver) any { return d.excluded }).(bool)
+	return excluded
+}
+
+// Payload gives, in a view, its input as the rules read it, before validating: without fields that
+// are excluded or blank, and with text trimmed where rules say, such as for a draft. Nothing else
+// changes, and the input itself never does. What Validate answers with is this, judged too. It is
+// nil outside a view, and for a field that is not there.
+func (h *Handle) Payload() any {
+	payload := h.derive("payload", true, func(d described, _ resolver) any { return d.value })
+	if payload == absent {
+		return nil
+	}
+	return payload
+}
+
+// maxStartingRounds is how often defaults are read again under what they gave. Two that depend on each other never settle.
+const maxStartingRounds = 10
+
+// copied gives a copy of a value from the datafile, which every handle shares, for a form to change.
+func copied(value any) any {
+	switch v := value.(type) {
+	case []any:
+		list := make([]any, len(v))
+		for index, item := range v {
+			list[index] = copied(item)
+		}
+		return list
+	case map[string]any:
+		object := make(map[string]any, len(v))
+		for key, item := range v {
+			object[key] = copied(item)
+		}
+		return object
+	}
+	return value
+}
+
+// sameStart reports whether two starting values are the same, where absent is one that is not there.
+func sameStart(first any, second any) bool {
+	if first == absent || second == absent {
+		return first == second
+	}
+	return same(first, second)
+}
+
+// StartingValues gives the values a form starts with: what a saved record holds, then each field's
+// default for the keys it lacks. A key the schema does not have is left out, such as the record's id,
+// which would fail the form. A field saved as null starts empty rather than from its default. A
+// default can follow what another field starts with, as its mutation says, so they are read again
+// under the values they gave until they give the same. It changes nothing it is given, and checks
+// nothing. Pass no saved record, or nil, for a form nobody has filled.
+func (h *Handle) StartingValues(saved any, options ...ValidateOptions) any {
+	// Nothing says which of a record's keys are the schema's before a datafile has it.
+	if h.store().entry(h.key) == nil {
+		return map[string]any{}
+	}
+	var above []string
+	if h.path == "" {
+		above = []string{h.key}
+	}
+	var given any = absent
+	if saved != nil {
+		given = plain(saved)
+	}
+	start := func(values any) any {
+		return h.WithInput(values, options...).start(given, above, false)
+	}
+	values := start(given)
+	for round := 1; round < maxStartingRounds; round++ {
+		next := start(values)
+		if sameStart(next, values) {
+			break
+		}
+		values = next
+	}
+	if values == absent {
+		if h.RenderAs() == RenderAsObject {
 			return map[string]any{}
 		}
-		return found
+		return nil
+	}
+	return values
+}
+
+// start gives what this field starts with, from its saved value or its default, or absent for neither.
+// above holds the schemas it sits in, by key. One that comes back to itself, such as a tree, starts
+// one level deep where nothing is saved, with what a default written in it holds left as it is, and
+// goes no deeper than validating does where it is saved.
+func (h *Handle) start(saved any, above []string, written bool) any {
+	references, _ := h.derive("references", true, func(d described, resolve resolver) any {
+		return referencesOf(d.node, resolve)
+	}).([]string)
+	if written || saved == absent {
+		for _, key := range references {
+			if contains(above, key) {
+				return saved
+			}
+		}
+	}
+	if len(above) >= maxReferenceDepth {
+		return saved
+	}
+	above = append(append([]string{}, above...), references...)
+	given := saved
+	if saved == absent {
+		given = absent
+		if defaults, hasDefault := h.Annotations()["default"]; hasDefault {
+			given = copied(defaults)
+		}
+	}
+	written = written || saved == absent
+	// Saved as nothing, which a form shows as an empty input, and never as the default.
+	if given == nil {
+		return absent
+	}
+	renderAs := h.RenderAs()
+	if list, isList := given.([]any); renderAs == RenderAsList && isList {
+		rows := make([]any, len(list))
+		for index, row := range list {
+			if row == nil {
+				rows[index] = row
+			} else {
+				rows[index] = h.Field(strconv.Itoa(index)).start(row, above, written)
+			}
+		}
+		return rows
+	}
+	if renderAs != RenderAsObject {
+		return given
+	}
+	object, isObject := given.(map[string]any)
+	if given != absent && !isObject {
+		return given
+	}
+	values := map[string]any{}
+	keep := func(key string, value any) {
+		if value == nil {
+			return
+		}
+		if own := h.child(key).start(value, above, written); own != absent {
+			values[key] = own
+		}
+	}
+	keys := h.fieldKeys()
+	listed := map[string]bool{}
+	for _, key := range keys {
+		listed[key] = true
+		if value, found := object[key]; found {
+			keep(key, value)
+		} else {
+			keep(key, absent)
+		}
+	}
+	// Any other key is one the schema allows, or one it would refuse the whole form for.
+	if isObject {
+		if open, _ := h.derive("open", true, func(d described, resolve resolver) any { return allowsOtherKeys(d.node, resolve) }).(bool); open {
+			for _, key := range sortedKeys(object) {
+				if !listed[key] {
+					keep(key, object[key])
+				}
+			}
+		}
+	}
+	if isObject || len(values) > 0 {
+		return values
+	}
+	return absent
+}
+
+// Annotations gives its annotations, over those of a schema its field references.
+func (h *Handle) Annotations() map[string]any {
+	annotations, _ := h.derive("annotations", true, func(d described, resolve resolver) any {
+		return merged(annotationsOf(d.node, resolve, nil))
 	}).(map[string]any)
 	if annotations == nil {
 		return map[string]any{}
@@ -694,7 +1215,7 @@ func (h *Handle) Annotations() map[string]any {
 
 // fieldKeys gives the keys of an object's fields, in its order.
 func (h *Handle) fieldKeys() []string {
-	keys, _ := h.derive("fieldKeys", func(node any, _ bool) any { return fieldKeysOf(node, h.store()) }).([]string)
+	keys, _ := h.derive("fieldKeys", true, func(d described, resolve resolver) any { return fieldKeysOf(d.node, resolve) }).([]string)
 	if keys == nil {
 		return []string{}
 	}
@@ -712,13 +1233,13 @@ func (h *Handle) Fields() []*Handle {
 
 // Constraints gives the HTML validation attributes its rules imply, with required from the object it sits in.
 func (h *Handle) Constraints() Constraints {
-	constraints, _ := h.derive("constraints", func(node any, required bool) any { return constraintsOf(node, required, h.store()) }).(Constraints)
+	constraints, _ := h.derive("constraints", true, func(d described, resolve resolver) any { return constraintsOf(d.node, d.required, resolve) }).(Constraints)
 	return constraints
 }
 
 // FieldConstraints gives an object's fields' constraints by dot path, such as "address.city", or none for any other value.
 func (h *Handle) FieldConstraints() map[string]Constraints {
-	constraints, _ := h.derive("fieldConstraints", func(node any, _ bool) any { return fieldConstraintsOf(node, h.store()) }).(map[string]Constraints)
+	constraints, _ := h.derive("fieldConstraints", true, func(d described, resolve resolver) any { return fieldConstraintsOf(d.node, resolve) }).(map[string]Constraints)
 	if constraints == nil {
 		return map[string]Constraints{}
 	}
@@ -727,7 +1248,7 @@ func (h *Handle) FieldConstraints() map[string]Constraints {
 
 // Options gives the choices the field allows, in the order its rules list them, empty when it lists none.
 func (h *Handle) Options() []Option {
-	options, _ := h.derive("options", func(node any, _ bool) any { return optionsOf(node, h.store()) }).([]Option)
+	options, _ := h.derive("options", true, func(d described, resolve resolver) any { return optionsOf(d.node, resolve) }).([]Option)
 	if options == nil {
 		return []Option{}
 	}
@@ -736,7 +1257,7 @@ func (h *Handle) Options() []Option {
 
 // FieldOptions gives an object's fields' choices by dot path, for the fields that list some.
 func (h *Handle) FieldOptions() map[string][]Option {
-	options, _ := h.derive("fieldOptions", func(node any, _ bool) any { return fieldOptionsOf(node, h.store()) }).(map[string][]Option)
+	options, _ := h.derive("fieldOptions", true, func(d described, resolve resolver) any { return fieldOptionsOf(d.node, resolve) }).(map[string][]Option)
 	if options == nil {
 		return map[string][]Option{}
 	}
@@ -756,8 +1277,24 @@ func (h *Handle) Option(value any) (Option, bool) {
 
 // RenderAs gives what the rules say the field renders as, for choosing an input, or empty for a oneOf of shapes.
 func (h *Handle) RenderAs() RenderAs {
-	renderAs, _ := h.derive("renderAs", func(node any, _ bool) any { return renderAsOf(node, h.store(), nil) }).(RenderAs)
+	renderAs, _ := h.derive("renderAs", true, func(d described, resolve resolver) any { return renderAsOf(d.node, resolve, nil) }).(RenderAs)
 	return renderAs
+}
+
+// FromFormData reads what a browser posts, each name by the type of the field it leads to, under
+// the mutations that match in a view, for Validate to check. Names are path as Field takes them,
+// and url.Values keeps no order across names, so they are read in name order, the values of a name
+// in the order they were posted.
+func (h *Handle) FromFormData(data url.Values) any {
+	// The data says which variant it is, whatever a view's values do.
+	form := h.derive("form", false, func(described, resolver) any {
+		found, ok := h.describe(h.view, h.store().readsValues(h.key), true)
+		if !ok {
+			return nil
+		}
+		return found.node
+	})
+	return readFormData(form, data, h.store())
 }
 
 // source gives the option source for this handle's field, the first whose path names it, or names the items of the list it is.
@@ -859,13 +1396,23 @@ func (h *Handle) Lookup(ctx context.Context, value any, options ...ValidateOptio
 }
 
 func (h *Handle) sourceInfo(given featurevisor.Context) CheckInfo {
-	var input any
-	if h.view != nil {
-		input = h.view.values
-	}
-	var context featurevisor.Context
-	h.evaluated(given, func(r *run) { context = r.sources.info.Context() })
-	return CheckInfo{Input: input, Context: context}
+	s := h.store()
+	root, _, found := s.resolve(h.key)
+	var info CheckInfo
+	s.read(h.key, h.contextFor(given), func(call access) {
+		info.Context = call.context
+		if h.view != nil && found {
+			// A context of this call's own reads the input for this call alone.
+			v := h.view
+			if given != nil {
+				v = &view{values: v.values, context: v.context, from: v.from}
+			}
+			if input := h.valuesOf(v, root, s.adjuster(call.match)); input != absent {
+				info.Input = input
+			}
+		}
+	})
+	return info
 }
 
 // Subscribe calls back when the datafile changes this handle's schema, until unsubscribed.

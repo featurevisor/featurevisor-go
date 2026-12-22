@@ -3,8 +3,8 @@
   "schemaVersion": 1,
   "datafile": {
     "schemaVersion": "4",
-    "featurevisorVersion": "4.13.0",
-    "revision": "IvtVCaCgSZ",
+    "featurevisorVersion": "4.21.0",
+    "revision": "5GvvEoy3NK",
     "segments": {
       "netherlands": {
         "conditions": "{\"attribute\":\"country\",\"operator\":\"equals\",\"value\":\"nl\"}"
@@ -14,46 +14,188 @@
       }
     },
     "features": {},
-    "variables": {},
+    "variables": {
+      "documentKinds": {
+        "type": "object",
+        "defaultValue": {
+          "nl": [
+            "passport",
+            "idCard"
+          ],
+          "us": [
+            "passport",
+            "driversLicense"
+          ]
+        },
+        "hash": "HcTBRlDujN"
+      },
+      "minimumOrderTotal": {
+        "type": "integer",
+        "defaultValue": 1000,
+        "overrides": [
+          {
+            "key": "nl",
+            "value": 1500,
+            "conditions": "{\"attribute\":\"country\",\"operator\":\"equals\",\"value\":\"nl\"}"
+          }
+        ],
+        "hash": "ypTYaEFHka"
+      },
+      "orderLimits": {
+        "type": "object",
+        "defaultValue": {
+          "insurance": {
+            "maximum": 5000
+          }
+        },
+        "hash": "59YguDSVWs"
+      }
+    },
     "schemas": {
       "address": {
-        "hash": "VGKVaf20da",
+        "hash": "6GQn68ulcX",
         "type": "object",
         "properties": {
           "city": {
             "type": "string",
-            "maxLength": 40
+            "maxLength": 40,
+            "blank": "absent"
           },
           "country": {
             "type": "string",
             "enum": [
               "GB",
               "NL"
-            ]
+            ],
+            "blank": "absent"
           }
         },
         "required": [
           "city"
         ]
       },
+      "booking": {
+        "hash": "LRcXtuaVAk",
+        "type": "object",
+        "properties": {
+          "checkIn": {
+            "type": "string",
+            "format": "date",
+            "blank": "absent",
+            "annotations": {
+              "title": "Check in"
+            }
+          },
+          "rooms": {
+            "type": "integer",
+            "maximum": 9,
+            "exclusiveMinimum": 0,
+            "blank": "absent"
+          },
+          "deposit": {
+            "type": "integer",
+            "minimum": 1,
+            "exclusiveMaximum": 100000,
+            "multipleOf": 500,
+            "blank": "absent"
+          },
+          "rating": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "exclusiveMaximum": 5,
+            "blank": "absent"
+          },
+          "email": {
+            "type": "string",
+            "pattern": "^[^@\\s]+@[^@\\s]+$",
+            "blank": "absent"
+          },
+          "reference": {
+            "type": "string",
+            "pattern": "^[A-Z]{2}-[0-9]{4}$",
+            "blank": "absent",
+            "annotations": {
+              "readOnly": true
+            }
+          },
+          "street": {
+            "type": "string",
+            "blank": "absent"
+          },
+          "city": {
+            "type": "string",
+            "blank": "absent"
+          },
+          "postcode": {
+            "type": "string",
+            "blank": "absent"
+          },
+          "guests": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "idType": {
+                  "type": "string",
+                  "blank": "absent"
+                },
+                "idNumber": {
+                  "type": "string",
+                  "blank": "absent"
+                }
+              },
+              "dependentRequired": {
+                "idNumber": [
+                  "idType"
+                ],
+                "idType": [
+                  "idNumber"
+                ]
+              }
+            }
+          }
+        },
+        "required": [
+          "checkIn"
+        ],
+        "dependentRequired": {
+          "street": [
+            "city",
+            "postcode"
+          ]
+        },
+        "messages": {
+          "deposit": {
+            "multipleOf": "Pay the deposit in steps of {multipleOf} cents"
+          },
+          "city": {
+            "required": "A street needs its {key}"
+          }
+        }
+      },
       "checkout": {
-        "hash": "CrZt1Can24",
+        "hash": "OIKtRhta3n",
         "type": "object",
         "properties": {
           "billingCountry": {
-            "type": "string"
+            "type": "string",
+            "blank": "absent"
           },
           "shippingCountry": {
-            "type": "string"
+            "type": "string",
+            "blank": "absent"
           },
           "customsDescription": {
-            "type": "string"
+            "type": "string",
+            "blank": "absent"
           },
           "password": {
-            "type": "string"
+            "type": "string",
+            "blank": "absent"
           },
           "confirmPassword": {
-            "type": "string"
+            "type": "string",
+            "blank": "absent"
           },
           "billing": {
             "schema": "address"
@@ -81,46 +223,517 @@
           }
         ]
       },
+      "delivery": {
+        "hash": "dALbBY2hE4",
+        "type": "object",
+        "properties": {
+          "country": {
+            "type": "string",
+            "blank": "absent"
+          },
+          "express": {
+            "type": "boolean",
+            "blank": "absent"
+          },
+          "document": {
+            "type": "string",
+            "blank": "absent",
+            "annotations": {
+              "title": "Document"
+            }
+          },
+          "street": {
+            "type": "string",
+            "blank": "absent"
+          },
+          "city": {
+            "type": "string",
+            "blank": "absent"
+          },
+          "insured": {
+            "type": "boolean",
+            "blank": "absent"
+          }
+        },
+        "required": [
+          "city"
+        ],
+        "mutations": [
+          {
+            "key": "express",
+            "conditions": "[{\"input\":\"express\",\"operator\":\"equals\",\"value\":true}]",
+            "operations": [
+              {
+                "op": "set",
+                "path": [
+                  "properties",
+                  "document",
+                  "enum"
+                ],
+                "value": {
+                  "lookup": {
+                    "variable": "documentKinds"
+                  },
+                  "key": {
+                    "input": "country"
+                  },
+                  "ifMissing": "skip"
+                }
+              },
+              {
+                "op": "set",
+                "path": [
+                  "dependentRequired"
+                ],
+                "value": {
+                  "street": [
+                    "document"
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "key": "pickup",
+            "conditions": "[{\"input\":\"insured\",\"operator\":\"equals\",\"value\":false}]",
+            "operations": [
+              {
+                "op": "set",
+                "path": [
+                  "required"
+                ],
+                "value": []
+              }
+            ]
+          }
+        ],
+        "issues": [
+          {
+            "key": "insuredDocument",
+            "conditions": "[{\"input\":\"insured\",\"operator\":\"equals\",\"value\":true},{\"input\":\"document\",\"operator\":\"equals\",\"value\":\"passport\"}]",
+            "path": "insured",
+            "message": "A passport needs no insurance"
+          }
+        ]
+      },
+      "household": {
+        "hash": "zXipVgqnzL",
+        "type": "object",
+        "properties": {
+          "moving": {
+            "type": "boolean",
+            "blank": "absent"
+          },
+          "home": {
+            "schema": "address",
+            "annotations": {
+              "title": "Home"
+            }
+          },
+          "holiday": {
+            "schema": "address"
+          }
+        },
+        "required": [
+          "home"
+        ],
+        "mutations": [
+          {
+            "key": "holidayRules",
+            "conditions": "*",
+            "operations": [
+              {
+                "op": "removeValue",
+                "path": [
+                  "properties",
+                  "holiday",
+                  "required"
+                ],
+                "value": "city"
+              },
+              {
+                "op": "append",
+                "path": [
+                  "properties",
+                  "holiday",
+                  "properties",
+                  "country",
+                  "enum"
+                ],
+                "value": "FR"
+              }
+            ]
+          },
+          {
+            "key": "moving",
+            "conditions": "[{\"input\":\"moving\",\"operator\":\"equals\",\"value\":true}]",
+            "operations": [
+              {
+                "op": "set",
+                "path": [
+                  "properties",
+                  "home",
+                  "properties",
+                  "city",
+                  "minLength"
+                ],
+                "value": 3
+              }
+            ]
+          }
+        ]
+      },
+      "membership": {
+        "hash": "iGzr9zF0dm",
+        "type": "object",
+        "properties": {
+          "accountType": {
+            "type": "string",
+            "enum": [
+              "personal",
+              "business"
+            ],
+            "blank": "absent"
+          },
+          "companyName": {
+            "type": "string",
+            "minLength": 2,
+            "excluded": true,
+            "blank": "absent",
+            "trim": true
+          },
+          "nickname": {
+            "type": "string",
+            "minLength": 2,
+            "blank": "absent"
+          },
+          "seats": {
+            "type": "integer",
+            "minimum": 1,
+            "blank": "absent"
+          },
+          "password": {
+            "type": "string"
+          },
+          "billing": {
+            "schema": "address",
+            "excluded": true
+          },
+          "guests": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "email": {
+                  "type": "string",
+                  "pattern": "^[^@\\s]+@[^@\\s]+$",
+                  "blank": "absent"
+                }
+              },
+              "required": [
+                "email"
+              ]
+            }
+          }
+        },
+        "required": [
+          "accountType",
+          "companyName",
+          "billing"
+        ],
+        "mutations": [
+          {
+            "key": "business",
+            "conditions": "[{\"input\":\"accountType\",\"operator\":\"equals\",\"value\":\"business\"}]",
+            "operations": [
+              {
+                "op": "set",
+                "path": [
+                  "properties",
+                  "companyName",
+                  "excluded"
+                ],
+                "value": false
+              },
+              {
+                "op": "set",
+                "path": [
+                  "properties",
+                  "billing",
+                  "excluded"
+                ],
+                "value": false
+              }
+            ]
+          }
+        ]
+      },
+      "order": {
+        "hash": "zVQOjb769n",
+        "type": "object",
+        "properties": {
+          "total": {
+            "type": "integer",
+            "minimum": {
+              "variable": "minimumOrderTotal"
+            },
+            "blank": "absent"
+          },
+          "deposit": {
+            "type": "integer",
+            "maximum": {
+              "attribute": "depositLimit",
+              "ifMissing": "skip"
+            },
+            "blank": "absent"
+          },
+          "insured": {
+            "type": "integer",
+            "maximum": {
+              "variable": "orderLimits",
+              "path": [
+                "insurance",
+                "maximum"
+              ]
+            },
+            "blank": "absent"
+          },
+          "country": {
+            "type": "string",
+            "blank": "absent"
+          },
+          "documentKind": {
+            "type": "string",
+            "enum": {
+              "lookup": {
+                "variable": "documentKinds"
+              },
+              "key": {
+                "input": "country"
+              },
+              "ifMissing": "skip"
+            },
+            "blank": "absent",
+            "annotations": {
+              "options": {
+                "passport": {
+                  "title": "Passport"
+                },
+                "idCard": {
+                  "title": "ID card"
+                },
+                "driversLicense": {
+                  "title": "Driver's license"
+                }
+              }
+            }
+          },
+          "payment": {
+            "type": "string",
+            "blank": "absent"
+          },
+          "discount": {
+            "type": "integer",
+            "maximum": 30,
+            "blank": "absent"
+          }
+        },
+        "messages": {
+          "total": {
+            "minimum": "The minimum order is {minimum} cents"
+          },
+          "discount": {
+            "maximum": "At most {maximum} percent off"
+          }
+        },
+        "mutations": [
+          {
+            "key": "marketCap",
+            "conditions": "{\"attribute\":\"country\",\"operator\":\"equals\",\"value\":\"nl\"}",
+            "operations": [
+              {
+                "op": "set",
+                "path": [
+                  "properties",
+                  "discount",
+                  "maximum"
+                ],
+                "value": 20
+              },
+              {
+                "op": "set",
+                "path": [
+                  "messages",
+                  "discount",
+                  "maximum"
+                ],
+                "value": "Discounts in this market are at most {maximum} percent"
+              }
+            ]
+          },
+          {
+            "key": "giftCardCap",
+            "conditions": "{\"input\":\"payment\",\"operator\":\"equals\",\"value\":\"giftCard\"}",
+            "operations": [
+              {
+                "op": "set",
+                "path": [
+                  "properties",
+                  "discount",
+                  "maximum"
+                ],
+                "value": 10
+              },
+              {
+                "op": "set",
+                "path": [
+                  "messages",
+                  "discount",
+                  "maximum"
+                ],
+                "value": "Gift card orders take at most {maximum} percent off"
+              }
+            ]
+          }
+        ]
+      },
+      "payment": {
+        "hash": "8qIUTp8ASj",
+        "type": "object",
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "method": {
+                "const": "card",
+                "blank": "absent"
+              },
+              "cardToken": {
+                "type": "string",
+                "blank": "absent"
+              },
+              "saveCard": {
+                "type": "boolean",
+                "blank": "absent"
+              }
+            },
+            "required": [
+              "method",
+              "cardToken"
+            ],
+            "annotations": {
+              "title": "Card"
+            }
+          },
+          {
+            "type": "object",
+            "properties": {
+              "method": {
+                "const": "bank",
+                "blank": "absent"
+              },
+              "iban": {
+                "type": "string",
+                "pattern": "^[A-Z]{2}",
+                "blank": "absent"
+              },
+              "reference": {
+                "type": "string",
+                "blank": "absent"
+              }
+            },
+            "required": [
+              "method",
+              "iban"
+            ],
+            "annotations": {
+              "title": "Bank transfer"
+            }
+          }
+        ],
+        "properties": {
+          "amount": {
+            "type": "integer",
+            "minimum": 1,
+            "blank": "absent"
+          }
+        },
+        "required": [
+          "amount"
+        ],
+        "annotations": {
+          "order": [
+            "method",
+            "amount"
+          ]
+        },
+        "mutations": [
+          {
+            "key": "large",
+            "conditions": "[{\"input\":\"amount\",\"operator\":\"greaterThan\",\"value\":1000}]",
+            "operations": [
+              {
+                "op": "appendUnique",
+                "path": [
+                  "oneOf",
+                  1,
+                  "required"
+                ],
+                "value": "reference"
+              }
+            ]
+          }
+        ]
+      },
       "profile": {
-        "hash": "Diqw68LeIn",
+        "hash": "yVjhxurG9O",
         "type": "object",
         "properties": {
           "zeta": {
-            "type": "string"
+            "type": "string",
+            "blank": "absent"
           },
           "alpha": {
-            "type": "string"
+            "type": "string",
+            "blank": "absent"
           },
           "Beta": {
-            "type": "string"
+            "type": "string",
+            "blank": "absent"
           },
           "ｚ": {
-            "type": "string"
+            "type": "string",
+            "blank": "absent"
           },
           "😀": {
-            "type": "string"
+            "type": "string",
+            "blank": "absent"
           }
         }
       },
       "register": {
-        "hash": "FxQEbFSCyQ",
+        "hash": "WlHCF6005V",
         "type": "object",
         "properties": {
           "password": {
             "type": "string",
-            "minLength": 8
+            "minLength": 8,
+            "blank": "absent"
           },
           "confirmPassword": {
             "type": "string",
+            "blank": "absent",
             "annotations": {
               "title": "Confirmation"
             }
           },
           "shippingCountry": {
-            "type": "string"
+            "type": "string",
+            "blank": "absent"
           },
           "billingCountry": {
-            "type": "string"
+            "type": "string",
+            "blank": "absent"
           }
         },
         "required": [
@@ -142,7 +755,7 @@
         ]
       },
       "signUp": {
-        "hash": "bKMCwKxTvT",
+        "hash": "nnGLayoAHH",
         "type": "object",
         "properties": {
           "accountType": {
@@ -151,6 +764,7 @@
               "personal",
               "business"
             ],
+            "blank": "absent",
             "annotations": {
               "title": "Account type",
               "default": "personal",
@@ -168,6 +782,7 @@
             "type": "string",
             "minLength": 2,
             "maxLength": 40,
+            "blank": "absent",
             "annotations": {
               "title": "Display name",
               "examples": [
@@ -178,12 +793,14 @@
           },
           "taxId": {
             "type": "string",
+            "blank": "absent",
             "annotations": {
               "title": "VAT number"
             }
           },
           "newsletter": {
             "type": "boolean",
+            "blank": "absent",
             "annotations": {
               "title": "Send me product news",
               "default": true
@@ -253,6 +870,191 @@
             ]
           }
         ]
+      },
+      "subscription": {
+        "hash": "dFMpMrktHC",
+        "type": "object",
+        "properties": {
+          "country": {
+            "type": "string",
+            "enum": [
+              "nl",
+              "us"
+            ],
+            "blank": "absent",
+            "annotations": {
+              "title": "Country",
+              "default": "nl"
+            }
+          },
+          "language": {
+            "type": "string",
+            "blank": "absent",
+            "annotations": {
+              "title": "Language"
+            }
+          },
+          "greeting": {
+            "type": "string",
+            "blank": "absent",
+            "annotations": {
+              "title": "Greeting"
+            }
+          },
+          "amount": {
+            "type": "integer",
+            "blank": "absent",
+            "annotations": {
+              "title": "Amount",
+              "default": {
+                "variable": "minimumOrderTotal"
+              }
+            }
+          },
+          "newsletter": {
+            "type": "boolean",
+            "blank": "absent",
+            "annotations": {
+              "title": "Newsletter",
+              "default": true
+            }
+          },
+          "topics": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "news",
+                "offers"
+              ]
+            },
+            "annotations": {
+              "title": "Topics",
+              "default": [
+                "news"
+              ]
+            }
+          },
+          "notify": {
+            "type": "object",
+            "properties": {
+              "email": {
+                "type": "boolean",
+                "blank": "absent",
+                "annotations": {
+                  "default": true
+                }
+              },
+              "sms": {
+                "type": "boolean",
+                "blank": "absent"
+              }
+            },
+            "annotations": {
+              "title": "Notify me"
+            }
+          },
+          "address": {
+            "type": "object",
+            "properties": {
+              "street": {
+                "type": "string",
+                "blank": "absent"
+              }
+            },
+            "annotations": {
+              "title": "Address"
+            }
+          },
+          "readers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "email": {
+                  "type": "string",
+                  "blank": "absent"
+                },
+                "role": {
+                  "type": "string",
+                  "blank": "absent",
+                  "annotations": {
+                    "default": "reader"
+                  }
+                }
+              },
+              "required": [
+                "email"
+              ]
+            },
+            "maxItems": 2,
+            "annotations": {
+              "title": "Readers"
+            }
+          },
+          "referrer": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 2
+              },
+              {
+                "const": null
+              }
+            ],
+            "annotations": {
+              "title": "Referrer"
+            }
+          },
+          "labels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "blank": "absent"
+            },
+            "annotations": {
+              "title": "Labels"
+            }
+          }
+        },
+        "required": [
+          "country",
+          "amount"
+        ],
+        "mutations": [
+          {
+            "key": "dutch",
+            "conditions": "{\"input\":\"country\",\"operator\":\"equals\",\"value\":\"nl\"}",
+            "operations": [
+              {
+                "op": "set",
+                "path": [
+                  "properties",
+                  "language",
+                  "annotations",
+                  "default"
+                ],
+                "value": "dutch"
+              }
+            ]
+          },
+          {
+            "key": "dutchGreeting",
+            "conditions": "{\"input\":\"language\",\"operator\":\"equals\",\"value\":\"dutch\"}",
+            "operations": [
+              {
+                "op": "set",
+                "path": [
+                  "properties",
+                  "greeting",
+                  "annotations",
+                  "default"
+                ],
+                "value": "Hallo"
+              }
+            ]
+          }
+        ]
       }
     }
   },
@@ -263,7 +1065,7 @@
       "context": {},
       "issues": [
         {
-          "message": "Value at \"accountType\" is required.",
+          "message": "Account type is required.",
           "path": [
             "accountType"
           ],
@@ -275,7 +1077,7 @@
           "schema": "signUp"
         },
         {
-          "message": "Value at \"displayName\" is required.",
+          "message": "Display name is required.",
           "path": [
             "displayName"
           ],
@@ -297,7 +1099,7 @@
       "context": {},
       "issues": [
         {
-          "message": "Value at \"taxId\" is required.",
+          "message": "VAT number is required.",
           "path": [
             "taxId"
           ],
@@ -389,7 +1191,7 @@
       "context": {},
       "issues": [
         {
-          "message": "Value at \"accountType\" must be one of Personal, Business.",
+          "message": "Account type must be one of Personal, Business.",
           "path": [
             "accountType"
           ],
@@ -408,7 +1210,7 @@
           "schema": "signUp"
         },
         {
-          "message": "Value at \"displayName\" must be a string (got number).",
+          "message": "Display name must be text.",
           "path": [
             "displayName"
           ],
@@ -475,6 +1277,79 @@
       "context": {
         "plan": "paid"
       },
+      "issues": []
+    },
+    {
+      "schema": "delivery",
+      "value": {
+        "country": "nl",
+        "express": true,
+        "document": "driversLicense",
+        "city": "Delft"
+      },
+      "context": {},
+      "issues": [
+        {
+          "message": "Document must be one of passport, idCard.",
+          "path": [
+            "document"
+          ],
+          "code": "enum",
+          "params": {
+            "options": [
+              "passport",
+              "idCard"
+            ],
+            "title": "Document"
+          },
+          "schema": "delivery",
+          "mutation": "express"
+        }
+      ]
+    },
+    {
+      "schema": "delivery",
+      "value": {
+        "country": "nl",
+        "express": true,
+        "document": "idCard",
+        "city": "Delft"
+      },
+      "context": {},
+      "issues": []
+    },
+    {
+      "schema": "delivery",
+      "value": {
+        "country": "nl",
+        "express": true,
+        "street": "Markt",
+        "city": "Delft"
+      },
+      "context": {},
+      "issues": [
+        {
+          "message": "Document is required.",
+          "path": [
+            "document"
+          ],
+          "code": "required",
+          "params": {
+            "key": "document",
+            "dependentOn": "street",
+            "title": "Document"
+          },
+          "schema": "delivery",
+          "mutation": "express"
+        }
+      ]
+    },
+    {
+      "schema": "delivery",
+      "value": {
+        "insured": false
+      },
+      "context": {},
       "issues": []
     },
     {
@@ -613,6 +1488,824 @@
       ]
     },
     {
+      "schema": "booking",
+      "value": {
+        "checkIn": "2026-02-30",
+        "rooms": 0,
+        "deposit": 700,
+        "rating": 5,
+        "email": "ada",
+        "reference": "1",
+        "street": "Markt",
+        "guests": [
+          {
+            "idNumber": "1"
+          }
+        ]
+      },
+      "context": {},
+      "issues": [
+        {
+          "message": "A street needs its city",
+          "path": [
+            "city"
+          ],
+          "code": "required",
+          "params": {
+            "key": "city",
+            "dependentOn": "street"
+          },
+          "schema": "booking"
+        },
+        {
+          "message": "Value at \"postcode\" is required.",
+          "path": [
+            "postcode"
+          ],
+          "code": "required",
+          "params": {
+            "key": "postcode",
+            "dependentOn": "street"
+          },
+          "schema": "booking"
+        },
+        {
+          "message": "Check in must be a date such as 2026-01-31.",
+          "path": [
+            "checkIn"
+          ],
+          "code": "format",
+          "params": {
+            "format": "date",
+            "title": "Check in"
+          },
+          "schema": "booking"
+        },
+        {
+          "message": "Value at \"rooms\" must be more than 0 (got 0).",
+          "path": [
+            "rooms"
+          ],
+          "code": "exclusiveMinimum",
+          "params": {
+            "exclusiveMinimum": 0,
+            "value": 0
+          },
+          "schema": "booking"
+        },
+        {
+          "message": "Pay the deposit in steps of 500 cents",
+          "path": [
+            "deposit"
+          ],
+          "code": "multipleOf",
+          "params": {
+            "multipleOf": 500,
+            "value": 700
+          },
+          "schema": "booking"
+        },
+        {
+          "message": "Value at \"rating\" must be less than 5 (got 5).",
+          "path": [
+            "rating"
+          ],
+          "code": "exclusiveMaximum",
+          "params": {
+            "exclusiveMaximum": 5,
+            "value": 5
+          },
+          "schema": "booking"
+        },
+        {
+          "message": "Value at \"email\" does not match the expected pattern.",
+          "path": [
+            "email"
+          ],
+          "code": "pattern",
+          "params": {
+            "pattern": "^[^@\\s]+@[^@\\s]+$"
+          },
+          "schema": "booking"
+        },
+        {
+          "message": "Value at \"reference\" does not match the expected pattern.",
+          "path": [
+            "reference"
+          ],
+          "code": "pattern",
+          "params": {
+            "pattern": "^[A-Z]{2}-[0-9]{4}$"
+          },
+          "schema": "booking"
+        },
+        {
+          "message": "Value at \"guests.0.idType\" is required.",
+          "path": [
+            "guests",
+            0,
+            "idType"
+          ],
+          "code": "required",
+          "params": {
+            "key": "idType",
+            "dependentOn": "idNumber"
+          },
+          "schema": "booking"
+        }
+      ]
+    },
+    {
+      "schema": "booking",
+      "value": {
+        "checkIn": "2026-02-28",
+        "rooms": 1,
+        "deposit": 1000,
+        "rating": 4.5,
+        "email": "ada@example.com",
+        "reference": "BK-2026",
+        "street": "Markt",
+        "city": "Delft",
+        "postcode": "2611",
+        "guests": [
+          {}
+        ]
+      },
+      "context": {},
+      "issues": []
+    },
+    {
+      "schema": "payment",
+      "value": {
+        "amount": 5
+      },
+      "context": {},
+      "issues": [
+        {
+          "message": "Value at \"method\" is required.",
+          "path": [
+            "method"
+          ],
+          "code": "required",
+          "params": {
+            "key": "method"
+          },
+          "schema": "payment"
+        }
+      ]
+    },
+    {
+      "schema": "payment",
+      "value": {
+        "method": "cash",
+        "amount": 0
+      },
+      "context": {},
+      "issues": [
+        {
+          "message": "Value at \"method\" must be one of Card, Bank transfer.",
+          "path": [
+            "method"
+          ],
+          "code": "enum",
+          "params": {
+            "options": [
+              "card",
+              "bank"
+            ],
+            "titles": [
+              "Card",
+              "Bank transfer"
+            ]
+          },
+          "schema": "payment"
+        },
+        {
+          "message": "Value at \"amount\" must be at least 1 (got 0).",
+          "path": [
+            "amount"
+          ],
+          "code": "minimum",
+          "params": {
+            "minimum": 1,
+            "value": 0
+          },
+          "schema": "payment"
+        }
+      ]
+    },
+    {
+      "schema": "payment",
+      "value": {
+        "method": "card",
+        "amount": 5,
+        "iban": "12"
+      },
+      "context": {},
+      "issues": [
+        {
+          "message": "Value at \"cardToken\" is required.",
+          "path": [
+            "cardToken"
+          ],
+          "code": "required",
+          "params": {
+            "key": "cardToken"
+          },
+          "schema": "payment"
+        }
+      ]
+    },
+    {
+      "schema": "payment",
+      "value": {
+        "method": "bank",
+        "amount": 5000,
+        "iban": "12"
+      },
+      "context": {},
+      "issues": [
+        {
+          "message": "Value at \"reference\" is required.",
+          "path": [
+            "reference"
+          ],
+          "code": "required",
+          "params": {
+            "key": "reference"
+          },
+          "schema": "payment",
+          "mutation": "large"
+        },
+        {
+          "message": "Value at \"iban\" does not match the expected pattern.",
+          "path": [
+            "iban"
+          ],
+          "code": "pattern",
+          "params": {
+            "pattern": "^[A-Z]{2}"
+          },
+          "schema": "payment"
+        }
+      ]
+    },
+    {
+      "schema": "household",
+      "value": {
+        "home": {
+          "country": "FR"
+        },
+        "holiday": {
+          "country": "FR"
+        }
+      },
+      "context": {},
+      "issues": [
+        {
+          "message": "Value at \"home.city\" is required.",
+          "path": [
+            "home",
+            "city"
+          ],
+          "code": "required",
+          "params": {
+            "key": "city"
+          },
+          "schema": "household"
+        },
+        {
+          "message": "Value at \"home.country\" must be one of GB, NL.",
+          "path": [
+            "home",
+            "country"
+          ],
+          "code": "enum",
+          "params": {
+            "options": [
+              "GB",
+              "NL"
+            ]
+          },
+          "schema": "household"
+        }
+      ]
+    },
+    {
+      "schema": "household",
+      "value": {
+        "moving": true,
+        "home": {
+          "city": "Ee"
+        },
+        "holiday": {
+          "city": "Ee"
+        }
+      },
+      "context": {},
+      "issues": [
+        {
+          "message": "Value at \"home.city\" must be at least 3 characters long (got 2).",
+          "path": [
+            "home",
+            "city"
+          ],
+          "code": "minLength",
+          "params": {
+            "minLength": 3,
+            "length": 2
+          },
+          "schema": "household",
+          "mutation": "moving"
+        }
+      ]
+    },
+    {
+      "schema": "membership",
+      "value": {
+        "accountType": "personal",
+        "companyName": "Acme",
+        "nickname": "",
+        "seats": null,
+        "password": "",
+        "billing": {
+          "city": 5
+        },
+        "guests": [
+          {
+            "email": " "
+          }
+        ]
+      },
+      "context": {},
+      "issues": [
+        {
+          "message": "Value at \"guests.0.email\" is required.",
+          "path": [
+            "guests",
+            0,
+            "email"
+          ],
+          "code": "required",
+          "params": {
+            "key": "email"
+          },
+          "schema": "membership"
+        }
+      ]
+    },
+    {
+      "schema": "membership",
+      "value": {
+        "accountType": "business",
+        "companyName": " Acme ",
+        "nickname": "  ",
+        "billing": {
+          "country": "nl"
+        },
+        "guests": [
+          {
+            "email": " "
+          }
+        ]
+      },
+      "context": {},
+      "issues": [
+        {
+          "message": "Value at \"billing.city\" is required.",
+          "path": [
+            "billing",
+            "city"
+          ],
+          "code": "required",
+          "params": {
+            "key": "city"
+          },
+          "schema": "membership"
+        },
+        {
+          "message": "Value at \"billing.country\" must be one of GB, NL.",
+          "path": [
+            "billing",
+            "country"
+          ],
+          "code": "enum",
+          "params": {
+            "options": [
+              "GB",
+              "NL"
+            ]
+          },
+          "schema": "membership"
+        },
+        {
+          "message": "Value at \"guests.0.email\" is required.",
+          "path": [
+            "guests",
+            0,
+            "email"
+          ],
+          "code": "required",
+          "params": {
+            "key": "email"
+          },
+          "schema": "membership"
+        }
+      ]
+    },
+    {
+      "schema": "membership",
+      "value": {
+        "accountType": "business",
+        "companyName": " A "
+      },
+      "context": {},
+      "issues": [
+        {
+          "message": "Value at \"billing\" is required.",
+          "path": [
+            "billing"
+          ],
+          "code": "required",
+          "params": {
+            "key": "billing"
+          },
+          "schema": "membership"
+        },
+        {
+          "message": "Value at \"companyName\" must be at least 2 characters long (got 1).",
+          "path": [
+            "companyName"
+          ],
+          "code": "minLength",
+          "params": {
+            "minLength": 2,
+            "length": 1
+          },
+          "schema": "membership"
+        }
+      ]
+    },
+    {
+      "schema": "order",
+      "value": {
+        "total": 1200,
+        "deposit": 100000
+      },
+      "context": {},
+      "issues": []
+    },
+    {
+      "schema": "order",
+      "value": {
+        "total": 1200,
+        "deposit": 501
+      },
+      "context": {
+        "country": "nl",
+        "depositLimit": 500
+      },
+      "issues": [
+        {
+          "message": "The minimum order is 1500 cents",
+          "path": [
+            "total"
+          ],
+          "code": "minimum",
+          "params": {
+            "minimum": 1500,
+            "value": 1200
+          },
+          "schema": "order"
+        },
+        {
+          "message": "Value at \"deposit\" must be at most 500 (got 501).",
+          "path": [
+            "deposit"
+          ],
+          "code": "maximum",
+          "params": {
+            "maximum": 500,
+            "value": 501
+          },
+          "schema": "order"
+        }
+      ]
+    },
+    {
+      "schema": "order",
+      "value": {
+        "insured": 5000
+      },
+      "context": {},
+      "issues": []
+    },
+    {
+      "schema": "order",
+      "value": {
+        "insured": 5001
+      },
+      "context": {},
+      "issues": [
+        {
+          "message": "Value at \"insured\" must be at most 5000 (got 5001).",
+          "path": [
+            "insured"
+          ],
+          "code": "maximum",
+          "params": {
+            "maximum": 5000,
+            "value": 5001
+          },
+          "schema": "order"
+        }
+      ]
+    },
+    {
+      "schema": "order",
+      "value": {
+        "country": "us",
+        "documentKind": "idCard"
+      },
+      "context": {},
+      "issues": [
+        {
+          "message": "Value at \"documentKind\" must be one of Passport, Driver's license.",
+          "path": [
+            "documentKind"
+          ],
+          "code": "enum",
+          "params": {
+            "options": [
+              "passport",
+              "driversLicense"
+            ],
+            "titles": [
+              "Passport",
+              "Driver's license"
+            ]
+          },
+          "schema": "order"
+        }
+      ]
+    },
+    {
+      "schema": "order",
+      "value": {
+        "country": "fr",
+        "documentKind": "anything"
+      },
+      "context": {},
+      "issues": []
+    },
+    {
+      "schema": "order",
+      "value": {
+        "payment": "giftCard",
+        "discount": 11
+      },
+      "context": {
+        "country": "nl"
+      },
+      "issues": [
+        {
+          "message": "Gift card orders take at most 10 percent off",
+          "path": [
+            "discount"
+          ],
+          "code": "maximum",
+          "params": {
+            "maximum": 10,
+            "value": 11
+          },
+          "schema": "order",
+          "mutation": "giftCardCap"
+        }
+      ]
+    },
+    {
+      "schema": "order",
+      "value": {
+        "discount": 21
+      },
+      "context": {
+        "country": "nl"
+      },
+      "issues": [
+        {
+          "message": "Discounts in this market are at most 20 percent",
+          "path": [
+            "discount"
+          ],
+          "code": "maximum",
+          "params": {
+            "maximum": 20,
+            "value": 21
+          },
+          "schema": "order",
+          "mutation": "marketCap"
+        }
+      ]
+    },
+    {
+      "schema": "order",
+      "value": {
+        "discount": 31
+      },
+      "context": {},
+      "issues": [
+        {
+          "message": "At most 30 percent off",
+          "path": [
+            "discount"
+          ],
+          "code": "maximum",
+          "params": {
+            "maximum": 30,
+            "value": 31
+          },
+          "schema": "order"
+        }
+      ]
+    },
+    {
+      "schema": "subscription",
+      "value": {
+        "country": "be",
+        "amount": 1.5,
+        "newsletter": "yes",
+        "topics": [
+          "news",
+          "weather"
+        ],
+        "notify": {
+          "email": 1
+        },
+        "readers": [
+          {},
+          {
+            "email": 5
+          },
+          {
+            "email": "a"
+          }
+        ],
+        "labels": {
+          "a": 1
+        },
+        "referrer": 5,
+        "other": true
+      },
+      "context": {},
+      "issues": [
+        {
+          "message": "Country must be one of nl, us.",
+          "path": [
+            "country"
+          ],
+          "code": "enum",
+          "params": {
+            "options": [
+              "nl",
+              "us"
+            ],
+            "title": "Country"
+          },
+          "schema": "subscription"
+        },
+        {
+          "message": "Amount must be a whole number.",
+          "path": [
+            "amount"
+          ],
+          "code": "type",
+          "params": {
+            "type": "integer",
+            "received": "number",
+            "title": "Amount"
+          },
+          "schema": "subscription"
+        },
+        {
+          "message": "Newsletter must be yes or no.",
+          "path": [
+            "newsletter"
+          ],
+          "code": "type",
+          "params": {
+            "type": "boolean",
+            "received": "string",
+            "title": "Newsletter"
+          },
+          "schema": "subscription"
+        },
+        {
+          "message": "Value at \"topics.1\" must be one of news, offers.",
+          "path": [
+            "topics",
+            1
+          ],
+          "code": "enum",
+          "params": {
+            "options": [
+              "news",
+              "offers"
+            ]
+          },
+          "schema": "subscription"
+        },
+        {
+          "message": "Value at \"notify.email\" must be a boolean (got number).",
+          "path": [
+            "notify",
+            "email"
+          ],
+          "code": "type",
+          "params": {
+            "type": "boolean",
+            "received": "number"
+          },
+          "schema": "subscription"
+        },
+        {
+          "message": "Readers must have at most 2 items.",
+          "path": [
+            "readers"
+          ],
+          "code": "maxItems",
+          "params": {
+            "maxItems": 2,
+            "count": 3,
+            "title": "Readers"
+          },
+          "schema": "subscription"
+        },
+        {
+          "message": "Value at \"readers.0.email\" is required.",
+          "path": [
+            "readers",
+            0,
+            "email"
+          ],
+          "code": "required",
+          "params": {
+            "key": "email"
+          },
+          "schema": "subscription"
+        },
+        {
+          "message": "Value at \"readers.1.email\" must be a string (got number).",
+          "path": [
+            "readers",
+            1,
+            "email"
+          ],
+          "code": "type",
+          "params": {
+            "type": "string",
+            "received": "number"
+          },
+          "schema": "subscription"
+        },
+        {
+          "message": "Value at \"labels.a\" must be a string (got number).",
+          "path": [
+            "labels",
+            "a"
+          ],
+          "code": "type",
+          "params": {
+            "type": "string",
+            "received": "number"
+          },
+          "schema": "subscription"
+        },
+        {
+          "message": "Referrer is not valid.",
+          "path": [
+            "referrer"
+          ],
+          "code": "oneOf",
+          "params": {
+            "matches": 0,
+            "title": "Referrer"
+          },
+          "schema": "subscription"
+        },
+        {
+          "message": "Value at \"other\" is not allowed.",
+          "path": [
+            "other"
+          ],
+          "code": "additionalProperties",
+          "params": {
+            "key": "other"
+          },
+          "schema": "subscription"
+        }
+      ]
+    },
+    {
       "schema": "missing",
       "value": {},
       "context": {},
@@ -627,6 +2320,760 @@
           "schema": "missing"
         }
       ]
+    }
+  ],
+  "starts": [
+    {
+      "schema": "signUp",
+      "context": {},
+      "startingValues": {
+        "accountType": "personal",
+        "newsletter": true
+      }
+    },
+    {
+      "schema": "signUp",
+      "saved": {
+        "id": 7,
+        "email": "a@b.co",
+        "accountType": null,
+        "displayName": "Ada"
+      },
+      "context": {},
+      "startingValues": {
+        "displayName": "Ada",
+        "newsletter": true
+      }
+    },
+    {
+      "schema": "membership",
+      "saved": {
+        "accountType": "business",
+        "guests": [
+          {
+            "id": 1,
+            "email": "x@y.z"
+          },
+          {}
+        ]
+      },
+      "context": {},
+      "startingValues": {
+        "accountType": "business",
+        "guests": [
+          {
+            "email": "x@y.z"
+          },
+          {}
+        ]
+      }
+    },
+    {
+      "schema": "household",
+      "saved": {
+        "moving": true,
+        "people": [
+          {
+            "name": "Ada",
+            "age": 3
+          }
+        ],
+        "extra": 1
+      },
+      "context": {},
+      "startingValues": {
+        "moving": true
+      }
+    },
+    {
+      "schema": "delivery",
+      "context": {
+        "country": "nl"
+      },
+      "startingValues": {}
+    },
+    {
+      "schema": "order",
+      "saved": {
+        "total": 5,
+        "payment": null
+      },
+      "context": {
+        "country": "nl"
+      },
+      "startingValues": {
+        "total": 5
+      }
+    },
+    {
+      "schema": "subscription",
+      "context": {},
+      "startingValues": {
+        "amount": 1000,
+        "country": "nl",
+        "greeting": "Hallo",
+        "language": "dutch",
+        "newsletter": true,
+        "notify": {
+          "email": true
+        },
+        "topics": [
+          "news"
+        ]
+      }
+    },
+    {
+      "schema": "subscription",
+      "context": {
+        "country": "nl"
+      },
+      "startingValues": {
+        "amount": 1500,
+        "country": "nl",
+        "greeting": "Hallo",
+        "language": "dutch",
+        "newsletter": true,
+        "notify": {
+          "email": true
+        },
+        "topics": [
+          "news"
+        ]
+      }
+    },
+    {
+      "schema": "subscription",
+      "saved": {
+        "country": "us"
+      },
+      "context": {},
+      "startingValues": {
+        "amount": 1000,
+        "country": "us",
+        "newsletter": true,
+        "notify": {
+          "email": true
+        },
+        "topics": [
+          "news"
+        ]
+      }
+    },
+    {
+      "schema": "subscription",
+      "saved": {
+        "id": 7,
+        "newsletter": null,
+        "topics": null,
+        "notify": {
+          "sms": true,
+          "push": true
+        },
+        "address": {},
+        "readers": [
+          {
+            "id": 1,
+            "email": "a@b.co"
+          },
+          {
+            "role": "owner"
+          },
+          null
+        ],
+        "labels": {
+          "colour": "red",
+          "size": null
+        }
+      },
+      "context": {},
+      "startingValues": {
+        "address": {},
+        "amount": 1000,
+        "country": "nl",
+        "greeting": "Hallo",
+        "labels": {
+          "colour": "red"
+        },
+        "language": "dutch",
+        "notify": {
+          "email": true,
+          "sms": true
+        },
+        "readers": [
+          {
+            "email": "a@b.co",
+            "role": "reader"
+          },
+          {
+            "role": "owner"
+          },
+          null
+        ]
+      }
+    },
+    {
+      "schema": "checkout",
+      "saved": {
+        "billing": "no",
+        "shipping": []
+      },
+      "context": {},
+      "startingValues": {
+        "billing": "no",
+        "shipping": []
+      }
+    },
+    {
+      "schema": "missing",
+      "saved": {
+        "a": 1
+      },
+      "context": {},
+      "startingValues": {}
+    }
+  ],
+  "forms": [
+    {
+      "schema": "subscription",
+      "data": [
+        [
+          "country",
+          "nl"
+        ],
+        [
+          "language",
+          "nl"
+        ],
+        [
+          "amount",
+          "12"
+        ],
+        [
+          "newsletter",
+          "on"
+        ],
+        [
+          "notify.sms",
+          "true"
+        ],
+        [
+          "other",
+          "1"
+        ]
+      ],
+      "value": {
+        "country": "nl",
+        "language": "nl",
+        "amount": 12,
+        "newsletter": true,
+        "notify": {
+          "sms": true,
+          "email": false
+        }
+      }
+    },
+    {
+      "schema": "subscription",
+      "data": [
+        [
+          "amount",
+          " 12 "
+        ],
+        [
+          "newsletter",
+          "false"
+        ],
+        [
+          "notify.email",
+          "false"
+        ],
+        [
+          "greeting",
+          " Hi "
+        ]
+      ],
+      "value": {
+        "amount": 12,
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        },
+        "greeting": " Hi "
+      }
+    },
+    {
+      "schema": "subscription",
+      "data": [
+        [
+          "amount",
+          "12px"
+        ],
+        [
+          "newsletter",
+          "maybe"
+        ],
+        [
+          "country",
+          ""
+        ]
+      ],
+      "value": {
+        "amount": "12px",
+        "newsletter": "maybe",
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "subscription",
+      "data": [
+        [
+          "amount",
+          "1e3"
+        ],
+        [
+          "amount",
+          "2"
+        ]
+      ],
+      "value": {
+        "amount": 2,
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "subscription",
+      "data": [
+        [
+          "amount",
+          "12345678901234567890"
+        ]
+      ],
+      "value": {
+        "amount": "12345678901234567890",
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "subscription",
+      "data": [
+        [
+          "amount",
+          "1e999"
+        ]
+      ],
+      "value": {
+        "amount": "1e999",
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "subscription",
+      "data": [],
+      "value": {
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "subscription",
+      "data": [
+        [
+          "topics",
+          "news"
+        ],
+        [
+          "topics",
+          "offers"
+        ]
+      ],
+      "value": {
+        "topics": [
+          "news",
+          "offers"
+        ],
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "subscription",
+      "data": [
+        [
+          "topics",
+          "news"
+        ]
+      ],
+      "value": {
+        "topics": [
+          "news"
+        ],
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "subscription",
+      "data": [
+        [
+          "topics[]",
+          "news"
+        ],
+        [
+          "topics[]",
+          "offers"
+        ]
+      ],
+      "value": {
+        "topics": [
+          "news",
+          "offers"
+        ],
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "subscription",
+      "data": [
+        [
+          "readers.1.email",
+          "b"
+        ],
+        [
+          "readers.0.email",
+          "a"
+        ],
+        [
+          "readers.1.role",
+          "owner"
+        ]
+      ],
+      "value": {
+        "readers": [
+          {
+            "email": "a"
+          },
+          {
+            "email": "b",
+            "role": "owner"
+          }
+        ],
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "subscription",
+      "data": [
+        [
+          "readers[0].email",
+          "a"
+        ],
+        [
+          "readers[0][role]",
+          "owner"
+        ],
+        [
+          "readers[2].email",
+          "c"
+        ],
+        [
+          "amount",
+          "1"
+        ]
+      ],
+      "value": {
+        "readers": [
+          {
+            "email": "a",
+            "role": "owner"
+          },
+          {},
+          {
+            "email": "c"
+          }
+        ],
+        "amount": 1,
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "subscription",
+      "data": [
+        [
+          "readers.5000000.email",
+          "a"
+        ],
+        [
+          "amount",
+          "1"
+        ]
+      ],
+      "value": {
+        "amount": 1,
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "subscription",
+      "data": [
+        [
+          "readers.3.email",
+          "a"
+        ]
+      ],
+      "value": {
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "subscription",
+      "data": [
+        [
+          "labels.colour",
+          "red"
+        ],
+        [
+          "labels.__proto__",
+          "x"
+        ],
+        [
+          "__proto__.admin",
+          "true"
+        ],
+        [
+          "constructor",
+          "1"
+        ]
+      ],
+      "value": {
+        "labels": {
+          "colour": "red",
+          "__proto__": "x"
+        },
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "signUp",
+      "data": [
+        [
+          "accountType",
+          "business"
+        ],
+        [
+          "taxId",
+          "DE123456789"
+        ],
+        [
+          "email",
+          "a@b.co"
+        ],
+        [
+          "newsletter",
+          "on"
+        ]
+      ],
+      "value": {
+        "accountType": "business",
+        "taxId": "DE123456789",
+        "newsletter": true
+      }
+    },
+    {
+      "schema": "payment",
+      "data": [
+        [
+          "method",
+          "bank"
+        ],
+        [
+          "amount",
+          "500"
+        ],
+        [
+          "iban",
+          "NL1"
+        ],
+        [
+          "cardToken",
+          ""
+        ]
+      ],
+      "value": {
+        "method": "bank",
+        "amount": 500,
+        "iban": "NL1"
+      }
+    },
+    {
+      "schema": "booking",
+      "data": [
+        [
+          "checkIn",
+          "2026-12-24"
+        ],
+        [
+          "rooms",
+          "2"
+        ],
+        [
+          "guests.0.idType",
+          "passport"
+        ],
+        [
+          "street",
+          "Markt"
+        ]
+      ],
+      "value": {
+        "checkIn": "2026-12-24",
+        "rooms": 2,
+        "guests": [
+          {
+            "idType": "passport"
+          }
+        ],
+        "street": "Markt"
+      }
+    },
+    {
+      "schema": "household",
+      "data": [
+        [
+          "moving",
+          "on"
+        ],
+        [
+          "home.city",
+          "Delft"
+        ],
+        [
+          "people.0.name",
+          "Ada"
+        ],
+        [
+          "people.0.age",
+          "36"
+        ]
+      ],
+      "value": {
+        "moving": true,
+        "home": {
+          "city": "Delft"
+        }
+      }
+    },
+    {
+      "schema": "subscription",
+      "data": [
+        [
+          "referrer",
+          ""
+        ],
+        [
+          "language",
+          ""
+        ]
+      ],
+      "value": {
+        "referrer": null,
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "subscription",
+      "data": [
+        [
+          "referrer",
+          "A"
+        ]
+      ],
+      "value": {
+        "referrer": "A",
+        "newsletter": false,
+        "notify": {
+          "email": false,
+          "sms": false
+        }
+      }
+    },
+    {
+      "schema": "order",
+      "data": [
+        [
+          "country",
+          "nl"
+        ],
+        [
+          "total",
+          "1500"
+        ],
+        [
+          "express",
+          "on"
+        ],
+        [
+          "payment",
+          "giftCard"
+        ]
+      ],
+      "value": {
+        "country": "nl",
+        "total": 1500,
+        "payment": "giftCard"
+      }
     }
   ],
   "members": {
@@ -674,7 +3121,30 @@
           "taxId",
           "newsletter"
         ]
-      }
+      },
+      "hash": "nnGLayoAHH",
+      "dependents": {
+        "accountType": [
+          "taxId",
+          "newsletter"
+        ]
+      },
+      "progress": {
+        "required": [
+          "accountType",
+          "displayName"
+        ],
+        "missing": [
+          "accountType",
+          "displayName"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {
+        "accountType": "personal",
+        "newsletter": true
+      },
+      "payload": null
     },
     "accountType": {
       "path": "accountType",
@@ -705,7 +3175,16 @@
             "title": "Business"
           }
         }
-      }
+      },
+      "hash": "nnGLayoAHH",
+      "dependents": {},
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": "personal",
+      "payload": null
     },
     "displayName": {
       "path": "displayName",
@@ -724,7 +3203,16 @@
           "Ada",
           "Grace Hopper"
         ]
-      }
+      },
+      "hash": "nnGLayoAHH",
+      "dependents": {},
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": null,
+      "payload": null
     },
     "taxId": {
       "path": "taxId",
@@ -735,7 +3223,16 @@
       "reads": [],
       "annotations": {
         "title": "VAT number"
-      }
+      },
+      "hash": "nnGLayoAHH",
+      "dependents": {},
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": null,
+      "payload": null
     },
     "businessTaxId": {
       "path": "taxId",
@@ -748,7 +3245,16 @@
       "reads": [],
       "annotations": {
         "title": "VAT number"
-      }
+      },
+      "hash": "nnGLayoAHH",
+      "dependents": {},
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": null,
+      "payload": null
     },
     "newsletter": {
       "path": "newsletter",
@@ -760,7 +3266,16 @@
       "annotations": {
         "title": "Send me product news",
         "default": true
-      }
+      },
+      "hash": "nnGLayoAHH",
+      "dependents": {},
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": true,
+      "payload": null
     },
     "businessNewsletter": {
       "path": "newsletter",
@@ -772,7 +3287,16 @@
       "annotations": {
         "title": "Send me product news",
         "default": false
-      }
+      },
+      "hash": "nnGLayoAHH",
+      "dependents": {},
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": true,
+      "payload": null
     },
     "business": {
       "path": "",
@@ -820,6 +3344,32 @@
           "taxId",
           "newsletter"
         ]
+      },
+      "hash": "nnGLayoAHH",
+      "dependents": {
+        "accountType": [
+          "taxId",
+          "newsletter"
+        ]
+      },
+      "progress": {
+        "required": [
+          "accountType",
+          "displayName",
+          "taxId"
+        ],
+        "missing": [
+          "displayName",
+          "taxId"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {
+        "accountType": "personal",
+        "newsletter": true
+      },
+      "payload": {
+        "accountType": "business"
       }
     },
     "checkout": {
@@ -877,7 +3427,27 @@
         "shippingCountry",
         "billingCountry"
       ],
-      "annotations": {}
+      "annotations": {},
+      "hash": "OIKtRhta3n",
+      "dependents": {
+        "shippingCountry": [
+          "customsDescription"
+        ],
+        "billingCountry": [
+          "customsDescription"
+        ]
+      },
+      "progress": {
+        "required": [
+          "billingCountry"
+        ],
+        "missing": [
+          "billingCountry"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": null
     },
     "register": {
       "path": "",
@@ -904,7 +3474,29 @@
         "shippingCountry",
         "billingCountry"
       ],
-      "annotations": {}
+      "annotations": {},
+      "hash": "WlHCF6005V",
+      "dependents": {
+        "confirmPassword": [],
+        "password": [
+          "confirmPassword"
+        ],
+        "shippingCountry": [],
+        "billingCountry": [
+          "shippingCountry"
+        ]
+      },
+      "progress": {
+        "required": [
+          "password"
+        ],
+        "missing": [
+          "password"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": null
     },
     "profile": {
       "path": "",
@@ -925,7 +3517,1362 @@
       "options": {},
       "renderAs": "object",
       "reads": [],
-      "annotations": {}
+      "annotations": {},
+      "hash": "yVjhxurG9O",
+      "dependents": {},
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": null
+    },
+    "delivery": {
+      "path": "",
+      "fieldKeys": [
+        "city",
+        "country",
+        "document",
+        "express",
+        "insured",
+        "street"
+      ],
+      "constraints": {
+        "country": {},
+        "express": {},
+        "document": {},
+        "street": {},
+        "city": {
+          "required": true
+        },
+        "insured": {}
+      },
+      "options": {},
+      "renderAs": "object",
+      "reads": [
+        "express",
+        "insured",
+        "document",
+        "country",
+        "street"
+      ],
+      "annotations": {},
+      "hash": "dALbBY2hE4",
+      "dependents": {
+        "express": [
+          "document",
+          "insured"
+        ],
+        "insured": [
+          "city"
+        ],
+        "document": [
+          "insured"
+        ],
+        "country": [
+          "document",
+          "insured"
+        ],
+        "street": [
+          "document",
+          "insured"
+        ]
+      },
+      "progress": {
+        "required": [
+          "city"
+        ],
+        "missing": [
+          "city"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": null
+    },
+    "deliveryExpress": {
+      "path": "",
+      "fieldKeys": [
+        "city",
+        "country",
+        "document",
+        "express",
+        "insured",
+        "street"
+      ],
+      "constraints": {
+        "country": {},
+        "express": {},
+        "document": {},
+        "street": {},
+        "city": {
+          "required": true
+        },
+        "insured": {}
+      },
+      "options": {
+        "document": [
+          {
+            "value": "passport"
+          },
+          {
+            "value": "idCard"
+          }
+        ]
+      },
+      "renderAs": "object",
+      "reads": [
+        "express",
+        "insured",
+        "document",
+        "country",
+        "street"
+      ],
+      "annotations": {},
+      "hash": "dALbBY2hE4",
+      "dependents": {
+        "express": [
+          "document",
+          "insured"
+        ],
+        "insured": [
+          "city"
+        ],
+        "document": [
+          "insured"
+        ],
+        "country": [
+          "document",
+          "insured"
+        ],
+        "street": [
+          "document",
+          "insured"
+        ]
+      },
+      "progress": {
+        "required": [
+          "city"
+        ],
+        "missing": [
+          "city"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": {
+        "country": "nl",
+        "express": true
+      }
+    },
+    "payment": {
+      "path": "",
+      "fieldKeys": [
+        "method",
+        "amount"
+      ],
+      "constraints": {
+        "amount": {
+          "required": true,
+          "min": 1,
+          "step": 1
+        },
+        "method": {
+          "required": true
+        }
+      },
+      "options": {
+        "method": [
+          {
+            "value": "card",
+            "title": "Card"
+          },
+          {
+            "value": "bank",
+            "title": "Bank transfer"
+          }
+        ]
+      },
+      "renderAs": "object",
+      "reads": [
+        "amount",
+        "method"
+      ],
+      "annotations": {
+        "order": [
+          "method",
+          "amount"
+        ]
+      },
+      "hash": "8qIUTp8ASj",
+      "dependents": {
+        "amount": [
+          "reference"
+        ],
+        "method": [
+          "cardToken",
+          "saveCard",
+          "iban",
+          "reference"
+        ]
+      },
+      "progress": {
+        "required": [
+          "method",
+          "amount"
+        ],
+        "missing": [
+          "method",
+          "amount"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": null
+    },
+    "paymentIban": {
+      "path": "iban",
+      "fieldKeys": [],
+      "constraints": {
+        "required": true
+      },
+      "options": [],
+      "renderAs": "text",
+      "reads": [],
+      "annotations": {},
+      "hash": "8qIUTp8ASj",
+      "dependents": {},
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": null,
+      "payload": null
+    },
+    "paymentBank": {
+      "path": "",
+      "fieldKeys": [
+        "method",
+        "amount",
+        "iban",
+        "reference"
+      ],
+      "constraints": {
+        "amount": {
+          "required": true,
+          "min": 1,
+          "step": 1
+        },
+        "method": {
+          "required": true
+        },
+        "iban": {
+          "required": true
+        },
+        "reference": {
+          "required": true
+        }
+      },
+      "options": {
+        "method": [
+          {
+            "value": "card",
+            "title": "Card"
+          },
+          {
+            "value": "bank",
+            "title": "Bank transfer"
+          }
+        ]
+      },
+      "renderAs": "object",
+      "reads": [
+        "amount",
+        "method"
+      ],
+      "annotations": {
+        "order": [
+          "method",
+          "amount"
+        ]
+      },
+      "hash": "8qIUTp8ASj",
+      "dependents": {
+        "amount": [
+          "reference"
+        ],
+        "method": [
+          "cardToken",
+          "saveCard",
+          "iban",
+          "reference"
+        ]
+      },
+      "progress": {
+        "required": [
+          "method",
+          "amount",
+          "iban",
+          "reference"
+        ],
+        "missing": [
+          "iban",
+          "reference"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": {
+        "method": "bank",
+        "amount": 5000
+      }
+    },
+    "paymentBankMethod": {
+      "path": "method",
+      "fieldKeys": [],
+      "constraints": {
+        "required": true
+      },
+      "options": [
+        {
+          "value": "card",
+          "title": "Card"
+        },
+        {
+          "value": "bank",
+          "title": "Bank transfer"
+        }
+      ],
+      "renderAs": "select",
+      "reads": [],
+      "annotations": {
+        "options": {
+          "card": {
+            "title": "Card"
+          },
+          "bank": {
+            "title": "Bank transfer"
+          }
+        }
+      },
+      "hash": "8qIUTp8ASj",
+      "dependents": {},
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": null,
+      "payload": "bank"
+    },
+    "household": {
+      "path": "",
+      "fieldKeys": [
+        "holiday",
+        "home",
+        "moving"
+      ],
+      "constraints": {
+        "moving": {},
+        "home": {
+          "required": true
+        },
+        "home.city": {
+          "required": true,
+          "maxLength": 40
+        },
+        "home.country": {},
+        "holiday": {},
+        "holiday.city": {
+          "maxLength": 40
+        },
+        "holiday.country": {}
+      },
+      "options": {
+        "home.country": [
+          {
+            "value": "GB"
+          },
+          {
+            "value": "NL"
+          }
+        ],
+        "holiday.country": [
+          {
+            "value": "GB"
+          },
+          {
+            "value": "NL"
+          },
+          {
+            "value": "FR"
+          }
+        ]
+      },
+      "renderAs": "object",
+      "reads": [
+        "moving"
+      ],
+      "annotations": {},
+      "hash": "zXipVgqnzL",
+      "dependents": {
+        "moving": [
+          "home.city"
+        ]
+      },
+      "progress": {
+        "required": [
+          "home"
+        ],
+        "missing": [
+          "home"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": null
+    },
+    "householdHoliday": {
+      "path": "holiday",
+      "fieldKeys": [
+        "city",
+        "country"
+      ],
+      "constraints": {
+        "city": {
+          "maxLength": 40
+        },
+        "country": {}
+      },
+      "options": {
+        "country": [
+          {
+            "value": "GB"
+          },
+          {
+            "value": "NL"
+          },
+          {
+            "value": "FR"
+          }
+        ]
+      },
+      "renderAs": "object",
+      "reads": [],
+      "annotations": {},
+      "hash": "zXipVgqnzL",
+      "dependents": {},
+      "progress": {
+        "required": [
+          "city"
+        ],
+        "missing": [
+          "city"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": null
+    },
+    "householdMoving": {
+      "path": "",
+      "fieldKeys": [
+        "holiday",
+        "home",
+        "moving"
+      ],
+      "constraints": {
+        "moving": {},
+        "home": {
+          "required": true
+        },
+        "home.city": {
+          "required": true,
+          "minLength": 3,
+          "maxLength": 40
+        },
+        "home.country": {},
+        "holiday": {},
+        "holiday.city": {
+          "maxLength": 40
+        },
+        "holiday.country": {}
+      },
+      "options": {
+        "home.country": [
+          {
+            "value": "GB"
+          },
+          {
+            "value": "NL"
+          }
+        ],
+        "holiday.country": [
+          {
+            "value": "GB"
+          },
+          {
+            "value": "NL"
+          },
+          {
+            "value": "FR"
+          }
+        ]
+      },
+      "renderAs": "object",
+      "reads": [
+        "moving"
+      ],
+      "annotations": {},
+      "hash": "zXipVgqnzL",
+      "dependents": {
+        "moving": [
+          "home.city"
+        ]
+      },
+      "progress": {
+        "required": [
+          "home"
+        ],
+        "missing": [
+          "home"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": {
+        "moving": true
+      }
+    },
+    "membership": {
+      "path": "",
+      "fieldKeys": [
+        "accountType",
+        "billing",
+        "companyName",
+        "guests",
+        "nickname",
+        "password",
+        "seats"
+      ],
+      "constraints": {
+        "accountType": {
+          "required": true
+        },
+        "companyName": {
+          "required": true,
+          "minLength": 2
+        },
+        "nickname": {
+          "minLength": 2
+        },
+        "seats": {
+          "min": 1,
+          "step": 1
+        },
+        "password": {},
+        "billing": {
+          "required": true
+        },
+        "billing.city": {
+          "required": true,
+          "maxLength": 40
+        },
+        "billing.country": {},
+        "guests": {
+          "multiple": true
+        }
+      },
+      "options": {
+        "accountType": [
+          {
+            "value": "personal"
+          },
+          {
+            "value": "business"
+          }
+        ],
+        "billing.country": [
+          {
+            "value": "GB"
+          },
+          {
+            "value": "NL"
+          }
+        ]
+      },
+      "renderAs": "object",
+      "reads": [
+        "accountType"
+      ],
+      "annotations": {},
+      "hash": "iGzr9zF0dm",
+      "dependents": {
+        "accountType": [
+          "companyName",
+          "billing"
+        ]
+      },
+      "progress": {
+        "required": [
+          "accountType",
+          "guests.0.email"
+        ],
+        "missing": [
+          "guests.0.email"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": {
+        "accountType": "personal",
+        "password": "",
+        "guests": [
+          {}
+        ]
+      }
+    },
+    "membershipCompany": {
+      "path": "companyName",
+      "fieldKeys": [],
+      "constraints": {
+        "required": true,
+        "minLength": 2
+      },
+      "options": [],
+      "renderAs": "text",
+      "reads": [],
+      "annotations": {},
+      "hash": "iGzr9zF0dm",
+      "dependents": {},
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": true,
+      "startingValues": null,
+      "payload": null
+    },
+    "membershipBusiness": {
+      "path": "",
+      "fieldKeys": [
+        "accountType",
+        "billing",
+        "companyName",
+        "guests",
+        "nickname",
+        "password",
+        "seats"
+      ],
+      "constraints": {
+        "accountType": {
+          "required": true
+        },
+        "companyName": {
+          "required": true,
+          "minLength": 2
+        },
+        "nickname": {
+          "minLength": 2
+        },
+        "seats": {
+          "min": 1,
+          "step": 1
+        },
+        "password": {},
+        "billing": {
+          "required": true
+        },
+        "billing.city": {
+          "required": true,
+          "maxLength": 40
+        },
+        "billing.country": {},
+        "guests": {
+          "multiple": true
+        }
+      },
+      "options": {
+        "accountType": [
+          {
+            "value": "personal"
+          },
+          {
+            "value": "business"
+          }
+        ],
+        "billing.country": [
+          {
+            "value": "GB"
+          },
+          {
+            "value": "NL"
+          }
+        ]
+      },
+      "renderAs": "object",
+      "reads": [
+        "accountType"
+      ],
+      "annotations": {},
+      "hash": "iGzr9zF0dm",
+      "dependents": {
+        "accountType": [
+          "companyName",
+          "billing"
+        ]
+      },
+      "progress": {
+        "required": [
+          "accountType",
+          "companyName",
+          "billing",
+          "billing.city",
+          "guests.0.email"
+        ],
+        "missing": [
+          "billing.city",
+          "guests.0.email"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": {
+        "accountType": "business",
+        "companyName": "Acme",
+        "billing": {
+          "country": "nl"
+        },
+        "guests": [
+          {}
+        ]
+      }
+    },
+    "membershipBusinessCompany": {
+      "path": "companyName",
+      "fieldKeys": [],
+      "constraints": {
+        "required": true,
+        "minLength": 2
+      },
+      "options": [],
+      "renderAs": "text",
+      "reads": [],
+      "annotations": {},
+      "hash": "iGzr9zF0dm",
+      "dependents": {},
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": null,
+      "payload": "Acme"
+    },
+    "membershipGuest": {
+      "path": "guests.0",
+      "fieldKeys": [
+        "email"
+      ],
+      "constraints": {
+        "email": {
+          "required": true
+        }
+      },
+      "options": {},
+      "renderAs": "object",
+      "reads": [],
+      "annotations": {},
+      "hash": "iGzr9zF0dm",
+      "dependents": {},
+      "progress": {
+        "required": [
+          "email"
+        ],
+        "missing": [
+          "email"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": {}
+    },
+    "booking": {
+      "path": "",
+      "fieldKeys": [
+        "checkIn",
+        "city",
+        "deposit",
+        "email",
+        "guests",
+        "postcode",
+        "rating",
+        "reference",
+        "rooms",
+        "street"
+      ],
+      "constraints": {
+        "checkIn": {
+          "required": true
+        },
+        "rooms": {
+          "min": 1,
+          "max": 9,
+          "step": 1
+        },
+        "deposit": {
+          "min": 500,
+          "max": 99500,
+          "step": 500
+        },
+        "rating": {
+          "min": 0,
+          "max": 5
+        },
+        "email": {},
+        "reference": {},
+        "street": {},
+        "city": {},
+        "postcode": {},
+        "guests": {
+          "multiple": true
+        }
+      },
+      "options": {},
+      "renderAs": "object",
+      "reads": [
+        "street",
+        "guests[].idNumber",
+        "guests[].idType"
+      ],
+      "annotations": {},
+      "hash": "LRcXtuaVAk",
+      "dependents": {
+        "street": [
+          "city",
+          "postcode"
+        ],
+        "guests[].idNumber": [
+          "guests[].idType"
+        ],
+        "guests[].idType": [
+          "guests[].idNumber"
+        ]
+      },
+      "progress": {
+        "required": [
+          "checkIn"
+        ],
+        "missing": [
+          "checkIn"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": null
+    },
+    "bookingCheckIn": {
+      "path": "checkIn",
+      "fieldKeys": [],
+      "constraints": {
+        "required": true
+      },
+      "options": [],
+      "renderAs": "date",
+      "reads": [],
+      "annotations": {
+        "title": "Check in"
+      },
+      "hash": "LRcXtuaVAk",
+      "dependents": {},
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": null,
+      "payload": null
+    },
+    "bookingStreet": {
+      "path": "",
+      "fieldKeys": [
+        "checkIn",
+        "city",
+        "deposit",
+        "email",
+        "guests",
+        "postcode",
+        "rating",
+        "reference",
+        "rooms",
+        "street"
+      ],
+      "constraints": {
+        "checkIn": {
+          "required": true
+        },
+        "rooms": {
+          "min": 1,
+          "max": 9,
+          "step": 1
+        },
+        "deposit": {
+          "min": 500,
+          "max": 99500,
+          "step": 500
+        },
+        "rating": {
+          "min": 0,
+          "max": 5
+        },
+        "email": {},
+        "reference": {},
+        "street": {},
+        "city": {
+          "required": true
+        },
+        "postcode": {
+          "required": true
+        },
+        "guests": {
+          "multiple": true
+        }
+      },
+      "options": {},
+      "renderAs": "object",
+      "reads": [
+        "street",
+        "guests[].idNumber",
+        "guests[].idType"
+      ],
+      "annotations": {},
+      "hash": "LRcXtuaVAk",
+      "dependents": {
+        "street": [
+          "city",
+          "postcode"
+        ],
+        "guests[].idNumber": [
+          "guests[].idType"
+        ],
+        "guests[].idType": [
+          "guests[].idNumber"
+        ]
+      },
+      "progress": {
+        "required": [
+          "checkIn",
+          "city",
+          "postcode",
+          "guests.0.idNumber"
+        ],
+        "missing": [
+          "checkIn",
+          "city",
+          "postcode",
+          "guests.0.idNumber"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": {
+        "street": "Markt",
+        "guests": [
+          {
+            "idType": "passport"
+          },
+          {}
+        ]
+      }
+    },
+    "bookingStreetCity": {
+      "path": "city",
+      "fieldKeys": [],
+      "constraints": {
+        "required": true
+      },
+      "options": [],
+      "renderAs": "text",
+      "reads": [],
+      "annotations": {},
+      "hash": "LRcXtuaVAk",
+      "dependents": {},
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": null,
+      "payload": null
+    },
+    "bookingStreetGuest": {
+      "path": "guests.0",
+      "fieldKeys": [
+        "idNumber",
+        "idType"
+      ],
+      "constraints": {
+        "idType": {},
+        "idNumber": {
+          "required": true
+        }
+      },
+      "options": {},
+      "renderAs": "object",
+      "reads": [
+        "idNumber",
+        "idType"
+      ],
+      "annotations": {},
+      "hash": "LRcXtuaVAk",
+      "dependents": {
+        "idNumber": [
+          "idType"
+        ],
+        "idType": [
+          "idNumber"
+        ]
+      },
+      "progress": {
+        "required": [
+          "idNumber"
+        ],
+        "missing": [
+          "idNumber"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": {
+        "idType": "passport"
+      }
+    },
+    "subscription": {
+      "path": "",
+      "fieldKeys": [
+        "address",
+        "amount",
+        "country",
+        "greeting",
+        "labels",
+        "language",
+        "newsletter",
+        "notify",
+        "readers",
+        "referrer",
+        "topics"
+      ],
+      "constraints": {
+        "country": {
+          "required": true
+        },
+        "language": {},
+        "greeting": {},
+        "amount": {
+          "required": true,
+          "step": 1
+        },
+        "newsletter": {},
+        "topics": {
+          "multiple": true
+        },
+        "notify": {},
+        "notify.email": {},
+        "notify.sms": {},
+        "address": {},
+        "address.street": {},
+        "readers": {
+          "multiple": true
+        },
+        "referrer": {
+          "minLength": 2
+        },
+        "labels": {}
+      },
+      "options": {
+        "country": [
+          {
+            "value": "nl"
+          },
+          {
+            "value": "us"
+          }
+        ],
+        "topics": [
+          {
+            "value": "news"
+          },
+          {
+            "value": "offers"
+          }
+        ]
+      },
+      "renderAs": "object",
+      "reads": [
+        "country",
+        "language"
+      ],
+      "annotations": {},
+      "hash": "dFMpMrktHC",
+      "dependents": {
+        "country": [
+          "language"
+        ],
+        "language": [
+          "greeting"
+        ]
+      },
+      "progress": {
+        "required": [
+          "country",
+          "amount"
+        ],
+        "missing": [
+          "country",
+          "amount"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {
+        "amount": 1000,
+        "country": "nl",
+        "greeting": "Hallo",
+        "language": "dutch",
+        "newsletter": true,
+        "notify": {
+          "email": true
+        },
+        "topics": [
+          "news"
+        ]
+      },
+      "payload": null
+    },
+    "subscriptionReader": {
+      "path": "readers[]",
+      "fieldKeys": [
+        "email",
+        "role"
+      ],
+      "constraints": {
+        "email": {
+          "required": true
+        },
+        "role": {}
+      },
+      "options": {},
+      "renderAs": "object",
+      "reads": [],
+      "annotations": {},
+      "hash": "dFMpMrktHC",
+      "dependents": {},
+      "progress": {
+        "required": [
+          "email"
+        ],
+        "missing": [
+          "email"
+        ]
+      },
+      "excluded": false,
+      "startingValues": {
+        "role": "reader"
+      },
+      "payload": null
+    },
+    "subscriptionNotify": {
+      "path": "notify",
+      "fieldKeys": [
+        "email",
+        "sms"
+      ],
+      "constraints": {
+        "email": {},
+        "sms": {}
+      },
+      "options": {},
+      "renderAs": "object",
+      "reads": [],
+      "annotations": {
+        "title": "Notify me"
+      },
+      "hash": "dFMpMrktHC",
+      "dependents": {},
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": {
+        "email": true
+      },
+      "payload": null
+    },
+    "order": {
+      "path": "",
+      "fieldKeys": [
+        "country",
+        "deposit",
+        "discount",
+        "documentKind",
+        "insured",
+        "payment",
+        "total"
+      ],
+      "constraints": {
+        "total": {
+          "min": 1000,
+          "step": 1
+        },
+        "deposit": {
+          "step": 1
+        },
+        "insured": {
+          "max": 5000,
+          "step": 1
+        },
+        "country": {},
+        "documentKind": {},
+        "payment": {},
+        "discount": {
+          "max": 30,
+          "step": 1
+        }
+      },
+      "options": {},
+      "renderAs": "object",
+      "reads": [
+        "payment",
+        "country"
+      ],
+      "annotations": {},
+      "hash": "zVQOjb769n",
+      "dependents": {
+        "payment": [
+          "discount"
+        ],
+        "country": [
+          "documentKind"
+        ]
+      },
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": null
+    },
+    "dutchOrder": {
+      "path": "",
+      "fieldKeys": [
+        "country",
+        "deposit",
+        "discount",
+        "documentKind",
+        "insured",
+        "payment",
+        "total"
+      ],
+      "constraints": {
+        "total": {
+          "min": 1500,
+          "step": 1
+        },
+        "deposit": {
+          "max": 500,
+          "step": 1
+        },
+        "insured": {
+          "max": 5000,
+          "step": 1
+        },
+        "country": {},
+        "documentKind": {},
+        "payment": {},
+        "discount": {
+          "max": 10,
+          "step": 1
+        }
+      },
+      "options": {
+        "documentKind": [
+          {
+            "value": "passport",
+            "title": "Passport"
+          },
+          {
+            "value": "idCard",
+            "title": "ID card"
+          }
+        ]
+      },
+      "renderAs": "object",
+      "reads": [
+        "payment",
+        "country"
+      ],
+      "annotations": {},
+      "hash": "zVQOjb769n",
+      "dependents": {
+        "payment": [
+          "discount"
+        ],
+        "country": [
+          "documentKind"
+        ]
+      },
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": {},
+      "payload": {
+        "country": "nl",
+        "payment": "giftCard"
+      }
+    },
+    "dutchOrderKind": {
+      "path": "documentKind",
+      "fieldKeys": [],
+      "constraints": {},
+      "options": [
+        {
+          "value": "passport",
+          "title": "Passport"
+        },
+        {
+          "value": "idCard",
+          "title": "ID card"
+        }
+      ],
+      "renderAs": "select",
+      "reads": [],
+      "annotations": {
+        "options": {
+          "passport": {
+            "title": "Passport"
+          },
+          "idCard": {
+            "title": "ID card"
+          },
+          "driversLicense": {
+            "title": "Driver's license"
+          }
+        }
+      },
+      "hash": "zVQOjb769n",
+      "dependents": {},
+      "progress": {
+        "required": [],
+        "missing": []
+      },
+      "excluded": false,
+      "startingValues": null,
+      "payload": null
     }
   }
 }
